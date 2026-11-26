@@ -734,6 +734,112 @@ test('sending: confirmed entries are merged into the cache without moving its cu
     assert.equal(storage.cache.cursor, 1);
 });
 
+const closedOutbox = (items, extra = {}) => ({ last: Date.now() - 120000, base: 0, items, ...extra });
+const orphanChecks = result => pendingTimers(result, 'runOrphanCheck');
+
+test('closed tabs: an outbox whose tab is gone is sent at load, merged into the cache, and deleted', async t => {
+    const server = await newServer(t);
+    const now = minuteNow();
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: now }, '/g2': { s: now } }) });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/g1', '/g2']);
+    assert.equal(storage.outbox_gone, undefined);
+    assert.ok(storage.cache.items['/g1']);
+});
+
+test('closed tabs: the outbox of a tab that is still open is left to its owner', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const owner = await syncScan(server, storage, { browser });
+    const ownerOutbox = structuredClone(ownOutbox(owner));
+    ownerOutbox.last = Date.now() - 120000;
+    storage[ownOutboxKey(owner)] = ownerOutbox;
+    await syncScan(server, storage, { browser, tab: { seenOutboxId: 'second' } });
+    assert.deepEqual(await serverKeys(server), []);
+    assert.ok(storage[ownOutboxKey(owner)]);
+});
+
+test('closed tabs: a recently written outbox waits for the 30 s age guard and the 60 s check picks it up', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }, { last: clock.ms - 5000 }) });
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server, now: () => clock.ms });
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), []);
+    assert.equal(orphanChecks(tab).at(-1).ms, 60000);
+    clock.ms += 31000;
+    orphanChecks(tab).at(-1).callback();
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/g1']);
+    assert.equal(storage.outbox_gone, undefined);
+    assert.equal(orphanChecks(tab).at(-1).ms, 60000, 'the check keeps running');
+});
+
+test('closed tabs: marks are resent with the cursor the closed tab had, so a newer change on the server wins', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/x': minuteNow() - 60 }, { '/x': 'hide' });
+    const now = minuteNow();
+    const storage = syncStorage(server, {
+        outbox_gone: closedOutbox({ '/x': { s: now, m: 'none', mt: 1000 }, '/y': { s: now, m: 'hide', mt: 1000 } }, { base: 0 })
+    });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    const marks = server.requests.filter(request => request.name === 'set_mark');
+    assert.deepEqual(marks.map(request => request.args.base), [0, 0]);
+    const rows = (await server.db.query(`select key, mark from public.sync_item order by key`)).rows;
+    assert.deepEqual(rows, [{ key: '/x', mark: 'hide' }, { key: '/y', mark: 'hide' }], 'the stale unmark of /x was dropped');
+    assert.equal(storage.outbox_gone, undefined);
+});
+
+test('closed tabs: a tab stores the cursor it had loaded as the base of a new outbox and keeps it while entries remain', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/seeded': minuteNow() - 60 });
+    const storage = syncStorage(server);
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    assert.equal(storage.cache.cursor, 1);
+    clickEye(tab);
+    assert.equal(ownOutbox(tab).base, 1);
+    storage.cache = { ...storage.cache, cursor: 5 };
+    clickEye(tab);
+    assert.equal(ownOutbox(tab).base, 1, 'older entries keep the older base');
+});
+
+test('closed tabs: a failed adoption keeps the outbox for the next check', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }) });
+    server.offline = true;
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    assert.ok(storage.outbox_gone);
+    server.offline = false;
+    orphanChecks(tab).at(-1).callback();
+    await server.idle();
+    assert.equal(storage.outbox_gone, undefined);
+    assert.deepEqual(await serverKeys(server), ['/g1']);
+});
+
+test('closed tabs: an outbox written again while it was being sent is not deleted', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }) });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    storage.outbox_gone = closedOutbox({ '/g1': { s: minuteNow() }, '/g2': { s: minuteNow() } }, { last: Date.now() });
+    await server.idle();
+    assert.ok(storage.outbox_gone, 'the owner was alive after all and keeps its outbox');
+    assert.ok(Object.keys(storage.outbox_gone.items).includes('/g2'));
+});
+
+test('closed tabs: nothing is adopted without setup', async t => {
+    const server = await newServer(t);
+    const storage = migrated({ outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }) });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    assert.equal(server.requests.length, 0);
+    assert.ok(storage.outbox_gone);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;

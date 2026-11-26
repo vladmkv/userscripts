@@ -24,6 +24,7 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_getTab
 // @grant        GM_saveTab
+// @grant        GM_getTabs
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      supabase.co
@@ -82,6 +83,8 @@
     const REQUEST_TIMEOUT_MS = 30000;
     const SESSION_MARGIN_SECONDS = 60;
     const PUSH_CHUNK_SIZE = 5000;
+    const ORPHAN_MIN_AGE_MS = 30000;
+    const ORPHAN_CHECK_MS = 60000;
 
     function isBuyeeSite() {
         return location.hostname === 'buyee.jp' || location.hostname.endsWith('.buyee.jp');
@@ -259,6 +262,14 @@
         }
     }
 
+    // The base is the server change number this tab knew when its outbox started; a resend by another
+    // tab sends it so the server can drop marks that were changed after it.
+    function writeOwnOutbox(items) {
+        const stored = GM_getValue(ownOutboxKey, null);
+        const base = Number.isInteger(stored?.base) ? stored.base : cacheCursor(GM_getValue(CACHE_KEY, null));
+        writeOutbox(ownOutboxKey, items, { base });
+    }
+
     // One-time copy of the pre-sync registry; every item counts as seen at migration time.
     function migrateLegacyRegistry() {
         if (GM_getValue(STORAGE_MIGRATED_KEY, null) !== null) return;
@@ -317,6 +328,7 @@
     let sendInFlight = false;
     let sendAgain = false;
     let lastSyncWarning = '';
+    const adoptingKeys = new Set();
     loadedStoreKeys.forEach(key => subscribe(key, false));
     startOwnOutbox();
 
@@ -366,6 +378,7 @@
             subscribe(ownOutboxKey, false);
             flushPendingWrites();
             scheduleSendAfterChange();
+            runOrphanCheck();
         });
     }
     function formatReloadCountdown(msRemaining) {
@@ -518,7 +531,7 @@
         entries.forEach(([key, entry]) => mergeEntry(items, key, entry));
         limitItems(items, nowMinute());
         try {
-            writeOutbox(ownOutboxKey, items);
+            writeOwnOutbox(items);
             ownItems = items;
             entries.forEach(([key, entry]) => { if (pendingWrites.get(key) === entry) pendingWrites.delete(key); });
             writeRetryAt = 0;
@@ -614,8 +627,9 @@
         return response.body;
     }
 
-    // Encounters go in batches; marks go one by one without base, because this tab's click is its newest intent.
-    async function pushEntries(settings, entries, confirm) {
+    // Encounters go in batches; marks go one by one. Own marks carry no base because this tab's click is its
+    // newest intent; a closed tab's marks carry the base it stored.
+    async function pushEntries(settings, entries, confirm, base) {
         const encounters = entries.filter(([, entry]) => entry.m === undefined);
         const marks = entries.filter(([, entry]) => entry.m !== undefined);
         for (let start = 0; start < encounters.length; start += PUSH_CHUNK_SIZE) {
@@ -624,7 +638,9 @@
             confirm(chunk);
         }
         for (const [key, entry] of marks) {
-            await callRpc(settings, 'set_mark', { item_key: key, new_mark: markOf(entry) });
+            const args = { item_key: key, new_mark: markOf(entry) };
+            if (base !== undefined) args.base = base;
+            await callRpc(settings, 'set_mark', args);
             confirm([[key, entry]]);
         }
     }
@@ -643,7 +659,7 @@
         if (!removed) return;
         try {
             if (Object.keys(items).length === 0) GM_deleteValue(ownOutboxKey);
-            else writeOutbox(ownOutboxKey, items);
+            else writeOwnOutbox(items);
             ownItems = items;
         } catch (error) {
             console.error('[Cross-Market Seen Item Highlighter] Removing sent items from the outbox failed; they will be sent again.', error);
@@ -791,6 +807,57 @@
             sendAgain = false;
             if (succeeded) armSendTimer(0);
         }
+    }
+
+    // A closed tab's outbox is sent by whichever tab finds it, then deleted unless its owner wrote it again meanwhile.
+    async function sendClosedOutbox(storeKey) {
+        const settings = syncSettings();
+        if (!settings || adoptingKeys.has(storeKey)) return;
+        const stored = GM_getValue(storeKey, null);
+        const entries = Object.entries(readItems(stored, nowMinute()));
+        if (entries.length === 0) {
+            GM_deleteValue(storeKey);
+            return;
+        }
+        adoptingKeys.add(storeKey);
+        const base = Number.isInteger(stored?.base) ? stored.base : undefined;
+        const confirmedEntries = [];
+        try {
+            await pushEntries(settings, entries, confirmed => confirmedEntries.push(...confirmed), base);
+            GM_setValue(SYNC_LAST_OK_KEY, Date.now());
+            if (GM_getValue(SYNC_LAST_ERROR_KEY, null) !== null) GM_deleteValue(SYNC_LAST_ERROR_KEY);
+            lastSyncWarning = '';
+            if (GM_getValue(storeKey, null)?.last === stored?.last) GM_deleteValue(storeKey);
+        } catch (error) {
+            recordSyncError(describeSyncError(error));
+        } finally {
+            adoptingKeys.delete(storeKey);
+        }
+        if (confirmedEntries.length > 0) {
+            try {
+                mergeConfirmedIntoCache(confirmedEntries);
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Updating the cache after sending failed; the next pull restores it.', error);
+            }
+        }
+    }
+
+    // Outboxes of tabs that are no longer open; a recent write may only mean the tab list lags.
+    function adoptClosedOutboxes(skipAgeGuard) {
+        if (!syncSettings()) return;
+        GM_getTabs(tabs => {
+            const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
+            const now = Date.now();
+            GM_listValues()
+                .filter(key => key.startsWith(OUTBOX_PREFIX) && key !== ownOutboxKey && !openIds.has(key.slice(OUTBOX_PREFIX.length)))
+                .filter(key => skipAgeGuard || now - (GM_getValue(key, null)?.last ?? 0) > ORPHAN_MIN_AGE_MS)
+                .forEach(sendClosedOutbox);
+        });
+    }
+
+    function runOrphanCheck() {
+        adoptClosedOutboxes(false);
+        setTimeout(runOrphanCheck, ORPHAN_CHECK_MS);
     }
 
     function currentItems() {
@@ -941,7 +1008,7 @@
         }
         const previous = ownItems;
         try {
-            writeOutbox(ownOutboxKey, items);
+            writeOwnOutbox(items);
             ownItems = items;
             pendingWrites.clear();
             Object.keys(items).forEach(key => knownKeys.add(key));
@@ -951,7 +1018,7 @@
             console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);
         }
         try {
-            writeOutbox(ownOutboxKey, previous);
+            writeOwnOutbox(previous);
             window.alert('Failed: the data could not be saved. Previous data was put back.');
         } catch (error) {
             console.error('[Cross-Market Seen Item Highlighter] Putting previous data back failed.', error);
