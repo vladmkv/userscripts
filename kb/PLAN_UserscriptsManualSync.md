@@ -1190,11 +1190,10 @@ token, and network-error cases.
     day-7 mass purge; deletions and removed hide-forever marks do not sync; report bad data quickly)
     and bump the highlighter version; then ask about commit and push.
 12a. [OBSOLETE 2026-11-26, D57] Purge by active days (D54): there is no automatic purge any more.
-14. [TODO] **high** No automatic deletion (D57), test first: client `isExpired` no longer drops entries
-    (read, cache write, pulled rows, import preview), the 60,000-per-outbox cap is removed, Restore and
-    Merge of a version 2 file keep every entry; `supabase/schema.sql`: `push_seen` no longer calls
-    `sync_purge` (function kept unused or removed). Existing expiry tests become "nothing is dropped"
-    tests. Check: full suite; the real-export check script still reports 37,103.
+14. [DONE 2026-11-26, commit `2555221`] No automatic deletion (D57): client keeps every entry (read, cache,
+    pulled rows, import), no 60,000 cap, version 2 restore and merge keep everything; `sync_purge` removed
+    from `supabase/schema.sql`. Expiry and cap tests rewritten as "nothing is dropped" tests; real-export
+    check still 37,103.
 15. [TODO] **high** Local first, connect later, switch database (user requirement 2026-11-26), test first:
     scenario tests on the fake server: (a) two browsers work offline for "weeks" (several tabs, closed
     tabs, marks), then each signs in to database 1: database 1 holds the union, each browser shows it;
@@ -1206,14 +1205,16 @@ token, and network-error cases.
     database it belongs to (URL plus a database id returned by `pull`); on a mismatch its items move to
     an outbox (sent like a closed tab's) and the cache restarts from `pull(0)`. Open: mark conflicts
     when histories meet (server wins via `base`, local wins, or latest click wins with a stored click time).
-16. [TODO] **high** Separate storage from page and sync code (user requirement 2026-11-26): today the
-    store, the sync client and the page code share globals in one function (sync code adds to
-    `seenAtPageLoad` and calls `updatePanel`; 82 direct `GM_*Value` calls spread over the file). No
-    precedent in the repo (the Neokyo selector also calls `GM_getValue` directly; tests inject it through
-    the vm context). Proposed: one file (D51) with `createStore(gm)` (outboxes, cache, view, record
-    encounter or mark, unsent entries, confirm, import, export, change events), `createSync(store,
-    transport, settings)` (session, send, pull, adopt, status), page code that uses only these two
-    interfaces; store and sync tested without a page. Refactor under the existing tests, behaviour unchanged.
+    Progress 2026-11-26: scenario tests written (commit `7a4852d`): (a) passes, so local first then
+    connect already works by design; (b) and (c) fail as predicted and are marked `todo`. Fix waits
+    for the mark-conflict decision.
+16. [DONE 2026-11-26, commit `df1e1bf`] Separate storage from page and sync code (D58 option A):
+    `createStore(gm)` (cache, outboxes, view, record, flush, unsent entries, confirm, import and export,
+    events `ready`, `ownChange`, `serverItems`) and `createSync(store, gm)` (session, send, pull, adopt,
+    status, sign-in) contain no page code and no direct `GM_*` calls; the page uses only their interfaces
+    plus `GM_*` for its own settings (panel side, eBay auto refresh, last backup time, legacy cleanup).
+    Behaviour unchanged: the existing suite passed without edits; two new tests load only the factories
+    (no document, no window) through the precedent source-replace hook.
 12. [TODO] **future** Automatic sync: page load, every 5 minutes on search pages, after new saves (at
     most once a minute), with the shared `sync_last_at` key so tabs do not sync within 1 minute of each
     other.
