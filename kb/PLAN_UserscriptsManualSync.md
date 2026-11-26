@@ -79,6 +79,7 @@ in the sections named in the last column.
 | D50 | 11-26 | F1 fix: `sync_item.mark_changed` (raised only by mark changes) is what `base` is compared with; a tab's own mark sends carry no `base`, only resends of adopted (closed-tab) outboxes do. | Scrolling must not block clicks; a tab's own click is the newest intent. | Per-record Sync Design |
 | D51 | 11-26 | Sync code lives inside the highlighter script; the client harness runs one script instance per simulated tab (vm, shared fake GM storage, fake `GM_getTabs`, fake `GM_xmlhttpRequest` answered by PGlite). | Existing precedent: tests run the whole script in vm; one published file. | Test-First Rule |
 | D52 | 11-26 | O6: local storage is only `cache` plus one outbox per tab; no reachable server (not set up, offline, paused) is the same offline path: entries stay in outboxes until confirmed or purged. The legacy registry is copied once into `outbox_migrated` (all IDs at the migration time, D3) and sent like any closed-tab outbox; `buyee_item_registry` is kept untouched for downgrade. Without a server, a tab moves closed tabs' outbox entries into its own outbox and deletes their key. | One code path; no shared multi-writer registry. | Multi-tab rules |
+| D53 | 11-26 | Amends D52 and R7: without a server, closed tabs' outboxes are not moved into the own outbox; they stay and are deleted at page load once no entry is left unexpired. "Fix invalid IDs" is removed: the migration fixes legacy IDs and writes refuse invalid ones. | Moving orphans would make one outbox hold up to a week of items and be rewritten on every save (C9: about 60 ms at 35,000 items); nothing can create invalid stored IDs any more. | Multi-tab rules |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
@@ -1080,14 +1081,16 @@ token, and network-error cases.
    2.1 [DONE 2026-11-26] ID length cap (D28): IDs over 100 characters are refused when recorded,
        treated as invalid on import and in the stored-ID check (Fix invalid IDs), including legacy IDs
        whose fixed form is too long. Tests: 2 new. Key helpers moved to 2.2, where they are first used.
-   2.2 Key format `<market>/<id>` (empty market for now, D32) and outbox per tab (`GM_getTab` id): every encounter written at once as `{ key, s }` (minutes, D6);
-       view at load = `cache` plus all outboxes; purge entries older than 7 days (180 for `hide`).
-       Includes the structural save check (R3) and migrating helpers that assume the flat registry (R7).
-   2.3 Migration: legacy `buyee_item_registry` copied once into `outbox_migrated` at migration time
-       (D3); old key kept; done-flag key.
-   2.4 Without a server: closed tabs' outbox entries moved into the own outbox, their key deleted.
-   2.5 Existing highlighter tests moved to the new keys; page behaviour unchanged (hide at load,
-       frame this visit, title alarm, auto-reload waits for unsaved items).3. [TODO] **high** Crossed-eye card button, pending changes, and panel layout (test first, D10, D33-D35,
+   2.2-2.5 [DONE 2026-11-26] Keys `/<id>`; own outbox per tab via `GM_getTab` (kept on reload) with
+       `{ last, items: { key: { s } } }`, structural read-back check (R3); view = cache plus all outboxes,
+       7/180-day purge, invalid times count as now; items hidden or shown at load refreshed once per
+       visit; keys stored by other tabs after load tracked with `GM_addValueChangeListener` (framing
+       and "already stored", not hiding); a remote deletion of the own outbox resets it; legacy
+       registry copied once to `outbox_migrated` (old key kept); empty outboxes deleted at load (D53);
+       existing tests moved to the new storage. Also done from task 5: backup version 2, version 1
+       import at import time, merge into the own outbox, restore with snapshot `seen_items_previous`
+       and removal of other outboxes, 60,000 cap per outbox (oldest first). Removed: Fix invalid IDs
+       (D53), staging key and its tests. Tests: 11 new; full suite 137, 130 pass, 7 pre-existing.3. [TODO] **high** Crossed-eye card button, pending changes, and panel layout (test first, D10, D33-D35,
    Panel and Card UI): click sets `marks[key] = "hide"`, hides the card at once, and overwrites the
    pending entry; Show hidden items shows marked cards in brown; clicking a brown card records pending
    `none`. Pending writes reread and merge first. Panel regrouped into Sync and Locally groups. `show`
@@ -1095,7 +1098,7 @@ token, and network-error cases.
    unmark, two tabs clicking do not lose a change.
 4. [TODO] **high** Local multi-tab fix (test first): `unconfirmedWrites` set, recheck on the next flush,
    requeue missing IDs. Test: another tab overwrites the registry after a verified save.
-5. [TODO] **high** Backup file version 2 with the new shape; version 1 import assigns now (falls out of
+5. [TODO] **high** (Backup version 2, version 1 import, merge, restore done in 2.2.) Backup file version 2 with the new shape; version 1 import assigns now (falls out of
    validation). Restore and Merge turn mark differences into pending changes (D35). Backup reminder: panel line and "Back up now" button when the last download is over 1
    day old. Tests first.
 6. [TODO] **medium** Supabase setup by the user following "One-time setup" (including the heartbeat SQL
