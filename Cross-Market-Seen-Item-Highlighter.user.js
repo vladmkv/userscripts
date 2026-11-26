@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.34
+// @version      7.35
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -26,6 +26,7 @@
 // @grant        GM_saveTab
 // @grant        GM_getTabs
 // @grant        GM_xmlhttpRequest
+// @grant        GM_setClipboard
 // @grant        unsafeWindow
 // @connect      supabase.co
 // @connect      127.0.0.1
@@ -71,6 +72,7 @@
     const BLINK_MIN_MS = 300;
     const BLINK_MAX_MS = 1000;
     const ALARM_EMOJIS = ['\u{1F534}', '\u{1F535}'];
+    const SCRIPT_VERSION = typeof GM_info !== 'undefined' ? GM_info.script.version : 'unknown version';
     const SYNC_URL_KEY = 'sync_url';
     const SYNC_PUBLISHABLE_KEY_KEY = 'sync_publishable_key';
     const SYNC_SESSION_KEY = 'sync_session';
@@ -937,7 +939,8 @@
         getTab: callback => GM_getTab(callback),
         saveTab: tab => GM_saveTab(tab),
         getTabs: callback => GM_getTabs(callback),
-        xmlhttpRequest: details => GM_xmlhttpRequest(details)
+        xmlhttpRequest: details => GM_xmlhttpRequest(details),
+        setClipboard: text => GM_setClipboard(text, 'text')
     };
     const store = createStore(gm);
     const sync = createSync(store, gm);
@@ -1379,6 +1382,7 @@
             summary:focus-visible { outline: 2px solid #14652c; outline-offset: 2px; }
             .data-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
             .storage-view { margin-top: 6px; white-space: pre-wrap; word-break: break-all; font: 11px/1.35 Consolas, monospace; }
+            button.small { min-height: 22px; margin-top: 4px; padding: 1px 8px; font-size: 11px; }
             input { box-sizing: border-box; width: 100%; min-height: 28px; padding: 4px 6px; border: 1px solid #777; border-radius: 3px; font: inherit; }
         `;
         const panel = document.createElement('section');
@@ -1446,7 +1450,9 @@
         const storageView = document.createElement('div');
         storageView.className = 'storage-view';
         storageView.setAttribute('data-action', 'storage-view');
-        storageMenu.append(storageSummary, storageView);
+        const storageCopy = createButton('Copy', 'storage-copy', copyStorageView);
+        storageCopy.className = 'small';
+        storageMenu.append(storageSummary, storageView, storageCopy);
         storageMenu.addEventListener('toggle', renderStorageView);
         panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
@@ -1456,7 +1462,7 @@
         document.body.append(host);
         panelElements = {
             host, total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle, reloadToggle, move,
-            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView
+            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView, storageCopy
         };
         applyPanelSide();
         updateReloadCountdown();
@@ -1472,12 +1478,8 @@
 
     const countText = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-    // Reads storage only while the Storage group is open: the cache, then this tab's outbox, open tabs, closed tabs.
-    function renderStorageView() {
-        if (!panelElements?.storageMenu.open) {
-            if (panelElements) panelElements.storageView.textContent = '';
-            return;
-        }
+    // The cache, then this tab's outbox, open tabs, closed tabs; reads every stored key.
+    function readStorageLines(callback) {
         gm.getTabs(tabs => {
             const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
             const now = Date.now();
@@ -1489,7 +1491,24 @@
                 return `${entry.key} (${role}): ${countText(entry.items, 'item')}${marks}, written ${ageText(now - entry.last)} ago`;
             });
             if (store.pendingCount() > 0) lines.push(`not yet written: ${store.pendingCount()}`);
-            panelElements.storageView.textContent = lines.join('\n');
+            callback(lines);
+        });
+    }
+
+    // Reads storage only while the Storage group is open.
+    function renderStorageView() {
+        if (!panelElements?.storageMenu.open) {
+            if (panelElements) panelElements.storageView.textContent = '';
+            return;
+        }
+        readStorageLines(lines => { panelElements.storageView.textContent = lines.join('\n'); });
+    }
+
+    function copyStorageView() {
+        readStorageLines(lines => {
+            gm.setClipboard([`Cross-Market Seen Item Highlighter ${SCRIPT_VERSION}, ${new Date().toISOString()}`, `Stored items: ${store.size()}`, ...lines].join('\n'));
+            panelElements.storageCopy.textContent = 'Copied';
+            setTimeout(() => { panelElements.storageCopy.textContent = 'Copy'; }, 1500);
         });
     }
 

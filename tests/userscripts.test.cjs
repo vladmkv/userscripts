@@ -140,6 +140,7 @@ const fakeBrowser = () => ({ members: [] });
 // Tampermonkey storage, tab, change-listener, and network fakes shared by the highlighter harnesses.
 function fakeGm(storage, writes, options = {}) {
     let tabObject = structuredClone(options.tab ?? {});
+    const clipboard = [];
     const listeners = [];
     const browser = options.browser ?? fakeBrowser();
     const member = { id: `tab${browser.members.length + 1}`, listeners, open: true, tab: () => tabObject };
@@ -169,12 +170,15 @@ function fakeGm(storage, writes, options = {}) {
         GM_addValueChangeListener: (key, callback) => listeners.push({ key, callback }),
         GM_getTab: callback => callback(structuredClone(tabObject)),
         GM_saveTab: tab => { tabObject = structuredClone(tab); },
+        GM_setClipboard: text => { clipboard.push(text); },
+        GM_info: { script: { version: /@version\s+(\S+)/.exec(highlighter)[1] } },
         GM_getTabs: callback => callback(Object.fromEntries(browser.members
             .filter(other => other.open).map(other => [other.id, structuredClone(other.tab())])))
     };
     if (options.server) api.GM_xmlhttpRequest = details => options.server.request(details);
     return {
         api,
+        clipboard,
         tab: () => tabObject,
         close() { member.open = false; },
         fromOtherTab(key, value) {
@@ -300,7 +304,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     return {
         card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore, merge,
         timers, intervals, windowListeners, documentListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
-        gm: gm.api, close: gm.close
+        gm: gm.api, close: gm.close, clipboard: gm.clipboard
     };
 }
 
@@ -1314,6 +1318,20 @@ test('storage view: a closed Storage group lists the cache and each outbox with 
     tab.card.getBoundingClientRect = () => ({ top: -200, bottom: -10 });
     tab.tick();
     assert.equal(storageLines(tab)[1], `${ownOutboxKey(tab)} (this tab): 2 items, 1 mark, written 0 s ago`, 'refreshed with the panel');
+});
+
+test('storage view: Copy puts the version, the time, the total and every storage line on the clipboard', () => {
+    const storage = migrated({ outbox_gone: { last: Date.now() - 2 * DAY_MS, items: { '/g1': { s: minuteNow() } } } });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser() });
+    const menu = storageMenu(tab);
+    menu.open = true;
+    menu.listeners.toggle();
+    findByAction(tab.body, 'storage-copy').listeners.click();
+    assert.equal(tab.clipboard.length, 1);
+    const lines = tab.clipboard[0].split('\n');
+    assert.match(lines[0], /^Cross-Market Seen Item Highlighter \d+\.\d+, \d{4}-\d\d-\d\dT\d\d:\d\d/);
+    assert.deepEqual(lines.slice(1), ['Stored items: 2', ...storageLines(tab)]);
+    assert.equal(findByAction(tab.body, 'storage-copy').textContent, 'Copied');
 });
 
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
