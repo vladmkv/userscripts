@@ -20,6 +20,10 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_addValueChangeListener
+// @grant        GM_getTab
+// @grant        GM_saveTab
 // @grant        unsafeWindow
 // ==/UserScript==
 
@@ -29,13 +33,25 @@
     // --- PREFIX REGEX CONSTANT ---
     const ORIGINAL_SEARCH_REGEX = /^https?:\/\/[^\/]+\/(?:item(?:\/[^\/]+)*|mercari\/item|paypayfleamarket\/item)\/([a-zA-Z0-9_]+)(?:[\?,]|$)/;
     const MAX_TRACKED_ITEMS = 60000;
+    // Pre-sync registry { "<id>": "hide" }; read once by the migration and kept for a downgrade.
     const REGISTRY_KEY = 'buyee_item_registry';
     const MIGRATED_ORIGINS_KEY = 'buyee_item_registry_migrated_origins';
     const LEGACY_CLEANUP_ORIGINS_KEY = 'buyee_item_registry_legacy_cleanup_origins';
     const PANEL_SIDE_KEY = 'seen_item_panel_side';
     const EBAY_AUTO_RELOAD_KEY = 'seen_item_ebay_auto_reload';
-    const SNAPSHOT_KEY = 'buyee_item_registry_previous';
-    const STAGED_KEY = 'buyee_item_registry_staged';
+    const SNAPSHOT_KEY = 'seen_items_previous';
+    // Items are kept in the server cache plus one outbox per tab; only the owning tab writes its outbox.
+    const CACHE_KEY = 'cache';
+    const OUTBOX_PREFIX = 'outbox_';
+    const MIGRATED_OUTBOX_KEY = 'outbox_migrated';
+    const STORAGE_MIGRATED_KEY = 'seen_storage_migrated_at';
+    const MINUTE_MS = 60000;
+    const PURGE_AFTER_MINUTES = 7 * 24 * 60;
+    const HIDE_PURGE_AFTER_MINUTES = 180 * 24 * 60;
+    const FIRST_VALID_MINUTE = 26297280; // 2020-01-01 UTC
+    const CLOCK_TOLERANCE_MINUTES = 10;
+    const MARKET_PATTERN = /^[a-z0-9]{0,20}$/;
+    const MARK_PATTERN = /^[a-z]{1,20}$/;
     const BACKUP_FORMAT = 'cross-market-seen-items-backup';
     const MAX_BACKUP_BYTES = 20 * 1024 * 1024;
     const ID_PATTERN = /^[a-zA-Z0-9_:-]+$/;
@@ -91,12 +107,12 @@
         return min + Math.random() * (max - min);
     }
 
-    function loadRegistry() {
-        const storedRegistry = GM_getValue(REGISTRY_KEY, {});
-        const registry = storedRegistry && typeof storedRegistry === 'object' && !Array.isArray(storedRegistry)
-            ? { ...storedRegistry }
-            : {};
+    function isPlainObject(value) {
+        return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
 
+    // Buyee pages once kept their own localStorage copy; it is removed once the shared copy exists.
+    function cleanupLegacyLocalStorage() {
         if (isBuyeeSite()) {
             const migratedOriginsValue = GM_getValue(MIGRATED_ORIGINS_KEY, []);
             const migratedOrigins = Array.isArray(migratedOriginsValue) ? migratedOriginsValue : [];
@@ -114,8 +130,7 @@
                         console.warn(`[Cross-Market Seen Item Highlighter] Could not remove legacy localStorage registry for ${currentOrigin}.`, error);
                     }
                 }
-                console.info(`[Cross-Market Seen Item Highlighter] Shared registry ready for ${currentOrigin}; previously migrated with ${Object.keys(registry).length} records.`);
-                return registry;
+                return;
             }
 
             console.warn(`[Cross-Market Seen Item Highlighter] No migration marker for ${currentOrigin}; legacy localStorage was left untouched.`);
@@ -126,21 +141,126 @@
             const migrationStatus = Array.isArray(migratedOrigins) && migratedOrigins.length > 0
                 ? `Buyee migration complete for ${migratedOrigins.join(', ')}`
                 : 'Buyee migration has not run yet; open a matched Buyee page to import its localStorage';
-            console.info(`[Cross-Market Seen Item Highlighter] ZenMarket loaded ${Object.keys(registry).length} shared records. ${migrationStatus}.`);
+            console.info(`[Cross-Market Seen Item Highlighter] ZenMarket: ${migrationStatus}.`);
         }
-
-        return registry;
     }
 
-    let itemRegistry = loadRegistry();
+    function nowMinute() {
+        return Math.floor(Date.now() / MINUTE_MS);
+    }
+
+    // Keys are "<market>/<id>"; the market stays empty until marketplaces are told apart.
+    function itemKey(itemId) {
+        return `/${itemId}`;
+    }
+
+    function isValidKey(key) {
+        const slash = key.indexOf('/');
+        return slash >= 0 && MARKET_PATTERN.test(key.slice(0, slash)) && isValidItemId(key.slice(slash + 1));
+    }
+
+    // A time outside 2020 to now plus the clock tolerance, including the legacy "hide", counts as seen now.
+    function normalizeEntry(entry, now) {
+        const s = entry?.s;
+        const normalized = { s: Number.isInteger(s) && s >= FIRST_VALID_MINUTE && s <= now + CLOCK_TOLERANCE_MINUTES ? s : now };
+        if (typeof entry?.m === 'string' && MARK_PATTERN.test(entry.m)) normalized.m = entry.m;
+        return normalized;
+    }
+
+    function isExpired(entry, now) {
+        return entry.s < now - (entry.m === 'hide' ? HIDE_PURGE_AFTER_MINUTES : PURGE_AFTER_MINUTES);
+    }
+
+    function mergeEntry(items, key, entry) {
+        const current = items[key];
+        items[key] = { ...current, ...entry, s: Math.max(current?.s ?? 0, entry.s) };
+    }
+
+    // Valid, unexpired items of one stored cache or outbox value.
+    function readItems(value, now) {
+        const items = {};
+        if (!isPlainObject(value?.items)) return items;
+        Object.entries(value.items).forEach(([key, entry]) => {
+            if (!isValidKey(key)) return;
+            const normalized = normalizeEntry(entry, now);
+            if (!isExpired(normalized, now)) items[key] = normalized;
+        });
+        return items;
+    }
+
+    function isItemStoreKey(key) {
+        return key === CACHE_KEY || key.startsWith(OUTBOX_PREFIX);
+    }
+
+    // At page load, outboxes with no unexpired entry left (usually from closed tabs) are removed.
+    function readAllItems(deleteEmptyOutboxes = false) {
+        const now = nowMinute();
+        const items = {};
+        GM_listValues().filter(isItemStoreKey).forEach(storeKey => {
+            const stored = readItems(GM_getValue(storeKey, null), now);
+            if (deleteEmptyOutboxes && storeKey.startsWith(OUTBOX_PREFIX) && Object.keys(stored).length === 0) {
+                GM_deleteValue(storeKey);
+                return;
+            }
+            Object.entries(stored).forEach(([key, entry]) => mergeEntry(items, key, entry));
+        });
+        return items;
+    }
+
+    // Drops expired entries and, above the cap, the oldest ones; returns how many the cap removed.
+    function limitItems(items, now) {
+        Object.keys(items).forEach(key => { if (isExpired(items[key], now)) delete items[key]; });
+        const keys = Object.keys(items);
+        const overflow = keys.length - MAX_TRACKED_ITEMS;
+        if (overflow <= 0) return 0;
+        keys.sort((a, b) => items[a].s - items[b].s).slice(0, overflow).forEach(key => { delete items[key]; });
+        return overflow;
+    }
+
+    // GM_setValue returns nothing, so success is confirmed by reading every entry back.
+    function writeOutbox(storeKey, items) {
+        GM_setValue(storeKey, { last: Date.now(), items });
+        const saved = GM_getValue(storeKey, null)?.items;
+        const keys = Object.keys(items);
+        if (!isPlainObject(saved) || Object.keys(saved).length !== keys.length
+            || keys.some(key => saved[key]?.s !== items[key].s || saved[key]?.m !== items[key].m)) {
+            throw new Error(`${storeKey} did not read back as written`);
+        }
+    }
+
+    // One-time copy of the pre-sync registry; every item counts as seen at migration time.
+    function migrateLegacyRegistry() {
+        if (GM_getValue(STORAGE_MIGRATED_KEY, null) !== null) return;
+        const legacy = GM_getValue(REGISTRY_KEY, {});
+        const { clean, fixed, invalid } = sanitizeRegistry(isPlainObject(legacy) ? legacy : {});
+        const now = nowMinute();
+        const items = Object.fromEntries(Object.keys(clean).map(id => [itemKey(id), { s: now }]));
+        try {
+            if (Object.keys(items).length > 0) writeOutbox(MIGRATED_OUTBOX_KEY, items);
+            GM_setValue(STORAGE_MIGRATED_KEY, Date.now());
+            console.info(`[Cross-Market Seen Item Highlighter] Moved ${Object.keys(items).length} stored items to the new format (${fixed.length} legacy IDs fixed, ${invalid.length} invalid entries skipped); ${REGISTRY_KEY} is kept unchanged.`);
+        } catch (error) {
+            console.error('[Cross-Market Seen Item Highlighter] Moving stored items to the new format failed; it will be retried on the next page load.', error);
+        }
+    }
+
+    cleanupLegacyLocalStorage();
+    migrateLegacyRegistry();
     // Load-time snapshot: search pages hide these; fixed so cards do not vanish mid-visit.
-    const seenAtPageLoad = new Set(Object.keys(itemRegistry).filter(id => itemRegistry[id] === 'hide'));
+    const seenAtPageLoad = new Set(Object.keys(readAllItems(true)));
+    const loadedStoreKeys = GM_listValues().filter(isItemStoreKey);
+    // Every stored key, including keys other tabs store after this page loaded.
+    const knownKeys = new Set(seenAtPageLoad);
     // Marked by this tab: shown framed, never hidden, until reload.
     const seenThisVisit = new Set();
-    const pendingWrites = new Set();
+    const encounteredThisVisit = new Set();
+    // Encounters not yet written to this tab's outbox.
+    const pendingWrites = new Map();
+    const subscribedKeys = new Set();
+    let ownOutboxKey = null;
+    let ownItems = {};
     const hiddenElements = new Set();
     const reportedInvalidIds = new Set();
-    let invalidStoredCount = 0;
     let showHidden = false;
     let panelElements = null;
     let writeRetryAt = 0;
@@ -155,7 +275,43 @@
     let reloadTimeoutHandle = null;
     let reloadCountdownInterval = null;
     let ebayAutoReload = isEbaySearch() && GM_getValue(EBAY_AUTO_RELOAD_KEY, false) === true;
+    loadedStoreKeys.forEach(key => subscribe(key, false));
+    startOwnOutbox();
 
+    // Keys other tabs add or change after load count as stored; a remote change to this tab's own
+    // outbox can only be a restore in another tab, which replaces what this tab holds.
+    function subscribe(storeKey, readNow) {
+        if (subscribedKeys.has(storeKey)) return;
+        subscribedKeys.add(storeKey);
+        if (readNow) addKnownKeys(GM_getValue(storeKey, null));
+        GM_addValueChangeListener(storeKey, (changedKey, oldValue, newValue, remote) => {
+            if (!remote) return;
+            if (changedKey === ownOutboxKey) ownItems = readItems(newValue, nowMinute());
+            else addKnownKeys(newValue);
+        });
+    }
+
+    function subscribeStoredKeys() {
+        GM_listValues().filter(isItemStoreKey).forEach(key => subscribe(key, true));
+    }
+
+    function addKnownKeys(value) {
+        Object.keys(readItems(value, nowMinute())).forEach(key => knownKeys.add(key));
+    }
+
+    // The tab object survives reloads, so a reloaded tab keeps its outbox.
+    function startOwnOutbox() {
+        GM_getTab(tab => {
+            if (!tab.seenOutboxId) {
+                tab.seenOutboxId = Math.random().toString(36).slice(2, 10);
+                GM_saveTab(tab);
+            }
+            ownOutboxKey = OUTBOX_PREFIX + tab.seenOutboxId;
+            ownItems = readItems(GM_getValue(ownOutboxKey, null), nowMinute());
+            subscribe(ownOutboxKey, false);
+            flushPendingWrites();
+        });
+    }
     function formatReloadCountdown(msRemaining) {
         const totalSeconds = Math.max(0, Math.ceil(msRemaining / 1000));
         const minutes = Math.floor(totalSeconds / 60);
@@ -262,28 +418,19 @@
     }
 
     if (isNeokyoSearch()) {
-        console.info(`[Cross-Market Seen Item Highlighter] Neokyo userscript active on ${location.pathname}; shared registry has ${Object.keys(itemRegistry).length} records.`);
-    }
-
-    function readStoredRegistry() {
-        const stored = GM_getValue(REGISTRY_KEY, {});
-        return stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
-    }
-
-    // REVIEW(pruning): behavior at the cap is untested; recheck both callers, the registry refresh in processStateEngine and the detail-page paint check.
-    function pruneRegistry(registry) {
-        const registryKeys = Object.keys(registry);
-        const overflowCount = registryKeys.length - MAX_TRACKED_ITEMS;
-        if (overflowCount <= 0) return;
-        const discardableIds = registryKeys.filter(id => registry[id] === 'hide');
-        const itemsToRemove = Math.min(overflowCount, discardableIds.length);
-        for (let i = 0; i < itemsToRemove; i++) {
-            delete registry[discardableIds[i]];
-        }
+        console.info(`[Cross-Market Seen Item Highlighter] Neokyo userscript active on ${location.pathname}; ${knownKeys.size} stored items.`);
     }
 
     function isValidItemId(id) {
         return id.length <= MAX_ID_LENGTH && ID_PATTERN.test(id);
+    }
+
+    // Records an encounter once per visit; a new encounter also refreshes the item's purge clock.
+    function recordEncounter(key) {
+        if (encounteredThisVisit.has(key)) return;
+        encounteredThisVisit.add(key);
+        knownKeys.add(key);
+        pendingWrites.set(key, { s: nowMinute() });
     }
 
     function markSeen(itemId) {
@@ -294,33 +441,20 @@
             }
             return;
         }
-        itemRegistry[itemId] = 'hide';
-        pendingWrites.add(itemId);
+        recordEncounter(itemKey(itemId));
     }
 
-    // GM_setValue returns nothing, so success is confirmed by reading the value back.
-    function saveVerified(registry) {
-        GM_setValue(REGISTRY_KEY, registry);
-        const saved = readStoredRegistry();
-        const ids = Object.keys(registry);
-        const missing = ids.filter(id => saved[id] !== registry[id]);
-        if (missing.length > 0) {
-            throw new Error(`${missing.length} of ${ids.length} items were missing after saving`);
-        }
-        return saved;
-    }
-
-    // Merges with the latest stored copy so writes from other tabs are not overwritten.
+    // Only this tab writes its outbox, so nothing from other tabs needs merging.
     function flushPendingWrites() {
-        if (pendingWrites.size === 0 || Date.now() < writeRetryAt) return;
-        const ids = [...pendingWrites];
+        if (pendingWrites.size === 0 || !ownOutboxKey || Date.now() < writeRetryAt) return;
+        const entries = [...pendingWrites];
+        const items = { ...ownItems };
+        entries.forEach(([key, entry]) => mergeEntry(items, key, entry));
+        limitItems(items, nowMinute());
         try {
-            const latest = readStoredRegistry();
-            ids.forEach(id => { latest[id] = 'hide'; });
-            pruneRegistry(latest);
-            const saved = saveVerified(latest);
-            ids.forEach(id => pendingWrites.delete(id));
-            itemRegistry = saved;
+            writeOutbox(ownOutboxKey, items);
+            ownItems = items;
+            entries.forEach(([key, entry]) => { if (pendingWrites.get(key) === entry) pendingWrites.delete(key); });
             writeRetryAt = 0;
             writeRetryDelay = 5000;
             lastWriteError = '';
@@ -329,26 +463,30 @@
             writeRetryDelay = Math.min(writeRetryDelay * 2, 60000);
             const errorKey = `${error?.name || 'Error'}: ${error?.message || error}`;
             if (errorKey !== lastWriteError) {
-                console.error(`[Cross-Market Seen Item Highlighter] Saving ${ids.length} seen items failed; will retry.`, error);
+                console.error(`[Cross-Market Seen Item Highlighter] Saving ${entries.length} seen items failed; will retry.`, error);
                 lastWriteError = errorKey;
             }
         }
     }
 
-    function downloadBackup() {
-        const registry = readStoredRegistry();
-        pendingWrites.forEach(id => { registry[id] = 'hide'; });
-        downloadRegistry(registry);
+    function currentItems() {
+        const items = readAllItems();
+        pendingWrites.forEach((entry, key) => mergeEntry(items, key, entry));
+        return items;
     }
 
-    function downloadRegistry(registry) {
+    function downloadBackup() {
+        downloadItems(currentItems());
+    }
+
+    function downloadItems(items) {
         const backup = {
             format: BACKUP_FORMAT,
-            version: 1,
+            version: 2,
             exportedAt: new Date().toISOString(),
-            itemCount: Object.keys(registry).length,
+            itemCount: Object.keys(items).length,
             migratedOrigins: GM_getValue(MIGRATED_ORIGINS_KEY, []),
-            registry
+            items
         };
         const url = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }));
         const anchor = document.createElement('a');
@@ -393,67 +531,15 @@
         return { clean, fixed, invalid };
     }
 
-    function countInvalidStoredIds() {
-        return Object.entries(readStoredRegistry())
-            .filter(([id, value]) => typeof value !== 'string' || !isValidItemId(id)).length;
-    }
-
     function fixExample(fixed) {
         return fixed.length > 0 ? ` (e.g. "${fixed[0][0]}" -> "${fixed[0][1]}")` : '';
     }
 
-    function listInvalidEntries(invalid, source) {
-        const lines = invalid.map(([id, value]) => describeInvalidEntry(id, value));
-        console.warn(`[Cross-Market Seen Item Highlighter] ${invalid.length} invalid entries in ${source}:\n${lines.join('\n')}`);
+    function listInvalidEntries(lines, source) {
+        console.warn(`[Cross-Market Seen Item Highlighter] ${lines.length} invalid entries in ${source}:\n${lines.join('\n')}`);
         const shown = lines.slice(0, MAX_LISTED_PROBLEMS);
         const more = lines.length > shown.length ? `\n...and ${lines.length - shown.length} more (see console)` : '';
         return `${shown.join('\n')}${more}`;
-    }
-
-    // Throws unless the key reads back with exactly the written entries.
-    function writeVerified(key, registry) {
-        GM_setValue(key, registry);
-        const saved = GM_getValue(key, null);
-        const ids = Object.keys(registry);
-        if (!saved || typeof saved !== 'object' || Array.isArray(saved)
-            || Object.keys(saved).length !== ids.length || ids.some(id => saved[id] !== registry[id])) {
-            throw new Error(`${key} did not read back as written`);
-        }
-    }
-
-    // Main key is written only after the snapshot and a staged copy verified; returns true on success.
-    function commitRegistry(candidate) {
-        const before = readStoredRegistry();
-        try {
-            writeVerified(SNAPSHOT_KEY, before);
-            writeVerified(STAGED_KEY, candidate);
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Could not prepare the change; stored data was not touched.', error);
-            GM_deleteValue(STAGED_KEY);
-            window.alert('Failed: the new data could not be saved. Stored data was not changed.');
-            return false;
-        }
-        try {
-            writeVerified(REGISTRY_KEY, candidate);
-            GM_deleteValue(STAGED_KEY);
-            itemRegistry = readStoredRegistry();
-            pendingWrites.clear();
-            console.info(`[Cross-Market Seen Item Highlighter] Change saved. Previous registry kept in ${SNAPSHOT_KEY} until the next change.`);
-            return true;
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);
-        }
-        try {
-            writeVerified(REGISTRY_KEY, before);
-            GM_deleteValue(STAGED_KEY);
-            window.alert('Failed: the data could not be saved. Previous data was put back.');
-        } catch (error) {
-            console.error(`[Cross-Market Seen Item Highlighter] Putting previous data back failed. A copy is in ${SNAPSHOT_KEY}.`, error);
-            if (window.confirm('Failed: the data could not be saved, and putting the previous data back also failed.\n\nOK = download the previous data as a backup file. Restore it later with "Restore data".')) {
-                downloadRegistry(before);
-            }
-        }
-        return false;
     }
 
     function parseBackup(text) {
@@ -463,70 +549,110 @@
         } catch {
             backup = null;
         }
-        const registry = backup?.registry;
-        if (backup?.format !== BACKUP_FORMAT || !registry || typeof registry !== 'object' || Array.isArray(registry)) {
+        const valid = backup?.format === BACKUP_FORMAT
+            && (backup.version === 2 ? isPlainObject(backup.items) : isPlainObject(backup.registry));
+        if (!valid) {
             window.alert('Import failed: this is not a seen-items backup file.');
             return null;
         }
-        return registry;
+        return backup;
+    }
+
+    // Version 1 files list IDs only; their items count as seen at import time.
+    function readBackupItems(backup) {
+        const now = nowMinute();
+        const items = {};
+        if (backup.version === 2) {
+            const invalid = [];
+            let expired = 0;
+            Object.entries(backup.items).forEach(([key, entry]) => {
+                if (!isValidKey(key) || !isPlainObject(entry)) invalid.push(`"${key}": not a valid item entry`);
+                else if (isExpired(normalizeEntry(entry, now), now)) expired++;
+                else items[key] = normalizeEntry(entry, now);
+            });
+            return { items, fixed: [], invalid, expired };
+        }
+        const { clean, fixed, invalid } = sanitizeRegistry(backup.registry);
+        Object.keys(clean).forEach(id => { items[itemKey(id)] = { s: now }; });
+        return { items, fixed, invalid: invalid.map(([id, value]) => describeInvalidEntry(id, value)), expired: 0 };
     }
 
     function importBackup(text, mode) {
-        const registry = parseBackup(text);
-        if (!registry) return;
-        const { clean: incoming, fixed, invalid } = sanitizeRegistry(registry);
+        const backup = parseBackup(text);
+        if (!backup) return;
+        const { items: incoming, fixed, invalid, expired } = readBackupItems(backup);
         const action = mode === 'merge' ? 'merge' : 'restore';
         if (invalid.length > 0 && !window.confirm(`${invalid.length} entries in the file are invalid and cannot be fixed:\n\n${listInvalidEntries(invalid, 'the backup file')}\n\nSkip them and continue the ${action}?`)) {
             return;
         }
-        const current = readStoredRegistry();
+        const current = currentItems();
         const currentCount = Object.keys(current).length;
-        const incomingIds = Object.keys(incoming);
-        const matching = incomingIds.filter(id => Object.hasOwn(current, id)).length;
-        let candidate;
-        let preview;
-        if (mode === 'merge') {
-            candidate = { ...current };
-            incomingIds.forEach(id => { if (!Object.hasOwn(candidate, id)) candidate[id] = incoming[id]; });
-            preview = `Add ${incomingIds.length - matching} new items. ${matching} incoming items already stored. ${currentCount - matching} existing items are not in the file and will be kept.`;
-        } else {
-            candidate = { ...incoming };
-            preview = `Replace all ${currentCount} stored items with the ${incomingIds.length} items from the file. ${currentCount - matching} stored items are not in the file and will be lost.`;
-        }
-        pendingWrites.forEach(id => { candidate[id] = 'hide'; });
+        const incomingKeys = Object.keys(incoming);
+        const matching = incomingKeys.filter(key => Object.hasOwn(current, key)).length;
+        const candidate = mode === 'merge' ? { ...ownItems } : {};
+        if (mode === 'merge') pendingWrites.forEach((entry, key) => mergeEntry(candidate, key, entry));
+        incomingKeys.forEach(key => mergeEntry(candidate, key, incoming[key]));
+        const preview = mode === 'merge'
+            ? `Add ${incomingKeys.length - matching} new items. ${matching} incoming items already stored. ${currentCount - matching} existing items are not in the file and will be kept.`
+            : `Replace all ${currentCount} stored items with the ${incomingKeys.length} items from the file. ${currentCount - matching} stored items are not in the file and will be lost.`;
         const notes = [preview];
         if (fixed.length > 0) notes.push(`${fixed.length} legacy IDs will be fixed${fixExample(fixed)}.`);
-        const unprunedCount = Object.keys(candidate).length;
-        pruneRegistry(candidate);
-        const prunedCount = unprunedCount - Object.keys(candidate).length;
-        if (prunedCount > 0) notes.push(`${prunedCount} oldest items will be removed to stay within ${MAX_TRACKED_ITEMS} items.`);
+        if (expired > 0) notes.push(`${expired} items not seen for over 7 days are skipped.`);
+        const pruned = limitItems(candidate, nowMinute());
+        if (pruned > 0) notes.push(`${pruned} oldest items will be removed to stay within ${MAX_TRACKED_ITEMS} items.`);
         if (!window.confirm(notes.join('\n\n'))) return;
-        if (commitRegistry(candidate)) {
+        const saved = mode === 'merge' ? commitOwnItems(candidate, current) : replaceAllItems(candidate, current);
+        if (saved) {
             const label = mode === 'merge' ? 'Merge' : 'Restore';
-            window.alert(`${label} complete: ${Object.keys(itemRegistry).length} items stored. Reload to hide imported items on this page.`);
+            window.alert(`${label} complete: ${Object.keys(currentItems()).length} items stored. Reload to hide imported items on this page.`);
         }
-        invalidStoredCount = countInvalidStoredIds();
         updatePanel();
     }
 
-    function fixStoredIds() {
-        const { clean, fixed, invalid } = sanitizeRegistry(readStoredRegistry());
-        const unfixable = invalid.length > 0
-            ? `\n\n${invalid.length} invalid IDs cannot be fixed and will stay:\n${listInvalidEntries(invalid, 'stored data')}`
-            : '';
-        if (fixed.length === 0) {
-            window.alert(`Nothing to fix automatically.${unfixable}`);
-        } else if (window.confirm(`Fix ${fixed.length} legacy IDs${fixExample(fixed)}.${unfixable}`)) {
-            const candidate = { ...clean, ...Object.fromEntries(invalid) };
-            pendingWrites.forEach(id => { candidate[id] = 'hide'; });
-            if (commitRegistry(candidate)) {
-                window.alert(`Fixed ${fixed.length} IDs. ${Object.keys(itemRegistry).length} items stored.`);
+    // Writes this tab's outbox; on failure puts the previous outbox back or offers the data as a download.
+    function commitOwnItems(items, current) {
+        if (!ownOutboxKey) {
+            window.alert('Failed: this tab is not ready yet. Stored data was not changed.');
+            return false;
+        }
+        const previous = ownItems;
+        try {
+            writeOutbox(ownOutboxKey, items);
+            ownItems = items;
+            pendingWrites.clear();
+            Object.keys(items).forEach(key => knownKeys.add(key));
+            return true;
+        } catch (error) {
+            console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);
+        }
+        try {
+            writeOutbox(ownOutboxKey, previous);
+            window.alert('Failed: the data could not be saved. Previous data was put back.');
+        } catch (error) {
+            console.error('[Cross-Market Seen Item Highlighter] Putting previous data back failed.', error);
+            if (window.confirm('Failed: the data could not be saved, and putting the previous data back also failed.\n\nOK = download the previous data as a backup file. Restore it later with "Restore data".')) {
+                downloadItems(current);
             }
         }
-        invalidStoredCount = countInvalidStoredIds();
-        updatePanel();
+        return false;
     }
 
+    // Keeps a snapshot, writes the file's items to this tab's outbox, then removes the cache and other outboxes.
+    function replaceAllItems(items, current) {
+        try {
+            writeOutbox(SNAPSHOT_KEY, current);
+        } catch (error) {
+            console.error('[Cross-Market Seen Item Highlighter] Could not keep a snapshot; stored data was not touched.', error);
+            window.alert('Failed: the new data could not be saved. Stored data was not changed.');
+            return false;
+        }
+        if (!commitOwnItems(items, current)) return false;
+        GM_listValues().filter(key => isItemStoreKey(key) && key !== ownOutboxKey).forEach(key => GM_deleteValue(key));
+        knownKeys.clear();
+        Object.keys(items).forEach(key => knownKeys.add(key));
+        console.info(`[Cross-Market Seen Item Highlighter] Restore saved. Previous items kept in ${SNAPSHOT_KEY} until the next restore.`);
+        return true;
+    }
     function chooseBackupFile(mode) {
         const input = document.createElement('input');
         input.type = 'file';
@@ -600,14 +726,13 @@
         const backup = createButton('Back up data', 'backup', downloadBackup);
         const restore = createButton('Restore data', 'restore', () => chooseBackupFile('replace'));
         const merge = createButton('Merge data', 'merge', () => chooseBackupFile('merge'));
-        const fix = createButton('Fix invalid IDs', 'fix-ids', fixStoredIds);
         const move = createButton('Move panel right', 'move-panel', movePanel);
         const dataMenu = document.createElement('details');
         const dataSummary = document.createElement('summary');
         dataSummary.textContent = 'Manage data';
         const dataActions = document.createElement('div');
         dataActions.className = 'data-actions';
-        dataActions.append(backup, restore, merge, fix);
+        dataActions.append(backup, restore, merge);
         dataMenu.append(dataSummary, dataActions);
         panel.append(total, hidden, pending, countdown, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
@@ -615,15 +740,14 @@
         panel.append(dataMenu, move);
         root.append(style, panel);
         document.body.append(host);
-        panelElements = { host, total, hidden, pending, countdown, toggle, reloadToggle, fix, move };
-        invalidStoredCount = countInvalidStoredIds();
+        panelElements = { host, total, hidden, pending, countdown, toggle, reloadToggle, move };
         applyPanelSide();
         updateReloadCountdown();
     }
 
     function updatePanel() {
         if (!panelElements) return;
-        panelElements.total.textContent = `Stored items: ${Object.keys(itemRegistry).length}`;
+        panelElements.total.textContent = `Stored items: ${knownKeys.size}`;
         panelElements.hidden.textContent = `Hidden on this page: ${hiddenElements.size}`;
         panelElements.pending.hidden = pendingWrites.size === 0;
         panelElements.pending.textContent = `Not yet saved: ${pendingWrites.size}`;
@@ -633,7 +757,6 @@
             panelElements.reloadToggle.textContent = ebayAutoReload ? 'Disable auto refresh' : 'Enable auto refresh';
             panelElements.reloadToggle.setAttribute('aria-pressed', String(ebayAutoReload));
         }
-        panelElements.fix.hidden = invalidStoredCount === 0;
         updateReloadCountdown();
     }
 
@@ -735,10 +858,10 @@
         const itemId = getItemId(location.href);
         if (!itemId) return true;
 
-        if (itemRegistry[itemId] !== 'hide') {
-            markSeen(itemId);
+        if (!knownKeys.has(itemKey(itemId))) {
             console.info(`[Cross-Market Seen Item Highlighter] Marked ZenMarket item ${itemId} as seen.`);
         }
+        markSeen(itemId);
         flushPendingWrites();
 
         return true;
@@ -769,8 +892,13 @@
         cards.forEach(card => {
             const itemId = getBuyeeRecommendationItemId(card);
             if (!itemId) return;
-            // REVIEW(pruning): the sets and the registry diverge only if IDs are pruned or replaced mid-visit.
-            if (seenAtPageLoad.has(itemId) || seenThisVisit.has(itemId) || itemRegistry[itemId] === 'hide') {
+            const key = itemKey(itemId);
+            if (seenAtPageLoad.has(key)) {
+                paintSeenItem(card);
+                recordEncounter(key);
+                return;
+            }
+            if (seenThisVisit.has(key) || knownKeys.has(key)) {
                 paintSeenItem(card);
                 return;
             }
@@ -783,7 +911,7 @@
 
             if (hasCompletelyLeftScreen || visibleAtBottomSweep) {
                 markSeen(itemId);
-                seenThisVisit.add(itemId);
+                seenThisVisit.add(key);
                 paintSeenItem(card);
             }
         });
@@ -799,12 +927,7 @@
             neokyoProcessEntryReported = true;
         }
 
-        const sharedRegistry = GM_getValue(REGISTRY_KEY, itemRegistry);
-        if (sharedRegistry && typeof sharedRegistry === 'object' && !Array.isArray(sharedRegistry)) {
-            // REVIEW(pruning): pruned IDs vanish from the live registry here but stay in seenAtPageLoad.
-            itemRegistry = sharedRegistry;
-            pendingWrites.forEach(id => { itemRegistry[id] = 'hide'; });
-        }
+        subscribeStoredKeys();
 
         if (processZenMarketItemPage()) return;
         if (processBuyeeItemRecommendations()) return;
@@ -821,9 +944,9 @@
             const sampleId = sampleLink ? getItemId(sampleLink.href) : null;
             const previouslySeenCount = cardLinks.filter(link => {
                 const id = link ? getItemId(link.href) : null;
-                return id && itemRegistry[id] === 'hide';
+                return id && knownKeys.has(itemKey(id));
             }).length;
-            console.info(`[Cross-Market Seen Item Highlighter] Neokyo scan: ${cards.length} cards, ${cardLinks.length} Mercari product links, sample ID ${sampleId || 'none'}, ${previouslySeenCount} already in shared registry.`);
+            console.info(`[Cross-Market Seen Item Highlighter] Neokyo scan: ${cards.length} cards, ${cardLinks.length} Mercari product links, sample ID ${sampleId || 'none'}, ${previouslySeenCount} already stored.`);
             neokyoCardDiagnosticReported = true;
         }
 
@@ -839,17 +962,19 @@
 
             if (!itemId) return;
             if (isBuyeeSite() && ['jdirectitems', 'auction', 'item', 'search', 'mercari'].includes(itemId)) return;
+            const key = itemKey(itemId);
 
-            if (seenAtPageLoad.has(itemId)) {
+            if (seenAtPageLoad.has(key)) {
                 hideSeenItem(card);
+                recordEncounter(key);
                 return;
             }
 
-            if (seenThisVisit.has(itemId)) {
+            if (seenThisVisit.has(key)) {
                 paintSeenItem(card);
                 return;
             }
-            if (itemRegistry[itemId] === 'hide') return;
+            if (knownKeys.has(key)) return;
 
             const position = card.getBoundingClientRect();
             const hasCompletelyLeftScreen = (position.bottom < 0);
@@ -857,7 +982,7 @@
 
             if (hasCompletelyLeftScreen || visibleAtBottomSweep) {
                 markSeen(itemId);
-                seenThisVisit.add(itemId);
+                seenThisVisit.add(key);
                 paintSeenItem(card);
                 window.dispatchEvent(new CustomEvent('buyeeItemSeen', { detail: { id: itemId } }));
                 console.log(itemId + " added as hidden");

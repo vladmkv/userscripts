@@ -41,24 +41,29 @@ user-owned scripts are not affiliated with the supported websites.
 
 ## Seen Item Highlighter
 
-Uses one Tampermonkey registry across Buyee, ZenMarket and Neokyo. Search cards
+Uses one Tampermonkey store across Buyee, ZenMarket, Neokyo and eBay. Search cards
 whose IDs were already stored when the page loaded are hidden. Items newly seen
 during the current visit receive a pale red background and dashed red frame, but
 remain visible until reload. After reload, those saved items are hidden too. Grid
 wrappers are hidden along with cards where supported.
 
-Newly seen items are saved in one batch per scan. The batch is merged with the
-latest stored registry, then read back to confirm every item was saved. Items that
-fail confirmation stay pending and are retried with backoff (5 s doubling to 60 s).
+Each tab saves what it sees in its own outbox (`outbox_<tab>`), with the minute it was
+last seen; only that tab writes it, so tabs never overwrite each other. A reload keeps
+the tab's outbox. Items are saved in one batch per scan and read back to confirm every
+item was saved. Items that fail confirmation stay pending and are retried with backoff
+(5 s doubling to 60 s). Items hidden or shown on a page refresh their time once per visit.
+An item not seen for over 7 days is forgotten (180 days once marked `hide`); outboxes
+with nothing left are removed at page load.
 
 Search pages show a lower-left panel with the stored item count, the number of
 items hidden on the current page, any unsaved items, a "Show hidden items" toggle,
 "Back up data", "Restore data" and a button that moves the panel between the
 lower-left and lower-right corners; the chosen side is remembered. The toggle only
 changes the current page and resets on reload. The backup downloads a JSON file
-containing the registry and migration markers. Restore accepts only such files and
-asks each time whether to merge the backup into the stored items or replace them.
-Restored items are hidden after the next reload.
+(version 2: items with their last-seen minute). Merge adds a file's items; Restore
+replaces all stored items after a preview, keeps the previous items in
+`seen_items_previous`, and removes other tabs' outboxes. Version 1 files still import;
+their items count as seen at import time. Imported items are hidden after the next reload.
 
 Search items are recorded when their cards leave the viewport above it, or during
 a bottom-of-page scan, including Buyee Mercari. The opened detail page remains
@@ -69,7 +74,7 @@ Unseen recommendations become seen when scrolled fully above the viewport or
 during a bottom sweep; the currently opened Buyee item is not newly marked by this path.
 On search pages, records added in other tabs do not change the current page's
 startup snapshot; reload to hide those items. Buyee recommendations can be framed
-from the latest shared registry during subsequent scans.
+from items other tabs store during subsequent scans.
 
 Search pages reload after a random 5-10 minutes. The panel counts down to that
 reload; recent scrolling (within 30 seconds) or unsaved marks postpone it by one
@@ -77,13 +82,15 @@ minute. While unseen search cards remain, the tab title alternates red/blue circ
 markers with their count. Detail recommendations do not start these search-only
 reload/title features.
 
-The shared registry uses Tampermonkey storage. For origins marked as migrated,
-the updated highlighter removes the obsolete `buyee_item_registry` localStorage
-copy once and preserves the shared registry. If an origin has no migration marker,
-its legacy localStorage is left untouched. Raw item IDs are retained for
-compatibility, so unrelated marketplaces with colliding IDs cannot be
-distinguished. Concurrent tab writes are not transactional. The registry retains
-up to 60,000 seen records under normal operation.
+On first load, the earlier registry `buyee_item_registry` is copied once into
+`outbox_migrated` (every item counts as seen at that moment, so items not seen again
+are forgotten about a week later); the old key is kept unchanged for a downgrade, and
+items seen after the upgrade are not in it. For Buyee origins marked as migrated, the
+obsolete `buyee_item_registry` localStorage copy is removed once; without a migration
+marker, legacy localStorage is left untouched. Item keys are `/<id>`: the marketplace
+part before the slash stays empty for now, so unrelated marketplaces with colliding IDs
+cannot be distinguished. IDs longer than 100 characters are not stored. One tab's
+outbox keeps at most 60,000 items.
 
 Current Neokyo searches: Yahoo Auction, Mercari, Yahoo Flea Market. Selectors depend
 on site markup and may need maintenance. Matching a userscript URL alone does not

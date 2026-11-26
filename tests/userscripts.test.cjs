@@ -129,6 +129,68 @@ function panelText(body) {
     return section.children.filter(node => node.tag === 'p' && !node.hidden).map(node => node.textContent);
 }
 
+const MINUTE_MS = 60000;
+const DAY_MINUTES = 1440;
+const minuteNow = () => Math.floor(Date.now() / MINUTE_MS);
+const isOutboxKey = key => key === 'cache' || key.startsWith('outbox_');
+
+// Tampermonkey storage, tab, and change-listener fakes shared by the highlighter harnesses.
+function fakeGm(storage, writes, options = {}) {
+    let tabObject = structuredClone(options.tab ?? {});
+    const listeners = [];
+    const notify = (key, oldValue, newValue, remote) => {
+        listeners.filter(listener => listener.key === key)
+            .forEach(listener => listener.callback(key, structuredClone(oldValue), structuredClone(newValue), remote));
+    };
+    const api = {
+        GM_getValue: (key, fallback) => structuredClone(storage[key] ?? fallback),
+        GM_setValue: (key, value) => {
+            writes.push(key);
+            const oldValue = storage[key];
+            if (options.setValue) options.setValue(key, value, storage);
+            else storage[key] = structuredClone(value);
+            notify(key, oldValue, storage[key], false);
+        },
+        GM_deleteValue: key => {
+            const oldValue = storage[key];
+            delete storage[key];
+            notify(key, oldValue, undefined, false);
+        },
+        GM_listValues: () => Object.keys(storage),
+        GM_addValueChangeListener: (key, callback) => listeners.push({ key, callback }),
+        GM_getTab: callback => callback(structuredClone(tabObject)),
+        GM_saveTab: tab => { tabObject = structuredClone(tab); }
+    };
+    return {
+        api,
+        tab: () => tabObject,
+        fromOtherTab(key, value) {
+            const oldValue = storage[key];
+            if (value === undefined) delete storage[key];
+            else storage[key] = structuredClone(value);
+            notify(key, oldValue, value, true);
+        }
+    };
+}
+
+// All items in the cache and every outbox, newest time per key.
+function storedItems(storage) {
+    const items = {};
+    for (const [key, value] of Object.entries(storage)) {
+        if (!isOutboxKey(key)) continue;
+        for (const [itemKey, entry] of Object.entries(value.items)) {
+            if (!items[itemKey] || entry.s > items[itemKey].s) items[itemKey] = entry;
+        }
+    }
+    return items;
+}
+
+const stored = (storage, id) => storedItems(storage)[`/${id}`];
+const ownOutboxKey = result => `outbox_${result.tab().seenOutboxId}`;
+const ownWrites = result => result.writes.filter(key => key === ownOutboxKey(result));
+const outbox = items => ({ last: 1, items });
+const migrated = extra => ({ seen_storage_migrated_at: 1, ...extra });
+
 function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBottom = false, options = {}) {
     const location = new URL(pageUrl);
     const id = location.hostname === 'www.ebay.com'
@@ -172,16 +234,11 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         static createObjectURL(blob) { blobs.push(blob); return 'blob:test'; }
         static revokeObjectURL() {}
     };
+    const gm = fakeGm(storage, writes, options);
     const context = {
         URL: TestURL, Blob, location,
         console: { info() {}, log() {}, warn() {}, error(...args) { if (!options.allowErrors) throw args.at(-1); errors.push(args); } },
-        GM_getValue: (key, fallback) => structuredClone(storage[key] ?? fallback),
-        GM_setValue: (key, value) => {
-            writes.push(key);
-            if (options.setValue) return options.setValue(key, value, storage);
-            storage[key] = structuredClone(value);
-        },
-        GM_deleteValue: key => { delete storage[key]; },
+        ...gm.api,
         unsafeWindow: { localStorage: legacyLocalStorage },
         document: {
             title: 'Item results',
@@ -222,8 +279,8 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     const restore = text => importFile('restore', text);
     const merge = text => importFile('merge', text);
     return {
-        card, cardSelectors, wrapper, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore, merge,
-        timers, intervals, windowListeners, reloads: () => reloads
+        card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore, merge,
+        timers, intervals, windowListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab
     };
 }
 
@@ -269,17 +326,14 @@ function scanBuyeeDetailRecommendations(pageUrl, cards, existingStorage, options
     const events = [];
     const windowListeners = {};
     let tick;
+    const gm = fakeGm(storage, writes, options);
 
     const context = {
         URL,
         Blob,
         location,
         console: { info() {}, log() {}, warn() {}, error(error) { throw error; } },
-        GM_getValue: (key, fallback) => structuredClone(storage[key] ?? fallback),
-        GM_setValue: (key, value) => {
-            writes.push(key);
-            storage[key] = structuredClone(value);
-        },
+        ...gm.api,
         unsafeWindow: {
             localStorage: {
                 removeItem() {}
@@ -322,7 +376,9 @@ function scanBuyeeDetailRecommendations(pageUrl, cards, existingStorage, options
         body,
         document: context.document,
         windowListeners,
-        tick
+        tick,
+        tab: gm.tab,
+        fromOtherTab: gm.fromOtherTab
     };
 }
 
@@ -330,9 +386,9 @@ test('eBay search marks scrolled items, frames them, and hides them after reload
     const url = 'https://www.ebay.com/sch/293/i.html?_nkw=sony+watchman&_pgn=3';
     const item = 'https://www.ebay.com/itm/267830127486?hash=item3e5beb6b7e';
     const unseen = scan(url, item, false);
-    assert.equal(unseen.storage.buyee_item_registry[unseen.id], undefined);
+    assert.equal(stored(unseen.storage, unseen.id), undefined);
     const scrolled = scan(url, item, false, true);
-    assert.equal(scrolled.storage.buyee_item_registry.ebay_267830127486, 'hide');
+    assert.ok(stored(scrolled.storage, 'ebay_267830127486'));
     assert.equal(scrolled.card.style.border, '4px dashed #e74c3c');
     assert.ok(scrolled.cardSelectors.includes('a[href*="/itm/"]'));
     scrolled.tick();
@@ -350,7 +406,7 @@ test('eBay search accepts slug URLs, sweeps at the bottom, and schedules the tit
     assert.equal(unseen.document.title, '\u{1F534} (1) Item results');
     assert.equal(pendingTimers(unseen, 'tryAutoReload').length, 0);
     const swept = scan(url, item, false, false, undefined, true);
-    assert.equal(swept.storage.buyee_item_registry.ebay_267830127486, 'hide');
+    assert.ok(stored(swept.storage, 'ebay_267830127486'));
     assert.equal(swept.card.style.border, '4px dashed #e74c3c');
 });
 
@@ -380,10 +436,10 @@ test('eBay auto refresh defaults off and persists when enabled or disabled', () 
 test('eBay search ignores non-eBay item links and unrelated paths', () => {
     const url = 'https://www.ebay.com/sch/293/i.html';
     const foreign = scan(url, 'https://example.com/itm/267830127486', false, true);
-    assert.deepEqual(foreign.storage.buyee_item_registry, {});
+    assert.deepEqual(storedItems(foreign.storage), {});
     assert.equal(foreign.card.style.border, undefined);
     const unrelated = scan('https://www.ebay.com/sch/other', 'https://www.ebay.com/itm/267830127486', false, true);
-    assert.deepEqual(unrelated.storage.buyee_item_registry, {});
+    assert.deepEqual(storedItems(unrelated.storage), {});
     assert.equal(pendingTimers(unrelated, 'tryAutoReload').length, 0);
 });
 
@@ -398,7 +454,7 @@ for (const marketplace of ['yahoo', 'mercari', 'yahooFleaMarket']) {
             const unseen = scan(url, item, false);
             assert.equal(unseen.card.style.backgroundColor, undefined);
             const scrolled = scan(url, item, false, true);
-            assert.equal(scrolled.storage.buyee_item_registry[scrolled.id], 'hide');
+            assert.ok(stored(scrolled.storage, scrolled.id));
             assert.equal(scrolled.card.style.backgroundColor, '#fdf2f2');
             scrolled.tick();
             assert.equal(scrolled.wrapper.style.display, undefined);
@@ -425,7 +481,7 @@ for (const route of ['product', 'auction']) {
     test(`ZenMarket ${route} detail remains visible and records its ID`, () => {
         const item = `https://zenmarket.jp/${route}.aspx?itemCode=x1248934501`;
         const result = scan(item, item, false);
-        assert.equal(result.storage.buyee_item_registry[result.id], 'hide');
+        assert.ok(stored(result.storage, result.id));
         assert.equal(result.document.body.style.display, undefined);
         assert.equal(result.card.style.border, undefined);
         assert.equal(result.wrapper.style.display, undefined);
@@ -439,7 +495,7 @@ for (const marketplace of ['item', 'mercari']) {
             : 'https://buyee.jp/item/jdirectitems/auction/x1248934501';
         assert.equal(scan(url, item, true).card.style.display, 'none');
         const result = scan(url, item, false, true, undefined, marketplace === 'mercari');
-        assert.equal(result.storage.buyee_item_registry[result.id], 'hide');
+        assert.ok(stored(result.storage, result.id));
         assert.equal(result.card.style.border, '4px dashed #e74c3c');
         result.tick();
         assert.equal(result.card.style.display, undefined);
@@ -449,12 +505,12 @@ for (const marketplace of ['item', 'mercari']) {
 
 test('Buyee Mercari still requires a bottom sweep to mark unseen cards', () => {
     const result = scan('https://buyee.jp/mercari/search', 'https://buyee.jp/mercari/item/m42470092884', false, true);
-    assert.equal(result.storage.buyee_item_registry[result.id], 'hide');
+    assert.ok(stored(result.storage, result.id));
 });
 
 test('Buyee Mercari bottom sweep marks visible unseen cards', () => {
     const result = scan('https://buyee.jp/mercari/search', 'https://buyee.jp/mercari/item/m42470092884', false, false, undefined, true);
-    assert.equal(result.storage.buyee_item_registry[result.id], 'hide');
+    assert.ok(stored(result.storage, result.id));
 });
 
 test('Buyee detail pages do not hide cards or paint frames', () => {
@@ -502,7 +558,8 @@ for (const pageUrl of [
             assert.equal(card.style.display, undefined);
         }
 
-        assert.deepEqual(result.writes, []);
+        assert.equal(ownWrites(result).length, 1);
+        assert.deepEqual(Object.keys(ownOutbox(result).items).sort(), ['/1248800526', '/2JYT9KEfHQbS7hkiqhqnLD', '/x1248934501', '/z708672664']);
         assert.equal(result.events.length, 0);
         assert.equal(result.body.children.length, 0);
         assert.equal(result.document.title, 'Item results');
@@ -510,7 +567,7 @@ for (const pageUrl of [
     });
 }
 
-test('Buyee detail recommendations frame IDs saved by another tab after page load without writing', () => {
+test('Buyee detail recommendations frame IDs saved by another tab after page load without writing in that visit', () => {
     const pageUrl = 'https://buyee.jp/item/jdirectitems/auction/x1248934501';
     const cards = [createRecommendationCard(pageUrl, ['/mercari/item/mLateJoin'])];
     const storage = {
@@ -522,17 +579,17 @@ test('Buyee detail recommendations frame IDs saved by another tab after page loa
     const firstVisit = scanBuyeeDetailRecommendations(pageUrl, cards, storage);
     assert.equal(cards[0].style.border, undefined);
 
-    storage.buyee_item_registry.mLateJoin = 'hide';
+    firstVisit.fromOtherTab('outbox_other', outbox({ '/mLateJoin': { s: minuteNow() } }));
     firstVisit.tick();
     assert.equal(cards[0].style.border, '4px dashed #e74c3c');
     assert.equal(cards[0].style.display, undefined);
-    assert.deepEqual(firstVisit.writes, []);
+    assert.deepEqual(ownWrites(firstVisit), []);
     assert.equal(firstVisit.events.length, 0);
 
     const afterReloadCards = [createRecommendationCard(pageUrl, ['/mercari/item/mLateJoin'])];
     const afterReload = scanBuyeeDetailRecommendations(pageUrl, afterReloadCards, storage);
     assert.equal(afterReloadCards[0].style.border, '4px dashed #e74c3c');
-    assert.equal(afterReload.writes.length, 0);
+    assert.equal(ownWrites(afterReload).length, 1);
     assert.equal(afterReload.events.length, 0);
 });
 
@@ -553,19 +610,19 @@ test('Buyee detail recommendations mark unseen cards only after scroll-past and 
     result.tick();
     assert.equal(cards[0].style.border, '4px dashed #e74c3c');
     assert.equal(cards[1].style.border, undefined);
-    assert.equal(storage.buyee_item_registry.delayedUnseen, undefined);
+    assert.equal(stored(storage, 'delayedUnseen'), undefined);
 
     delayedPosition = { top: -220, bottom: -10 };
     result.windowListeners.scroll.forEach(listener => listener());
     assert.equal(cards[1].style.border, '4px dashed #e74c3c');
-    assert.equal(storage.buyee_item_registry.delayedUnseen, 'hide');
+    assert.ok(stored(storage, 'delayedUnseen'));
     assert.equal(cards[1].style.display, undefined);
     assert.equal(result.events.length, 0);
 
-    const writesAfterFirstMark = result.writes.filter(key => key === 'buyee_item_registry').length;
+    const writesAfterFirstMark = ownWrites(result).length;
     result.tick();
     result.windowListeners.scroll.forEach(listener => listener());
-    assert.equal(result.writes.filter(key => key === 'buyee_item_registry').length, writesAfterFirstMark);
+    assert.equal(ownWrites(result).length, writesAfterFirstMark);
 });
 
 test('Buyee detail recommendations mark visible unseen cards during bottom sweep', () => {
@@ -579,15 +636,15 @@ test('Buyee detail recommendations mark visible unseen cards during bottom sweep
 
     const result = scanBuyeeDetailRecommendations(pageUrl, cards, storage, { atBottom: true });
 
-    assert.equal(storage.buyee_item_registry.mBottomSweep, 'hide');
+    assert.ok(stored(storage, 'mBottomSweep'));
     assert.equal(cards[0].style.border, '4px dashed #e74c3c');
     assert.equal(cards[0].style.display, undefined);
     assert.equal(result.events.length, 0);
-    assert.equal(result.writes.includes('buyee_item_registry'), true);
+    assert.ok(ownWrites(result).length > 0);
 
-    const writesAfterFirstMark = result.writes.filter(key => key === 'buyee_item_registry').length;
+    const writesAfterFirstMark = ownWrites(result).length;
     result.tick();
-    assert.equal(result.writes.filter(key => key === 'buyee_item_registry').length, writesAfterFirstMark);
+    assert.equal(ownWrites(result).length, writesAfterFirstMark);
 });
 
 test('legacy Buyee localStorage is removed only after migration and shared data is kept', () => {
@@ -595,7 +652,7 @@ test('legacy Buyee localStorage is removed only after migration and shared data 
     const item = 'https://buyee.jp/item/jdirectitems/auction/x1248934501';
     const migrated = scan(url, item, true);
     assert.equal(migrated.legacyLocalStorage.buyee_item_registry, undefined);
-    assert.equal(migrated.storage.buyee_item_registry.x1248934501, 'hide');
+    assert.ok(stored(migrated.storage, 'x1248934501'));
     assert.deepEqual(migrated.storage.buyee_item_registry_legacy_cleanup_origins, ['https://buyee.jp']);
 
     const unmarkedStorage = { buyee_item_registry: {}, buyee_item_registry_migrated_origins: [] };
@@ -608,7 +665,7 @@ test('search panel shows counts, temporarily reveals hidden items and backs up s
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
     const result = scan(url, item, true);
-    result.storage.buyee_item_registry.other = 'hide';
+    result.fromOtherTab('outbox_other', outbox({ '/other': { s: minuteNow() } }));
     result.tick();
     const text = panelText(result.body);
     assert.deepEqual(text.slice(0, 2), ['Stored items: 2', 'Hidden on this page: 1']);
@@ -623,14 +680,15 @@ test('search panel shows counts, temporarily reveals hidden items and backs up s
     assert.equal(result.wrapper.style.display, '');
     toggle.listeners.click();
     assert.equal(result.wrapper.style.display, 'none');
-    assert.deepEqual(Object.keys(result.storage.buyee_item_registry).sort(), ['m42470092884', 'other']);
+    assert.deepEqual(Object.keys(storedItems(result.storage)).sort(), ['/m42470092884', '/other']);
 
     findByAction(result.body, 'backup').listeners.click();
     assert.equal(result.blobs.length, 1);
     const backup = JSON.parse(await result.blobs[0].text());
     assert.equal(backup.format, 'cross-market-seen-items-backup');
+    assert.equal(backup.version, 2);
     assert.equal(backup.itemCount, 2);
-    assert.deepEqual(backup.registry, { m42470092884: 'hide', other: 'hide' });
+    assert.deepEqual(Object.keys(backup.items).sort(), ['/m42470092884', '/other']);
     assert.deepEqual(backup.migratedOrigins, ['https://neokyo.com']);
 });
 
@@ -639,31 +697,28 @@ test('detail pages do not show the panel', () => {
     assert.equal(scan(item, item, false).body.children.length, 0);
 });
 
-test('newly seen items are saved once per scan and merged with other tabs', () => {
+test('newly seen items are saved once per scan, only to this tab\'s outbox', () => {
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
-    const result = scan(url, item, false, true, undefined, false, {
-        setValue(key, value, storage) {
-            storage[key] = { ...structuredClone(value), fromOtherTab: 'hide' };
-        }
-    });
-    assert.deepEqual(result.writes, ['buyee_item_registry']);
+    const otherTab = outbox({ '/fromOtherTab': { s: minuteNow() } });
+    const result = scan(url, item, false, true, migrated({ outbox_other: structuredClone(otherTab) }));
+    assert.deepEqual(result.writes, [ownOutboxKey(result)]);
     result.tick();
-    assert.deepEqual(result.writes, ['buyee_item_registry']);
-    assert.equal(result.storage.buyee_item_registry.fromOtherTab, 'hide');
+    assert.deepEqual(result.writes, [ownOutboxKey(result)]);
+    assert.deepEqual(result.storage.outbox_other, otherTab);
 });
 
 test('failed read-back keeps items pending and retries after backoff', () => {
-    let now = 1000;
+    let now = Date.now();
     let failing = true;
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
-    const result = scan(url, item, false, true, undefined, false, {
+    const result = scan(url, item, false, true, migrated(), false, {
         allowErrors: true,
         now: () => now,
         setValue(key, value, storage) { if (!failing) storage[key] = structuredClone(value); }
     });
-    assert.equal(result.storage.buyee_item_registry[result.id], undefined);
+    assert.equal(stored(result.storage, result.id), undefined);
     assert.equal(result.errors.length, 1);
     assert.ok(panelText(result.body).includes('Not yet saved: 1'));
 
@@ -673,11 +728,10 @@ test('failed read-back keeps items pending and retries after backoff', () => {
     now += 5000;
     result.tick();
     assert.equal(result.writes.length, 2);
-    assert.equal(result.storage.buyee_item_registry[result.id], 'hide');
+    assert.ok(stored(result.storage, result.id));
     assert.equal(result.errors.length, 1);
     assert.equal(panelText(result.body).some(text => text.startsWith('Not yet saved')), false);
 });
-
 test('highlighter panel starts lower-left and remembers a move to the right', () => {
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
@@ -710,23 +764,41 @@ function restoreFrom(backupRegistry, answers, options = {}) {
 
 const legacyId = 'c1236272384,conversionType=jdirectitems_auction_DirectSearch';
 
+const storedKeys = storage => Object.keys(storedItems(storage)).sort();
+
 test('restore replaces stored data after a preview of the loss', async () => {
     const { result, alerts, prompts, text } = restoreFrom({ restored: 'hide', current: 'kept' }, [true],
         { storage: { buyee_item_registry: { current: 'hide', old: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] } });
     await result.restore(text);
     assert.equal(prompts[0], 'Replace all 2 stored items with the 2 items from the file. 1 stored items are not in the file and will be lost.');
-    assert.deepEqual(result.storage.buyee_item_registry, { restored: 'hide', current: 'kept' });
-    assert.deepEqual(result.storage.buyee_item_registry_previous, { current: 'hide', old: 'hide' });
-    assert.equal('buyee_item_registry_staged' in result.storage, false);
+    assert.deepEqual(storedKeys(result.storage), ['/current', '/restored']);
+    assert.deepEqual(Object.keys(ownOutbox(result).items).sort(), ['/current', '/restored']);
+    assert.equal('outbox_migrated' in result.storage, false);
+    assert.deepEqual(Object.keys(result.storage.seen_items_previous.items).sort(), ['/current', '/old']);
     assert.match(alerts[0], /^Restore complete: 2 items stored/);
 });
 
-test('merge adds new incoming IDs after existing ones and keeps existing values', async () => {
+test('restore removes outboxes of other tabs and they do not write old items back', async () => {
+    const { result, text } = restoreFrom({ restored: 'hide' }, [true],
+        { storage: migrated({ outbox_other: outbox({ '/fromOtherTab': { s: minuteNow() } }) }) });
+    await result.restore(text);
+    assert.deepEqual(storedKeys(result.storage), ['/restored']);
+});
+
+test('items on the page that a restore removed are not written back during the visit', async () => {
+    const { result, text } = restoreFrom({ restored: 'hide' }, [true],
+        { storage: migrated({ outbox_other: outbox({ '/m42470092884': { s: minuteNow() } }) }) });
+    await result.restore(text);
+    result.tick();
+    assert.deepEqual(storedKeys(result.storage), ['/restored']);
+});
+
+test('merge adds new incoming IDs and keeps existing items', async () => {
     const storage = { buyee_item_registry: { a: 'kept', b: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] };
     const { result, alerts, prompts, text } = restoreFrom({ c: 'hide', a: 'hide', d: 'hide' }, [true], { storage });
     await result.merge(text);
     assert.equal(prompts[0], 'Add 2 new items. 1 incoming items already stored. 1 existing items are not in the file and will be kept.');
-    assert.deepEqual(Object.entries(result.storage.buyee_item_registry), [['a', 'kept'], ['b', 'hide'], ['c', 'hide'], ['d', 'hide']]);
+    assert.deepEqual(storedKeys(result.storage), ['/a', '/b', '/c', '/d']);
     assert.match(alerts[0], /^Merge complete: 4 items stored/);
 });
 
@@ -734,17 +806,37 @@ for (const action of ['restore', 'merge']) {
     test(`${action} preview cancel changes nothing`, async () => {
         const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [false]);
         await result[action](text);
-        assert.deepEqual(result.storage.buyee_item_registry, { current: 'hide' });
-        assert.equal('buyee_item_registry_previous' in result.storage, false);
+        assert.deepEqual(storedKeys(result.storage), ['/current']);
+        assert.equal('seen_items_previous' in result.storage, false);
         assert.equal(alerts.length, 0);
     });
 }
+
+test('backups are written as version 2 with times and imported with them', async () => {
+    const seenAt = minuteNow() - 2 * DAY_MINUTES;
+    const file = JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2,
+        items: { '/kept': { s: seenAt }, '/badTime': { s: 'x' }, '/tooOld': { s: minuteNow() - 8 * DAY_MINUTES }, 'no-slash': { s: seenAt }, '/notObject': 5 } });
+    const { result, prompts } = restoreFrom(file, [true, true]);
+    await result.merge(file);
+    assert.match(prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"no-slash": not a valid item entry\n"\/notObject": not a valid item entry\n\n/);
+    assert.match(prompts[1], /\n\n1 items not seen for over 7 days are skipped\.$/);
+    const items = storedItems(result.storage);
+    assert.equal(items['/kept'].s, seenAt);
+    assert.ok(items['/badTime'].s >= minuteNow() - 1);
+    assert.equal(items['/tooOld'], undefined);
+
+    findByAction(result.body, 'backup').listeners.click();
+    const backup = JSON.parse(await result.blobs.at(-1).text());
+    assert.equal(backup.version, 2);
+    assert.equal(backup.itemCount, 3);
+    assert.equal(backup.items['/kept'].s, seenAt);
+});
 
 test('import accepts colon IDs and fixes legacy IDs in the preview', async () => {
     const { result, prompts, text } = restoreFrom({ 'matsucame:10074308': 'hide', [legacyId]: 'hide' }, [true]);
     await result.merge(text);
     assert.match(prompts[0], /\n\n1 legacy IDs will be fixed \(e\.g\. "c1236272384,conversionType=jdirectitems_auction_DirectSearch" -> "c1236272384"\)\.$/);
-    assert.deepEqual(result.storage.buyee_item_registry, { current: 'hide', 'matsucame:10074308': 'hide', c1236272384: 'hide' });
+    assert.deepEqual(storedKeys(result.storage), ['/c1236272384', '/current', '/matsucame:10074308']);
 });
 
 test('import lists unfixable entries and skips them only when confirmed', async () => {
@@ -752,13 +844,13 @@ test('import lists unfixable entries and skips them only when confirmed', async 
     const skipped = restoreFrom(backup, [true, true]);
     await skipped.result.merge(skipped.text);
     assert.match(skipped.prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"bad id": character " " not allowed\n"num": value is a number, not text\n\nSkip them and continue the merge\?$/);
-    assert.deepEqual(skipped.result.storage.buyee_item_registry, { current: 'hide', good: 'hide' });
+    assert.deepEqual(storedKeys(skipped.result.storage), ['/current', '/good']);
 
     const cancelled = restoreFrom(backup, [false]);
     await cancelled.result.restore(cancelled.text);
     assert.match(cancelled.prompts[0], /continue the restore\?$/);
     assert.equal(cancelled.prompts.length, 1);
-    assert.deepEqual(cancelled.result.storage.buyee_item_registry, { current: 'hide' });
+    assert.deepEqual(storedKeys(cancelled.result.storage), ['/current']);
 });
 
 test('import lists at most ten invalid entries in the dialog', async () => {
@@ -770,69 +862,61 @@ test('import lists at most ten invalid entries in the dialog', async () => {
 
 test('import rejects files that are not seen-item backups', async () => {
     for (const text of ['not json', JSON.stringify({ registry: { a: 'hide' } }),
-        JSON.stringify({ format: 'cross-market-seen-items-backup', registry: ['a'] })]) {
-        const restore = restoreFrom(text, [true]);
-        await restore.result.restore(restore.text);
-        assert.deepEqual(restore.result.storage.buyee_item_registry, { current: 'hide' });
+        JSON.stringify({ format: 'cross-market-seen-items-backup', registry: ['a'] }),
+        JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2, items: ['a'] })]) {
+        const restore = restoreFrom(text, []);
+        await restore.result.restore(text);
+        assert.deepEqual(storedKeys(restore.result.storage), ['/current']);
         assert.match(restore.alerts[0], /not a seen-items backup/);
     }
 });
 
-test('merge preview reports items pruned at the cap', async () => {
-    const current = Object.fromEntries(Array.from({ length: 60000 }, (_, i) => [`s${i}`, 'hide']));
-    const storage = { buyee_item_registry: current, buyee_item_registry_migrated_origins: ['https://neokyo.com'] };
-    const { result, prompts, text } = restoreFrom({ n1: 'hide', n2: 'hide' }, [true], { storage });
-    await result.merge(text);
+test('merge preview reports the oldest items pruned at the cap', async () => {
+    const now = minuteNow();
+    const items = { '/old1': { s: now - 9000 }, '/old2': { s: now - 8999 } };
+    for (let i = 0; i < 60000; i++) items[`/n${i}`] = { s: now };
+    const file = JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2, items });
+    const { result, prompts } = restoreFrom(file, [true], { storage: migrated() });
+    await result.merge(file);
     assert.match(prompts[0], /\n\n2 oldest items will be removed to stay within 60000 items\.$/);
-    const saved = result.storage.buyee_item_registry;
+    const saved = ownOutbox(result).items;
     assert.equal(Object.keys(saved).length, 60000);
-    assert.equal('s0' in saved, false);
-    assert.equal(saved.n2, 'hide');
+    assert.equal('/old1' in saved || '/old2' in saved, false);
+    assert.ok(saved['/n59999']);
 });
 
 test('a failed snapshot leaves stored data untouched', async () => {
     const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [true], {
         allowErrors: true,
-        setValue(key, value, storage) { if (key !== 'buyee_item_registry_previous') storage[key] = structuredClone(value); }
+        setValue(key, value, storage) { if (key !== 'seen_items_previous') storage[key] = structuredClone(value); }
     });
     await result.restore(text);
-    assert.deepEqual(result.storage.buyee_item_registry, { current: 'hide' });
-    assert.equal(result.writes.includes('buyee_item_registry_staged'), false);
+    assert.deepEqual(storedKeys(result.storage), ['/current']);
+    assert.equal(ownWrites(result).length, 0);
     assert.match(alerts[0], /Stored data was not changed/);
 });
 
-test('a failed staging write leaves the main key untouched', async () => {
-    const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [true], {
-        allowErrors: true,
-        setValue(key, value, storage) { if (key !== 'buyee_item_registry_staged') storage[key] = structuredClone(value); }
-    });
-    await result.restore(text);
-    assert.deepEqual(result.storage.buyee_item_registry, { current: 'hide' });
-    assert.equal(result.writes.filter(key => key === 'buyee_item_registry').length, 0);
-    assert.equal('buyee_item_registry_staged' in result.storage, false);
-    assert.match(alerts[0], /Stored data was not changed/);
-});
+const isOwnOutboxWrite = key => key.startsWith('outbox_') && key !== 'outbox_migrated';
 
-test('a failed main write puts the previous data back', async () => {
-    let mainWrites = 0;
+test('a failed outbox write puts the previous data back', async () => {
+    let ownWritesSoFar = 0;
     const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [true], {
         allowErrors: true,
         setValue(key, value, storage) {
-            if (key === 'buyee_item_registry' && ++mainWrites === 1) { storage[key] = { partial: 'hide' }; return; }
+            if (isOwnOutboxWrite(key) && ++ownWritesSoFar === 1) { storage[key] = outbox({ '/partial': { s: minuteNow() } }); return; }
             storage[key] = structuredClone(value);
         }
     });
     await result.restore(text);
-    assert.deepEqual(result.storage.buyee_item_registry, { current: 'hide' });
-    assert.equal('buyee_item_registry_staged' in result.storage, false);
+    assert.deepEqual(storedKeys(result.storage), ['/current']);
     assert.match(alerts[0], /Previous data was put back/);
 });
 
-test('a failed rollback offers the in-memory previous data as a download', async () => {
+test('a failed put-back offers the previous data as a download', async () => {
     const { result, prompts, text } = restoreFrom({ restored: 'hide' }, [true, true], {
         allowErrors: true,
         setValue(key, value, storage) {
-            if (key === 'buyee_item_registry') { storage[key] = { broken: 'hide' }; return; }
+            if (isOwnOutboxWrite(key)) { storage[key] = outbox({ '/broken': { s: minuteNow() } }); return; }
             storage[key] = structuredClone(value);
         }
     });
@@ -840,26 +924,7 @@ test('a failed rollback offers the in-memory previous data as a download', async
     assert.match(prompts[1], /putting the previous data back also failed/);
     assert.equal(result.blobs.length, 1);
     const downloaded = JSON.parse(await result.blobs[0].text());
-    assert.deepEqual(downloaded.registry, { current: 'hide' });
-});
-
-test('fix button appears only for invalid stored IDs and rewrites legacy IDs', () => {
-    const clean = restoreFrom({}, []);
-    assert.equal(findByAction(clean.result.body, 'fix-ids').hidden, true);
-
-    const storage = {
-        buyee_item_registry: { a: 'hide', [legacyId]: 'kept', 'x y': 'hide', c1236272384: 'hide' },
-        buyee_item_registry_migrated_origins: ['https://neokyo.com']
-    };
-    const { result, prompts, alerts } = restoreFrom({}, [true], { storage });
-    const button = findByAction(result.body, 'fix-ids');
-    assert.equal(button.hidden, false);
-    button.listeners.click();
-    assert.match(prompts[0], /^Fix 1 legacy IDs \(e\.g\. ".*" -> "c1236272384"\)\.\n\n1 invalid IDs cannot be fixed and will stay:\n"x y": character " " not allowed$/);
-    assert.deepEqual(result.storage.buyee_item_registry, { a: 'hide', c1236272384: 'hide', 'x y': 'hide' });
-    assert.equal(result.storage.buyee_item_registry_previous[legacyId], 'kept');
-    assert.match(alerts[0], /^Fixed 1 IDs/);
-    assert.equal(button.hidden, false);
+    assert.deepEqual(Object.keys(downloaded.items), ['/current']);
 });
 
 test('data management buttons are grouped in a collapsed submenu', () => {
@@ -869,48 +934,143 @@ test('data management buttons are grouped in a collapsed submenu', () => {
     assert.equal(menu.open, undefined);
     assert.equal(menu.children[0].tag, 'summary');
     assert.equal(menu.children[0].textContent, 'Manage data');
-    assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge', 'fix-ids']);
+    assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge']);
     assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['toggle-hidden', 'move-panel']);
-});
-
-test('fix cancel changes nothing', () => {
-    const storage = { buyee_item_registry: { [legacyId]: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] };
-    const { result } = restoreFrom({}, [false], { storage });
-    findByAction(result.body, 'fix-ids').listeners.click();
-    assert.deepEqual(result.storage.buyee_item_registry, { [legacyId]: 'hide' });
-    assert.equal('buyee_item_registry_previous' in result.storage, false);
 });
 
 test('invalid item IDs are not recorded', () => {
     const result = scan('https://zenmarket.jp/en/search.aspx', 'https://zenmarket.jp/product.aspx?itemCode=bad%20id', false, true);
-    assert.deepEqual(result.storage.buyee_item_registry, {});
-    assert.equal(result.writes.includes('buyee_item_registry'), false);
+    assert.deepEqual(storedItems(result.storage), {});
+    assert.deepEqual(ownWrites(result), []);
 });
 
 test('item IDs longer than 100 characters are not recorded', () => {
     const tooLong = scan('https://zenmarket.jp/en/search.aspx', `https://zenmarket.jp/product.aspx?itemCode=${'a'.repeat(101)}`, false, true);
-    assert.deepEqual(tooLong.storage.buyee_item_registry, {});
+    assert.deepEqual(storedItems(tooLong.storage), {});
     const longest = scan('https://zenmarket.jp/en/search.aspx', `https://zenmarket.jp/product.aspx?itemCode=${'a'.repeat(100)}`, false, true);
-    assert.equal(longest.storage.buyee_item_registry['a'.repeat(100)], 'hide');
+    assert.ok(stored(longest.storage, 'a'.repeat(100)));
 });
 
-test('import and stored-ID checks treat IDs longer than 100 characters as invalid', async () => {
+test('import treats IDs longer than 100 characters as invalid', async () => {
     const tooLong = 'a'.repeat(101);
     const skipped = restoreFrom({ good: 'hide', [tooLong]: 'hide', [`${tooLong},conversionType=x`]: 'hide' }, [true, true]);
     await skipped.result.merge(skipped.text);
     assert.match(skipped.prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"a{101}": longer than 100 characters\n"a{101},conversionType=x": longer than 100 characters\n\n/);
-    assert.deepEqual(skipped.result.storage.buyee_item_registry, { current: 'hide', good: 'hide' });
-
-    const stored = restoreFrom({}, [], { storage: { buyee_item_registry: { a: 'hide', [tooLong]: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] } });
-    assert.equal(findByAction(stored.result.body, 'fix-ids').hidden, false);
+    assert.deepEqual(storedKeys(skipped.result.storage), ['/current', '/good']);
 });
-
 test('late shared-storage updates do not hide or frame cards in this visit', () => {
     const result = scan('https://neokyo.com/en/search/mercari', 'https://neokyo.com/en/product/mercari/m42470092884', false);
-    result.storage.buyee_item_registry[result.id] = 'hide';
+    result.fromOtherTab('outbox_other', outbox({ [`/${result.id}`]: { s: minuteNow() } }));
     result.tick();
     assert.equal(result.wrapper.style.display, undefined);
     assert.equal(result.card.style.border, undefined);
+});
+
+const neokyoUrl = 'https://neokyo.com/en/search/mercari';
+const neokyoItem = id => `https://neokyo.com/en/product/mercari/${id}`;
+const hiddenAtLoad = (id, storage) => scan(neokyoUrl, neokyoItem(id), false, false, structuredClone(storage)).wrapper.style.display === 'none';
+
+test('seen items are written to this tab\'s own outbox with minute timestamps', () => {
+    const before = minuteNow();
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, migrated());
+    const own = ownOutbox(result);
+    assert.ok(result.tab().seenOutboxId);
+    assert.deepEqual(Object.keys(own.items), ['/m42470092884']);
+    assert.ok(own.items['/m42470092884'].s >= before && own.items['/m42470092884'].s <= minuteNow());
+    assert.equal(typeof own.last, 'number');
+    assert.equal(result.writes.includes('buyee_item_registry'), false);
+});
+
+function ownOutbox(result) {
+    return result.storage[ownOutboxKey(result)];
+}
+
+test('the legacy registry is copied once into outbox_migrated and kept for a downgrade', () => {
+    const legacy = { x1248934501: 'hide', [legacyId]: 'hide', 'bad id': 'hide' };
+    const storage = { buyee_item_registry: structuredClone(legacy), buyee_item_registry_migrated_origins: ['https://neokyo.com'] };
+    const first = scan(neokyoUrl, neokyoItem('x1248934501'), false, false, storage);
+    assert.equal(first.wrapper.style.display, 'none');
+    assert.deepEqual(Object.keys(storage.outbox_migrated.items).sort(), ['/c1236272384', '/x1248934501']);
+    assert.ok(storage.outbox_migrated.items['/x1248934501'].s >= minuteNow() - 1);
+    assert.deepEqual(storage.buyee_item_registry, legacy);
+    assert.equal(typeof storage.seen_storage_migrated_at, 'number');
+
+    storage.buyee_item_registry.x999 = 'hide';
+    const migratedCopy = structuredClone(storage.outbox_migrated);
+    scan(neokyoUrl, neokyoItem('x999'), false, false, storage);
+    assert.deepEqual(storage.outbox_migrated, migratedCopy);
+});
+
+test('items expire after 7 days, hide-marked items after 180 days', () => {
+    const now = minuteNow();
+    const storage = migrated({
+        outbox_old: outbox({
+            '/mFresh': { s: now - 7 * DAY_MINUTES },
+            '/mStale': { s: now - 7 * DAY_MINUTES - 1 },
+            '/mHideKept': { s: now - 100 * DAY_MINUTES, m: 'hide' },
+            '/mHideGone': { s: now - 180 * DAY_MINUTES - 1, m: 'hide' }
+        })
+    });
+    assert.equal(hiddenAtLoad('mFresh', storage), true);
+    assert.equal(hiddenAtLoad('mStale', storage), false);
+    assert.equal(hiddenAtLoad('mHideKept', storage), true);
+    assert.equal(hiddenAtLoad('mHideGone', storage), false);
+});
+
+test('stored times outside 2020 to now plus 10 minutes count as seen now', () => {
+    const now = minuteNow();
+    const storage = migrated({ outbox_old: outbox({ '/mText': { s: 'hide' }, '/mFuture': { s: now + 60 }, '/mAncient': { s: 1 }, '/mMissing': {} }) });
+    for (const id of ['mText', 'mFuture', 'mAncient', 'mMissing']) assert.equal(hiddenAtLoad(id, storage), true, id);
+});
+
+test('an item hidden at load is refreshed once per visit in this tab\'s outbox', () => {
+    const old = minuteNow() - 3 * DAY_MINUTES;
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated({ outbox_other: outbox({ '/m42470092884': { s: old } }) }));
+    assert.equal(result.wrapper.style.display, 'none');
+    assert.ok(ownOutbox(result).items['/m42470092884'].s >= minuteNow() - 1);
+    assert.equal(result.storage.outbox_other.items['/m42470092884'].s, old);
+    const writes = ownWrites(result).length;
+    result.tick();
+    result.tick();
+    assert.equal(ownWrites(result).length, writes);
+});
+
+test('a reloaded tab keeps writing to the same outbox', () => {
+    const first = scan(neokyoUrl, neokyoItem('mFirst'), false, true, migrated());
+    const second = scan(neokyoUrl, neokyoItem('mSecond'), false, true, first.storage, false, { tab: first.tab() });
+    assert.equal(ownOutboxKey(second), ownOutboxKey(first));
+    assert.deepEqual(Object.keys(ownOutbox(second).items).sort(), ['/mFirst', '/mSecond']);
+    assert.deepEqual(Object.keys(second.storage).filter(isOutboxKey), [ownOutboxKey(first)]);
+});
+
+test('an outbox removed by another tab is not written back with old items', () => {
+    const result = scan(neokyoUrl, neokyoItem('mFirst'), false, true, migrated());
+    result.fromOtherTab(ownOutboxKey(result), undefined);
+    result.link.href = neokyoItem('mSecond');
+    result.tick();
+    assert.deepEqual(Object.keys(ownOutbox(result).items), ['/mSecond']);
+});
+
+test('outboxes whose entries have all expired are deleted at page load', () => {
+    const now = minuteNow();
+    const storage = migrated({
+        outbox_dead: outbox({ '/mOld': { s: now - 8 * DAY_MINUTES } }),
+        outbox_empty: outbox({}),
+        outbox_live: outbox({ '/mOld2': { s: now - 8 * DAY_MINUTES }, '/mFresh': { s: now } }),
+        cache: { cursor: 0, items: {} }
+    });
+    const result = scan(neokyoUrl, neokyoItem('mFresh'), false, false, storage);
+    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) && key !== ownOutboxKey(result)).sort(), ['cache', 'outbox_live']);
+});
+
+test('items written by another tab after load count as stored and are not marked again', () => {
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated());
+    result.fromOtherTab('outbox_other', outbox({ '/m42470092884': { s: minuteNow() }, '/mOther': { s: minuteNow() } }));
+    result.card.getBoundingClientRect = () => ({ top: -200, bottom: -10 });
+    result.tick();
+    assert.equal(result.card.style.border, undefined);
+    assert.equal(result.storage[ownOutboxKey(result)], undefined);
+    assert.equal(panelText(result.body)[0], 'Stored items: 2');
 });
 
 function pendingTimers(result, name) {
