@@ -221,88 +221,717 @@
         return items;
     }
 
-    function isItemStoreKey(key) {
-        return key === CACHE_KEY || key.startsWith(OUTBOX_PREFIX);
+    // Item storage: the server cache plus one outbox per tab, kept in Tampermonkey storage. It knows nothing
+    // about pages or the server; gm holds the Tampermonkey storage and tab functions it needs.
+    function createStore(gm) {
+        const knownKeys = new Set();
+        // Latest known mark per item: { m, mt }; mt 0 means the mark came from the cache or the server.
+        const currentMarks = new Map();
+        // Changes not yet written to this tab's outbox.
+        const pendingWrites = new Map();
+        const subscribedKeys = new Set();
+        const listeners = { ready: [], ownChange: [], serverItems: [] };
+        let ownOutboxKey = null;
+        let ownItems = {};
+        let writeRetryAt = 0;
+        let writeRetryDelay = 5000;
+        let lastWriteError = '';
+        let unsentCount = 0;
+        let unsentCountAt = 0;
+
+        const emit = (name, ...args) => listeners[name].forEach(listener => listener(...args));
+        const isOutboxKey = key => key.startsWith(OUTBOX_PREFIX);
+        const isItemStoreKey = key => key === CACHE_KEY || isOutboxKey(key);
+        const invalidateUnsentCount = () => { unsentCountAt = 0; };
+
+        // At page load, empty outboxes (usually from closed tabs whose entries were sent) are removed.
+        function readAllItems(deleteEmptyOutboxes = false) {
+            const now = nowMinute();
+            const items = {};
+            gm.listValues().filter(isItemStoreKey).forEach(storeKey => {
+                const stored = readItems(gm.getValue(storeKey, null), now);
+                if (deleteEmptyOutboxes && isOutboxKey(storeKey) && Object.keys(stored).length === 0) {
+                    gm.deleteValue(storeKey);
+                    return;
+                }
+                Object.entries(stored).forEach(([key, entry]) => mergeEntry(items, key, entry));
+            });
+            return items;
+        }
+
+        // GM_setValue returns nothing, so success is confirmed by reading every entry back.
+        function writeOutbox(storeKey, items, extra = {}) {
+            gm.setValue(storeKey, { last: Date.now(), ...extra, items });
+            const saved = gm.getValue(storeKey, null)?.items;
+            const keys = Object.keys(items);
+            if (!isPlainObject(saved) || Object.keys(saved).length !== keys.length
+                || keys.some(key => saved[key]?.s !== items[key].s || saved[key]?.m !== items[key].m || saved[key]?.mt !== items[key].mt)) {
+                throw new Error(`${storeKey} did not read back as written`);
+            }
+        }
+
+        function cacheCursor() {
+            const cursor = gm.getValue(CACHE_KEY, null)?.cursor;
+            return Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
+        }
+
+        // The base is the server change number this tab knew when its outbox started; a resend by another
+        // tab sends it so the server can drop marks that were changed after it.
+        function writeOwnOutbox(items) {
+            const stored = gm.getValue(ownOutboxKey, null);
+            writeOutbox(ownOutboxKey, items, { base: Number.isInteger(stored?.base) ? stored.base : cacheCursor() });
+        }
+
+        // One-time copy of the pre-sync registry; every item counts as seen at migration time.
+        function migrateLegacyRegistry() {
+            if (gm.getValue(STORAGE_MIGRATED_KEY, null) !== null) return;
+            const legacy = gm.getValue(REGISTRY_KEY, {});
+            const { clean, fixed, invalid } = sanitizeRegistry(isPlainObject(legacy) ? legacy : {});
+            const now = nowMinute();
+            const items = Object.fromEntries(Object.keys(clean).map(id => [itemKey(id), { s: now }]));
+            try {
+                if (Object.keys(items).length > 0) writeOutbox(MIGRATED_OUTBOX_KEY, items);
+                gm.setValue(STORAGE_MIGRATED_KEY, Date.now());
+                console.info(`[Cross-Market Seen Item Highlighter] Moved ${Object.keys(items).length} stored items to the new format (${fixed.length} legacy IDs fixed, ${invalid.length} invalid entries skipped); ${REGISTRY_KEY} is kept unchanged.`);
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Moving stored items to the new format failed; it will be retried on the next page load.', error);
+            }
+        }
+
+        function noteMark(key, entry) {
+            if (entry.m === undefined) return;
+            const current = currentMarks.get(key);
+            if (!current || (entry.mt ?? 0) >= current.mt) currentMarks.set(key, { m: entry.m, mt: entry.mt ?? 0 });
+        }
+
+        function addKnownKeys(value) {
+            Object.entries(readItems(value, nowMinute())).forEach(([key, entry]) => {
+                knownKeys.add(key);
+                noteMark(key, entry);
+            });
+        }
+
+        // Keys other tabs add or change after load count as stored; a remote change to this tab's own
+        // outbox can only be a restore in another tab, which replaces what this tab holds.
+        function subscribe(storeKey, readNow) {
+            if (subscribedKeys.has(storeKey)) return;
+            subscribedKeys.add(storeKey);
+            if (readNow) addKnownKeys(gm.getValue(storeKey, null));
+            gm.addValueChangeListener(storeKey, (changedKey, oldValue, newValue, remote) => {
+                if (!remote) return;
+                invalidateUnsentCount();
+                if (changedKey === ownOutboxKey) ownItems = readItems(newValue, nowMinute());
+                else addKnownKeys(newValue);
+            });
+        }
+
+        // Only this tab writes its outbox, so nothing from other tabs needs merging.
+        function flush() {
+            if (pendingWrites.size === 0 || !ownOutboxKey || Date.now() < writeRetryAt) return;
+            const entries = [...pendingWrites];
+            const items = { ...ownItems };
+            entries.forEach(([key, entry]) => mergeEntry(items, key, entry));
+            try {
+                writeOwnOutbox(items);
+                ownItems = items;
+                entries.forEach(([key, entry]) => { if (pendingWrites.get(key) === entry) pendingWrites.delete(key); });
+                writeRetryAt = 0;
+                writeRetryDelay = 5000;
+                lastWriteError = '';
+                invalidateUnsentCount();
+                emit('ownChange');
+            } catch (error) {
+                writeRetryAt = Date.now() + writeRetryDelay;
+                writeRetryDelay = Math.min(writeRetryDelay * 2, 60000);
+                const errorKey = `${error?.name || 'Error'}: ${error?.message || error}`;
+                if (errorKey !== lastWriteError) {
+                    console.error(`[Cross-Market Seen Item Highlighter] Saving ${entries.length} seen items failed; will retry.`, error);
+                    lastWriteError = errorKey;
+                }
+            }
+        }
+
+        // The tab object survives reloads, so a reloaded tab keeps its outbox.
+        function start() {
+            gm.getTab(tab => {
+                if (!tab.seenOutboxId) {
+                    tab.seenOutboxId = Math.random().toString(36).slice(2, 10);
+                    gm.saveTab(tab);
+                }
+                ownOutboxKey = OUTBOX_PREFIX + tab.seenOutboxId;
+                ownItems = readItems(gm.getValue(ownOutboxKey, null), nowMinute());
+                subscribe(ownOutboxKey, false);
+                flush();
+                emit('ready');
+            });
+        }
+
+        // Entries changed since they were sent stay for the next send.
+        function removeConfirmed(confirmed) {
+            const items = { ...ownItems };
+            let removed = false;
+            confirmed.forEach(([key, sent]) => {
+                const current = items[key];
+                if (current && current.s === sent.s && current.m === sent.m && current.mt === sent.mt) {
+                    delete items[key];
+                    removed = true;
+                }
+            });
+            if (!removed) return;
+            invalidateUnsentCount();
+            try {
+                if (Object.keys(items).length === 0) gm.deleteValue(ownOutboxKey);
+                else writeOwnOutbox(items);
+                ownItems = items;
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Removing sent items from the outbox failed; they will be sent again.', error);
+            }
+        }
+
+        // Server rows replace cache entries; the cursor is the last change number the cache is complete up to.
+        function applyServerRows(rows, cursor) {
+            const now = nowMinute();
+            const items = readItems(gm.getValue(CACHE_KEY, null), now);
+            const received = Object.entries(rows).filter(([key]) => isValidKey(key)).map(([key, row]) => [key, normalizeEntry(row, now)]);
+            received.forEach(([key, entry]) => { items[key] = entry; });
+            writeOutbox(CACHE_KEY, items, { cursor });
+            received.forEach(([key, entry]) => {
+                knownKeys.add(key);
+                if (entry.m !== undefined) noteMark(key, entry);
+                else if (currentMarks.get(key)?.mt === 0) currentMarks.delete(key);
+            });
+            emit('serverItems', received.map(([key]) => key));
+        }
+
+        // Entries the server confirmed are server data now; the cursor stays, so a later pull still returns them.
+        function mergeConfirmed(confirmed) {
+            const items = readItems(gm.getValue(CACHE_KEY, null), nowMinute());
+            confirmed.forEach(([key, entry]) => {
+                const current = items[key];
+                const merged = { s: Math.max(current?.s ?? 0, entry.s) };
+                const mark = entry.m !== undefined ? markOf(entry) : current?.m;
+                if (mark) merged.m = mark;
+                items[key] = merged;
+            });
+            writeOutbox(CACHE_KEY, items, { cursor: cacheCursor() });
+        }
+
+        // Replaces this tab's outbox. Result: 'ok', 'not-ready', 'restored-previous' (saving failed, the old
+        // outbox is back) or 'failed' (putting the old outbox back failed as well).
+        function commitOwnItems(items) {
+            if (!ownOutboxKey) return 'not-ready';
+            const previous = ownItems;
+            try {
+                writeOwnOutbox(items);
+                ownItems = items;
+                pendingWrites.clear();
+                Object.keys(items).forEach(key => knownKeys.add(key));
+                invalidateUnsentCount();
+                emit('ownChange');
+                return 'ok';
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);
+            }
+            try {
+                writeOwnOutbox(previous);
+                return 'restored-previous';
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Putting previous data back failed.', error);
+                return 'failed';
+            }
+        }
+
+        function keepSnapshot(items) {
+            try {
+                writeOutbox(SNAPSHOT_KEY, items);
+                return true;
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Could not keep a snapshot; stored data was not touched.', error);
+                return false;
+            }
+        }
+
+        // After a restore only this tab's outbox remains; the cache and other outboxes are removed.
+        function removeOtherStores() {
+            gm.listValues().filter(key => isItemStoreKey(key) && key !== ownOutboxKey).forEach(key => gm.deleteValue(key));
+            knownKeys.clear();
+            Object.keys(ownItems).forEach(key => knownKeys.add(key));
+            invalidateUnsentCount();
+        }
+
+        migrateLegacyRegistry();
+        const loadedItems = readAllItems(true);
+        Object.entries(loadedItems).forEach(([key, entry]) => {
+            knownKeys.add(key);
+            noteMark(key, entry);
+        });
+        gm.listValues().filter(isItemStoreKey).forEach(key => subscribe(key, false));
+
+        return {
+            start,
+            on: (name, listener) => listeners[name].push(listener),
+            loadedKeys: () => Object.keys(loadedItems),
+            size: () => knownKeys.size,
+            has: key => knownKeys.has(key),
+            isHideMarked: key => currentMarks.get(key)?.m === 'hide',
+            hideMarkCount: () => [...currentMarks.values()].filter(mark => mark.m === 'hide').length,
+            // Picks up keys that other tabs created after this page loaded.
+            refresh: () => gm.listValues().filter(isItemStoreKey).forEach(key => subscribe(key, true)),
+            recordEncounter(key) {
+                knownKeys.add(key);
+                pendingWrites.set(key, { s: nowMinute() });
+            },
+            // A click replaces any unsaved state of the item, so only the last of several clicks is stored.
+            recordMark(key, mark) {
+                knownKeys.add(key);
+                const entry = { s: nowMinute(), m: mark, mt: Date.now() };
+                pendingWrites.set(key, entry);
+                noteMark(key, entry);
+            },
+            flush,
+            pendingCount: () => pendingWrites.size,
+            isReady: () => ownOutboxKey !== null,
+            hasUnsent: () => pendingWrites.size > 0 || Object.keys(ownItems).length > 0,
+            ownEntries: () => Object.entries(ownItems),
+            removeConfirmed,
+            otherOutboxes: () => gm.listValues().filter(key => isOutboxKey(key) && key !== ownOutboxKey)
+                .map(key => ({ key, id: key.slice(OUTBOX_PREFIX.length), last: gm.getValue(key, null)?.last ?? 0 })),
+            readOutbox(key) {
+                const stored = gm.getValue(key, null);
+                return {
+                    entries: Object.entries(readItems(stored, nowMinute())),
+                    base: Number.isInteger(stored?.base) ? stored.base : undefined,
+                    last: stored?.last
+                };
+            },
+            // With last given, the outbox is deleted only if nobody wrote it since it was read.
+            deleteOutbox(key, last) {
+                if (last !== undefined && gm.getValue(key, null)?.last !== last) return;
+                gm.deleteValue(key);
+                invalidateUnsentCount();
+            },
+            // Entries in every outbox of this browser, recomputed at most every few seconds.
+            countUnsent() {
+                if (Date.now() - unsentCountAt > UNSENT_COUNT_MAX_AGE_MS) {
+                    const now = nowMinute();
+                    unsentCount = gm.listValues().filter(isOutboxKey)
+                        .reduce((sum, key) => sum + Object.keys(readItems(gm.getValue(key, null), now)).length, 0);
+                    unsentCountAt = Date.now();
+                }
+                return unsentCount;
+            },
+            cacheCursor,
+            applyServerRows,
+            mergeConfirmed,
+            allItems() {
+                const items = readAllItems();
+                pendingWrites.forEach((entry, key) => mergeEntry(items, key, entry));
+                return items;
+            },
+            ownItemsWithPending() {
+                const items = { ...ownItems };
+                pendingWrites.forEach((entry, key) => mergeEntry(items, key, entry));
+                return items;
+            },
+            commitOwnItems,
+            keepSnapshot,
+            removeOtherStores
+        };
     }
 
-    // At page load, empty outboxes (usually from closed tabs whose entries were sent) are removed.
-    function readAllItems(deleteEmptyOutboxes = false) {
-        const now = nowMinute();
-        const items = {};
-        GM_listValues().filter(isItemStoreKey).forEach(storeKey => {
-            const stored = readItems(GM_getValue(storeKey, null), now);
-            if (deleteEmptyOutboxes && storeKey.startsWith(OUTBOX_PREFIX) && Object.keys(stored).length === 0) {
-                GM_deleteValue(storeKey);
+    class SyncError extends Error {
+        constructor(message, retry = true) {
+            super(message);
+            this.retry = retry;
+        }
+    }
+
+    function describeSyncError(error) {
+        return error instanceof SyncError ? error.message : `Unexpected error: ${error?.message || error}`;
+    }
+
+    // Sync client: sends this browser's outboxes to the server and pulls server changes into the store. It uses
+    // only the store interface; gm holds the Tampermonkey request, tab list and settings functions it needs.
+    function createSync(store, gm) {
+        let sendTimerHandle = null;
+        let firstUnsentAt = 0;
+        let sendInFlight = false;
+        let sendAgain = false;
+        let lastSyncWarning = '';
+        let databaseBytes = 0;
+        const adoptingKeys = new Set();
+        const changeListeners = [];
+        const changed = () => changeListeners.forEach(listener => listener());
+
+        // Sync needs the project URL, the publishable key, and a session from signing in.
+        function settings() {
+            const url = gm.getValue(SYNC_URL_KEY, '');
+            const key = gm.getValue(SYNC_PUBLISHABLE_KEY_KEY, '');
+            if (typeof url !== 'string' || !url || typeof key !== 'string' || !key) return null;
+            if (!isPlainObject(gm.getValue(SYNC_SESSION_KEY, null))) return null;
+            return { url: url.replace(/\/+$/, ''), key };
+        }
+
+        function supabaseRequest(target, path, body, token) {
+            return new Promise((resolve, reject) => {
+                const headers = { 'Content-Type': 'application/json', apikey: target.key };
+                if (token) headers.Authorization = `Bearer ${token}`;
+                gm.xmlhttpRequest({
+                    method: 'POST',
+                    url: target.url + path,
+                    headers,
+                    data: JSON.stringify(body),
+                    timeout: REQUEST_TIMEOUT_MS,
+                    onload: response => {
+                        let parsed = null;
+                        try {
+                            parsed = response.responseText ? JSON.parse(response.responseText) : null;
+                        } catch (error) {
+                            parsed = null;
+                        }
+                        resolve({ status: response.status, body: parsed, headers: response.responseHeaders || '' });
+                    },
+                    onerror: () => reject(new SyncError('Network error')),
+                    ontimeout: () => reject(new SyncError('Request timed out'))
+                });
+            });
+        }
+
+        function isFreshSession(session) {
+            return isPlainObject(session) && typeof session.access_token === 'string'
+                && Number.isFinite(session.expires_at) && session.expires_at - SESSION_MARGIN_SECONDS > Date.now() / 1000;
+        }
+
+        // rejectedToken is a token the server just refused; the stored session is then refreshed even if it looks fresh.
+        async function accessToken(target, rejectedToken) {
+            const stored = gm.getValue(SYNC_SESSION_KEY, null);
+            if (!isPlainObject(stored) || typeof stored.refresh_token !== 'string') throw new SyncError('Sign in again', false);
+            if (stored.access_token !== rejectedToken && isFreshSession(stored)) return stored.access_token;
+            const response = await supabaseRequest(target, '/auth/v1/token?grant_type=refresh_token', { refresh_token: stored.refresh_token });
+            const session = response.body;
+            if (response.status === 200 && typeof session?.access_token === 'string' && typeof session.refresh_token === 'string') {
+                gm.setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
+                return session.access_token;
+            }
+            // Refresh tokens work once; another tab may have refreshed first.
+            const current = gm.getValue(SYNC_SESSION_KEY, null);
+            if (isPlainObject(current) && current.refresh_token !== stored.refresh_token && isFreshSession(current)) return current.access_token;
+            if (response.status === 400 || response.status === 401) throw new SyncError('Sign in again: the session could not be refreshed', false);
+            throw new SyncError(`Session refresh failed (HTTP ${response.status})`);
+        }
+
+        // A server clock more than 10 minutes away from this one pauses sending until a pull at load is within tolerance again.
+        function checkServerClock(headers) {
+            const serverTime = Date.parse(/^date:\s*(.+?)\s*$/im.exec(headers)?.[1] ?? '');
+            if (!Number.isFinite(serverTime)) return;
+            const offsetMinutes = Math.round((Date.now() - serverTime) / MINUTE_MS);
+            if (Math.abs(offsetMinutes) <= CLOCK_TOLERANCE_MINUTES) return;
+            const message = `Clock is off by ${Math.abs(offsetMinutes)} minutes. Sync paused`;
+            gm.setValue(SYNC_PAUSED_KEY, message);
+            throw new SyncError(message, false);
+        }
+
+        async function callRpc(target, name, args) {
+            let token = await accessToken(target, null);
+            let response = await supabaseRequest(target, `/rest/v1/rpc/${name}`, args, token);
+            checkServerClock(response.headers);
+            if (response.status === 401) {
+                token = await accessToken(target, token);
+                response = await supabaseRequest(target, `/rest/v1/rpc/${name}`, args, token);
+            }
+            if (response.status < 200 || response.status >= 300) {
+                const detail = typeof response.body?.message === 'string' ? `: ${response.body.message.slice(0, 100)}` : '';
+                throw new SyncError(`Server error (HTTP ${response.status})${detail}`, response.status >= 500 || response.status === 429);
+            }
+            return response.body;
+        }
+
+        // Encounters go in batches; marks go one by one. Own marks carry no base because this tab's click is its
+        // newest intent; a closed tab's marks carry the base it stored.
+        async function pushEntries(target, entries, confirm, base) {
+            const encounters = entries.filter(([, entry]) => entry.m === undefined);
+            const marks = entries.filter(([, entry]) => entry.m !== undefined);
+            for (let start = 0; start < encounters.length; start += PUSH_CHUNK_SIZE) {
+                const chunk = encounters.slice(start, start + PUSH_CHUNK_SIZE);
+                await callRpc(target, 'push_seen', { entries: Object.fromEntries(chunk.map(([key, entry]) => [key, entry.s])) });
+                confirm(chunk);
+            }
+            for (const [key, entry] of marks) {
+                const args = { item_key: key, new_mark: markOf(entry) };
+                if (base !== undefined) args.base = base;
+                await callRpc(target, 'set_mark', args);
+                confirm([[key, entry]]);
+            }
+        }
+
+        function armSendTimer(delay) {
+            if (sendTimerHandle) clearTimeout(sendTimerHandle);
+            sendTimerHandle = setTimeout(runScheduledSend, delay);
+        }
+
+        // Debounced: 3 s after the last change, but at most 15 s after the first unsent one.
+        function scheduleSendAfterChange() {
+            if (!settings() || store.ownEntries().length === 0) return;
+            const now = Date.now();
+            if (!firstUnsentAt) firstUnsentAt = now;
+            armSendTimer(Math.max(0, Math.min(SEND_DELAY_MS, firstUnsentAt + SEND_MAX_DELAY_MS - now)));
+        }
+
+        function runScheduledSend() {
+            sendTimerHandle = null;
+            sendOwnOutbox();
+        }
+
+        function recordSyncError(message) {
+            gm.setValue(SYNC_LAST_ERROR_KEY, message);
+            if (message !== lastSyncWarning) {
+                console.warn(`[Cross-Market Seen Item Highlighter] Sync problem: ${message}. Items not yet sent stay in the outboxes.`);
+                lastSyncWarning = message;
+            }
+        }
+
+        function recordSendSuccess() {
+            gm.setValue(SYNC_LAST_OK_KEY, Date.now());
+            if (gm.getValue(SYNC_LAST_ERROR_KEY, null) !== null) gm.deleteValue(SYNC_LAST_ERROR_KEY);
+            lastSyncWarning = '';
+        }
+
+        function mergeIntoCache(confirmedEntries) {
+            if (confirmedEntries.length === 0) return;
+            try {
+                store.mergeConfirmed(confirmedEntries);
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Updating the cache after sending failed; the next pull restores it.', error);
+            }
+        }
+
+        // Once per page load: changes since the cached cursor.
+        async function pullAtLoad() {
+            const target = settings();
+            if (!target) return;
+            try {
+                const cursor = store.cacheCursor();
+                const result = await callRpc(target, 'pull', { since: cursor });
+                if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
+                    throw new SyncError('The server answered with an unexpected pull result', false);
+                }
+                if (result.cursor < cursor) {
+                    throw new SyncError('The server was reset or restored: its change number is lower than this browser\'s', false);
+                }
+                store.applyServerRows(result.items, result.cursor);
+                databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
+                gm.deleteValue(SYNC_PAUSED_KEY);
+                if (String(gm.getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) gm.deleteValue(SYNC_LAST_ERROR_KEY);
+                changed();
+            } catch (error) {
+                recordSyncError(`Pull failed: ${describeSyncError(error)}`);
+            }
+        }
+
+        async function sendOwnOutbox() {
+            if (sendInFlight) {
+                sendAgain = true;
                 return;
             }
-            Object.entries(stored).forEach(([key, entry]) => mergeEntry(items, key, entry));
+            const target = settings();
+            if (!target || !store.isReady() || gm.getValue(SYNC_PAUSED_KEY, '')) return;
+            store.flush();
+            const entries = store.ownEntries();
+            if (entries.length === 0) return;
+            sendInFlight = true;
+            firstUnsentAt = 0;
+            const confirmedEntries = [];
+            let succeeded = false;
+            try {
+                await pushEntries(target, entries, confirmed => {
+                    store.removeConfirmed(confirmed);
+                    confirmedEntries.push(...confirmed);
+                });
+                recordSendSuccess();
+                succeeded = true;
+            } catch (error) {
+                recordSyncError(describeSyncError(error));
+                if (error?.retry !== false && !sendTimerHandle) armSendTimer(SEND_RETRY_MS);
+            } finally {
+                sendInFlight = false;
+            }
+            changed();
+            mergeIntoCache(confirmedEntries);
+            if (sendAgain) {
+                sendAgain = false;
+                if (succeeded) armSendTimer(0);
+            }
+        }
+
+        // A closed tab's outbox is sent by whichever tab finds it, then deleted unless its owner wrote it again meanwhile.
+        async function sendClosedOutbox(storeKey) {
+            const target = settings();
+            if (!target || adoptingKeys.has(storeKey) || gm.getValue(SYNC_PAUSED_KEY, '')) return;
+            const { entries, base, last } = store.readOutbox(storeKey);
+            if (entries.length === 0) {
+                store.deleteOutbox(storeKey);
+                return;
+            }
+            adoptingKeys.add(storeKey);
+            const confirmedEntries = [];
+            try {
+                await pushEntries(target, entries, confirmed => confirmedEntries.push(...confirmed), base);
+                recordSendSuccess();
+                store.deleteOutbox(storeKey, last);
+            } catch (error) {
+                recordSyncError(describeSyncError(error));
+            } finally {
+                adoptingKeys.delete(storeKey);
+            }
+            changed();
+            mergeIntoCache(confirmedEntries);
+        }
+
+        // Outboxes of tabs that are no longer open; a recent write may only mean the tab list lags.
+        function adoptClosedOutboxes(skipAgeGuard) {
+            if (!settings()) return;
+            gm.getTabs(tabs => {
+                const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
+                const now = Date.now();
+                store.otherOutboxes()
+                    .filter(outbox => !openIds.has(outbox.id) && (skipAgeGuard || now - outbox.last > ORPHAN_MIN_AGE_MS))
+                    .forEach(outbox => sendClosedOutbox(outbox.key));
+            });
+        }
+
+        function runOrphanCheck() {
+            adoptClosedOutboxes(false);
+            setTimeout(runOrphanCheck, ORPHAN_CHECK_MS);
+        }
+
+        // Sends this tab's outbox and the closed tabs' at once, and asks every other open tab to send its own.
+        function sendAll() {
+            store.flush();
+            sendOwnOutbox();
+            adoptClosedOutboxes(true);
+            gm.setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
+        }
+
+        function clockText(ms) {
+            const time = new Date(ms);
+            return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+        }
+
+        function statusLine() {
+            const count = store.countUnsent();
+            const error = gm.getValue(SYNC_LAST_ERROR_KEY, '');
+            if (error) return { text: count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`, className: 'pending' };
+            if (count > 0) return { text: `Sync: ${count} not sent`, className: 'sync-warn' };
+            const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
+            if (!lastOk) return { text: 'Sync: up to date', className: 'sync-ok' };
+            return { text: `Sync: all sent ${clockText(lastOk)}`, className: 'sync-ok' };
+        }
+
+        function summaryText(target) {
+            if (!target) return { text: 'Sync - not set up', className: '' };
+            if (gm.getValue(SYNC_LAST_ERROR_KEY, '')) return { text: 'Sync - failed', className: 'pending' };
+            const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
+            if (!lastOk) return { text: 'Sync - ready', className: '' };
+            return { text: `Sync - last ${clockText(lastOk)}`, className: '' };
+        }
+
+        // The password is used once for the sign-in request and then forgotten; only the session is stored.
+        async function signIn(form) {
+            const url = form.url.trim().replace(/\/+$/, '');
+            const key = form.key.trim();
+            const email = form.email.trim();
+            if (!SYNC_URL_PATTERN.test(url) || !key || !email || !form.password) {
+                return { ok: false, message: 'Enter the project URL (https://<project>.supabase.co), the publishable key, the email and the password.' };
+            }
+            try {
+                const response = await supabaseRequest({ url, key }, '/auth/v1/token?grant_type=password', { email, password: form.password });
+                const session = response.body;
+                if (response.status !== 200 || typeof session?.access_token !== 'string' || typeof session.refresh_token !== 'string') {
+                    throw new SyncError(session?.error_description || session?.msg || `HTTP ${response.status}`, false);
+                }
+                gm.setValue(SYNC_URL_KEY, url);
+                gm.setValue(SYNC_PUBLISHABLE_KEY_KEY, key);
+                gm.setValue(SYNC_EMAIL_KEY, email);
+                gm.setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
+                gm.deleteValue(SYNC_LAST_ERROR_KEY);
+                gm.deleteValue(SYNC_PAUSED_KEY);
+                pullAtLoad();
+                scheduleSendAfterChange();
+                adoptClosedOutboxes(false);
+                return { ok: true, message: 'Signed in.' };
+            } catch (error) {
+                return { ok: false, message: `Sign-in failed: ${describeSyncError(error)}` };
+            }
+        }
+
+        function signOut() {
+            gm.deleteValue(SYNC_SESSION_KEY);
+            gm.deleteValue(SYNC_LAST_ERROR_KEY);
+            gm.deleteValue(SYNC_PAUSED_KEY);
+            if (sendTimerHandle) clearTimeout(sendTimerHandle);
+            sendTimerHandle = null;
+        }
+
+        store.on('ready', () => {
+            scheduleSendAfterChange();
+            runOrphanCheck();
         });
-        return items;
-    }
+        store.on('ownChange', scheduleSendAfterChange);
+        gm.addValueChangeListener(SEND_REQUEST_KEY, (key, oldValue, newValue, remote) => {
+            if (remote) sendOwnOutbox();
+        });
 
-    // GM_setValue returns nothing, so success is confirmed by reading every entry back.
-    function writeOutbox(storeKey, items, extra = {}) {
-        GM_setValue(storeKey, { last: Date.now(), ...extra, items });
-        const saved = GM_getValue(storeKey, null)?.items;
-        const keys = Object.keys(items);
-        if (!isPlainObject(saved) || Object.keys(saved).length !== keys.length
-            || keys.some(key => saved[key]?.s !== items[key].s || saved[key]?.m !== items[key].m || saved[key]?.mt !== items[key].mt)) {
-            throw new Error(`${storeKey} did not read back as written`);
-        }
-    }
-
-    // The base is the server change number this tab knew when its outbox started; a resend by another
-    // tab sends it so the server can drop marks that were changed after it.
-    function writeOwnOutbox(items) {
-        const stored = GM_getValue(ownOutboxKey, null);
-        const base = Number.isInteger(stored?.base) ? stored.base : cacheCursor(GM_getValue(CACHE_KEY, null));
-        writeOutbox(ownOutboxKey, items, { base });
-    }
-
-    // One-time copy of the pre-sync registry; every item counts as seen at migration time.
-    function migrateLegacyRegistry() {
-        if (GM_getValue(STORAGE_MIGRATED_KEY, null) !== null) return;
-        const legacy = GM_getValue(REGISTRY_KEY, {});
-        const { clean, fixed, invalid } = sanitizeRegistry(isPlainObject(legacy) ? legacy : {});
-        const now = nowMinute();
-        const items = Object.fromEntries(Object.keys(clean).map(id => [itemKey(id), { s: now }]));
-        try {
-            if (Object.keys(items).length > 0) writeOutbox(MIGRATED_OUTBOX_KEY, items);
-            GM_setValue(STORAGE_MIGRATED_KEY, Date.now());
-            console.info(`[Cross-Market Seen Item Highlighter] Moved ${Object.keys(items).length} stored items to the new format (${fixed.length} legacy IDs fixed, ${invalid.length} invalid entries skipped); ${REGISTRY_KEY} is kept unchanged.`);
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Moving stored items to the new format failed; it will be retried on the next page load.', error);
-        }
+        return {
+            isSetUp: () => Boolean(settings()),
+            pullAtLoad,
+            sendOwn: sendOwnOutbox,
+            sendAll,
+            signIn,
+            signOut,
+            savedSetup: () => ({
+                url: gm.getValue(SYNC_URL_KEY, ''),
+                key: gm.getValue(SYNC_PUBLISHABLE_KEY_KEY, ''),
+                email: gm.getValue(SYNC_EMAIL_KEY, '')
+            }),
+            status() {
+                const target = settings();
+                return {
+                    line: target ? statusLine() : null,
+                    summary: summaryText(target),
+                    email: gm.getValue(SYNC_EMAIL_KEY, ''),
+                    databaseBytes
+                };
+            },
+            onChange: listener => changeListeners.push(listener)
+        };
     }
 
     cleanupLegacyLocalStorage();
-    migrateLegacyRegistry();
-    const loadedItems = readAllItems(true);
+    // Tampermonkey functions, passed to the store and the sync client so neither depends on this page.
+    const gm = {
+        getValue: (key, fallback) => GM_getValue(key, fallback),
+        setValue: (key, value) => GM_setValue(key, value),
+        deleteValue: key => GM_deleteValue(key),
+        listValues: () => GM_listValues(),
+        addValueChangeListener: (key, listener) => GM_addValueChangeListener(key, listener),
+        getTab: callback => GM_getTab(callback),
+        saveTab: tab => GM_saveTab(tab),
+        getTabs: callback => GM_getTabs(callback),
+        xmlhttpRequest: details => GM_xmlhttpRequest(details)
+    };
+    const store = createStore(gm);
+    const sync = createSync(store, gm);
     // Load-time snapshot: search pages hide these; fixed so cards do not vanish mid-visit.
-    const seenAtPageLoad = new Set(Object.keys(loadedItems));
-    const loadedStoreKeys = GM_listValues().filter(isItemStoreKey);
-    // Every stored key, including keys other tabs store after this page loaded.
-    const knownKeys = new Set(seenAtPageLoad);
-    // Latest known mark per item: { m, mt }; updated by clicks here and by other tabs' outboxes.
-    const currentMarks = new Map();
-    Object.entries(loadedItems).forEach(([key, entry]) => noteMark(key, entry));
+    const seenAtPageLoad = new Set(store.loadedKeys());
     // Marked by this tab: shown framed, never hidden, until reload.
     const seenThisVisit = new Set();
     const markedThisVisit = new Set();
     const eyeCards = new WeakSet();
     const encounteredThisVisit = new Set();
-    // Encounters not yet written to this tab's outbox.
-    const pendingWrites = new Map();
-    const subscribedKeys = new Set();
-    let ownOutboxKey = null;
-    let ownItems = {};
     const hiddenElements = new Set();
     const reportedInvalidIds = new Set();
     let showHidden = false;
     let panelElements = null;
-    let writeRetryAt = 0;
-    let writeRetryDelay = 5000;
-    let lastWriteError = '';
     let neokyoCardDiagnosticReported = false;
     let neokyoProcessEntryReported = false;
     const neokyoDiagnosticStartedAt = Date.now();
@@ -312,68 +941,15 @@
     let reloadTimeoutHandle = null;
     let reloadCountdownInterval = null;
     let ebayAutoReload = isEbaySearch() && GM_getValue(EBAY_AUTO_RELOAD_KEY, false) === true;
-    let sendTimerHandle = null;
-    let firstUnsentAt = 0;
-    let sendInFlight = false;
-    let sendAgain = false;
-    let lastSyncWarning = '';
-    const adoptingKeys = new Set();
     let leavingByScript = false;
-    let unsentCount = 0;
-    let unsentCountAt = 0;
-    let databaseBytes = 0;
-    loadedStoreKeys.forEach(key => subscribe(key, false));
-    startOwnOutbox();
+    // Server rows hide their cards from the next scan on, unless this tab met the item during this visit.
+    store.on('serverItems', keys => {
+        keys.forEach(key => { if (!encounteredThisVisit.has(key)) seenAtPageLoad.add(key); });
+        updatePanel();
+    });
+    sync.onChange(updatePanel);
+    store.start();
 
-    // Keys other tabs add or change after load count as stored; a remote change to this tab's own
-    // outbox can only be a restore in another tab, which replaces what this tab holds.
-    function subscribe(storeKey, readNow) {
-        if (subscribedKeys.has(storeKey)) return;
-        subscribedKeys.add(storeKey);
-        if (readNow) addKnownKeys(GM_getValue(storeKey, null));
-        GM_addValueChangeListener(storeKey, (changedKey, oldValue, newValue, remote) => {
-            if (!remote) return;
-            if (changedKey === ownOutboxKey) ownItems = readItems(newValue, nowMinute());
-            else addKnownKeys(newValue);
-        });
-    }
-
-    function subscribeStoredKeys() {
-        GM_listValues().filter(isItemStoreKey).forEach(key => subscribe(key, true));
-    }
-
-    function addKnownKeys(value) {
-        Object.entries(readItems(value, nowMinute())).forEach(([key, entry]) => {
-            knownKeys.add(key);
-            noteMark(key, entry);
-        });
-    }
-
-    function noteMark(key, entry) {
-        if (entry.m === undefined) return;
-        const current = currentMarks.get(key);
-        if (!current || (entry.mt ?? 0) >= current.mt) currentMarks.set(key, { m: entry.m, mt: entry.mt ?? 0 });
-    }
-
-    function isHideMarked(key) {
-        return currentMarks.get(key)?.m === 'hide';
-    }
-
-    // The tab object survives reloads, so a reloaded tab keeps its outbox.
-    function startOwnOutbox() {
-        GM_getTab(tab => {
-            if (!tab.seenOutboxId) {
-                tab.seenOutboxId = Math.random().toString(36).slice(2, 10);
-                GM_saveTab(tab);
-            }
-            ownOutboxKey = OUTBOX_PREFIX + tab.seenOutboxId;
-            ownItems = readItems(GM_getValue(ownOutboxKey, null), nowMinute());
-            subscribe(ownOutboxKey, false);
-            flushPendingWrites();
-            scheduleSendAfterChange();
-            runOrphanCheck();
-        });
-    }
     function formatReloadCountdown(msRemaining) {
         const totalSeconds = Math.max(0, Math.ceil(msRemaining / 1000));
         const minutes = Math.floor(totalSeconds / 60);
@@ -462,8 +1038,8 @@
 
     // Waits while the user is scrolling or seen items are not yet saved, so no marks are lost.
     function tryAutoReload() {
-        flushPendingWrites();
-        if (pendingWrites.size > 0 || Date.now() - lastScrollAt < RECENT_SCROLL_MS) {
+        store.flush();
+        if (store.pendingCount() > 0 || Date.now() - lastScrollAt < RECENT_SCROLL_MS) {
             scheduleAutoReload(RELOAD_POSTPONE_MS);
             return;
         }
@@ -481,29 +1057,24 @@
     }
 
     if (isNeokyoSearch()) {
-        console.info(`[Cross-Market Seen Item Highlighter] Neokyo userscript active on ${location.pathname}; ${knownKeys.size} stored items.`);
+        console.info(`[Cross-Market Seen Item Highlighter] Neokyo userscript active on ${location.pathname}; ${store.size()} stored items.`);
     }
 
     function isValidItemId(id) {
         return id.length <= MAX_ID_LENGTH && ID_PATTERN.test(id);
     }
 
-    // Records an encounter once per visit; a new encounter also refreshes the item's purge clock.
+    // Records an encounter once per visit; a new encounter also refreshes the item's seen time.
     function recordEncounter(key) {
         if (encounteredThisVisit.has(key)) return;
         encounteredThisVisit.add(key);
-        knownKeys.add(key);
-        pendingWrites.set(key, { s: nowMinute() });
+        store.recordEncounter(key);
     }
 
-    // A click replaces any unsaved state of the item, so only the last of several clicks is stored.
     function recordMark(key, mark) {
         encounteredThisVisit.add(key);
-        knownKeys.add(key);
         markedThisVisit.add(key);
-        const entry = { s: nowMinute(), m: mark, mt: Date.now() };
-        pendingWrites.set(key, entry);
-        noteMark(key, entry);
+        store.recordMark(key, mark);
     }
 
     function markSeen(itemId) {
@@ -517,418 +1088,18 @@
         recordEncounter(itemKey(itemId));
     }
 
-    // Only this tab writes its outbox, so nothing from other tabs needs merging.
-    function flushPendingWrites() {
-        if (pendingWrites.size === 0 || !ownOutboxKey || Date.now() < writeRetryAt) return;
-        const entries = [...pendingWrites];
-        const items = { ...ownItems };
-        entries.forEach(([key, entry]) => mergeEntry(items, key, entry));
-        try {
-            writeOwnOutbox(items);
-            ownItems = items;
-            entries.forEach(([key, entry]) => { if (pendingWrites.get(key) === entry) pendingWrites.delete(key); });
-            writeRetryAt = 0;
-            writeRetryDelay = 5000;
-            lastWriteError = '';
-            invalidateUnsentCount();
-            scheduleSendAfterChange();
-        } catch (error) {
-            writeRetryAt = Date.now() + writeRetryDelay;
-            writeRetryDelay = Math.min(writeRetryDelay * 2, 60000);
-            const errorKey = `${error?.name || 'Error'}: ${error?.message || error}`;
-            if (errorKey !== lastWriteError) {
-                console.error(`[Cross-Market Seen Item Highlighter] Saving ${entries.length} seen items failed; will retry.`, error);
-                lastWriteError = errorKey;
-            }
-        }
-    }
-
-    class SyncError extends Error {
-        constructor(message, retry = true) {
-            super(message);
-            this.retry = retry;
-        }
-    }
-
-    // Sync needs the project URL, the publishable key, and a session from signing in.
-    function syncSettings() {
-        const url = GM_getValue(SYNC_URL_KEY, '');
-        const key = GM_getValue(SYNC_PUBLISHABLE_KEY_KEY, '');
-        if (typeof url !== 'string' || !url || typeof key !== 'string' || !key) return null;
-        if (!isPlainObject(GM_getValue(SYNC_SESSION_KEY, null))) return null;
-        return { url: url.replace(/\/+$/, ''), key };
-    }
-
-    function supabaseRequest(settings, path, body, token) {
-        return new Promise((resolve, reject) => {
-            const headers = { 'Content-Type': 'application/json', apikey: settings.key };
-            if (token) headers.Authorization = `Bearer ${token}`;
-            GM_xmlhttpRequest({
-                method: 'POST',
-                url: settings.url + path,
-                headers,
-                data: JSON.stringify(body),
-                timeout: REQUEST_TIMEOUT_MS,
-                onload: response => {
-                    let parsed = null;
-                    try {
-                        parsed = response.responseText ? JSON.parse(response.responseText) : null;
-                    } catch (error) {
-                        parsed = null;
-                    }
-                    resolve({ status: response.status, body: parsed, headers: response.responseHeaders || '' });
-                },
-                onerror: () => reject(new SyncError('Network error')),
-                ontimeout: () => reject(new SyncError('Request timed out'))
-            });
-        });
-    }
-
-    function isFreshSession(session) {
-        return isPlainObject(session) && typeof session.access_token === 'string'
-            && Number.isFinite(session.expires_at) && session.expires_at - SESSION_MARGIN_SECONDS > Date.now() / 1000;
-    }
-
-    // rejectedToken is a token the server just refused; the stored session is then refreshed even if it looks fresh.
-    async function accessToken(settings, rejectedToken) {
-        const stored = GM_getValue(SYNC_SESSION_KEY, null);
-        if (!isPlainObject(stored) || typeof stored.refresh_token !== 'string') throw new SyncError('Sign in again', false);
-        if (stored.access_token !== rejectedToken && isFreshSession(stored)) return stored.access_token;
-        const response = await supabaseRequest(settings, '/auth/v1/token?grant_type=refresh_token', { refresh_token: stored.refresh_token });
-        const session = response.body;
-        if (response.status === 200 && typeof session?.access_token === 'string' && typeof session.refresh_token === 'string') {
-            GM_setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
-            return session.access_token;
-        }
-        // Refresh tokens work once; another tab may have refreshed first.
-        const current = GM_getValue(SYNC_SESSION_KEY, null);
-        if (isPlainObject(current) && current.refresh_token !== stored.refresh_token && isFreshSession(current)) return current.access_token;
-        if (response.status === 400 || response.status === 401) throw new SyncError('Sign in again: the session could not be refreshed', false);
-        throw new SyncError(`Session refresh failed (HTTP ${response.status})`);
-    }
-
-    // A server clock more than 10 minutes away from this one pauses sending until a pull at load is within tolerance again.
-    function checkServerClock(headers) {
-        const serverTime = Date.parse(/^date:\s*(.+?)\s*$/im.exec(headers)?.[1] ?? '');
-        if (!Number.isFinite(serverTime)) return;
-        const offsetMinutes = Math.round((Date.now() - serverTime) / MINUTE_MS);
-        if (Math.abs(offsetMinutes) <= CLOCK_TOLERANCE_MINUTES) return;
-        const message = `Clock is off by ${Math.abs(offsetMinutes)} minutes. Sync paused`;
-        GM_setValue(SYNC_PAUSED_KEY, message);
-        throw new SyncError(message, false);
-    }
-
-    async function callRpc(settings, name, args) {
-        let token = await accessToken(settings, null);
-        let response = await supabaseRequest(settings, `/rest/v1/rpc/${name}`, args, token);
-        checkServerClock(response.headers);
-        if (response.status === 401) {
-            token = await accessToken(settings, token);
-            response = await supabaseRequest(settings, `/rest/v1/rpc/${name}`, args, token);
-        }
-        if (response.status < 200 || response.status >= 300) {
-            const detail = typeof response.body?.message === 'string' ? `: ${response.body.message.slice(0, 100)}` : '';
-            throw new SyncError(`Server error (HTTP ${response.status})${detail}`, response.status >= 500 || response.status === 429);
-        }
-        return response.body;
-    }
-
-    // Encounters go in batches; marks go one by one. Own marks carry no base because this tab's click is its
-    // newest intent; a closed tab's marks carry the base it stored.
-    async function pushEntries(settings, entries, confirm, base) {
-        const encounters = entries.filter(([, entry]) => entry.m === undefined);
-        const marks = entries.filter(([, entry]) => entry.m !== undefined);
-        for (let start = 0; start < encounters.length; start += PUSH_CHUNK_SIZE) {
-            const chunk = encounters.slice(start, start + PUSH_CHUNK_SIZE);
-            await callRpc(settings, 'push_seen', { entries: Object.fromEntries(chunk.map(([key, entry]) => [key, entry.s])) });
-            confirm(chunk);
-        }
-        for (const [key, entry] of marks) {
-            const args = { item_key: key, new_mark: markOf(entry) };
-            if (base !== undefined) args.base = base;
-            await callRpc(settings, 'set_mark', args);
-            confirm([[key, entry]]);
-        }
-    }
-
-    // Entries changed since they were sent stay for the next send.
-    function removeConfirmedEntries(confirmed) {
-        const items = { ...ownItems };
-        let removed = false;
-        confirmed.forEach(([key, sent]) => {
-            const current = items[key];
-            if (current && current.s === sent.s && current.m === sent.m && current.mt === sent.mt) {
-                delete items[key];
-                removed = true;
-            }
-        });
-        if (!removed) return;
-        invalidateUnsentCount();
-        try {
-            if (Object.keys(items).length === 0) GM_deleteValue(ownOutboxKey);
-            else writeOwnOutbox(items);
-            ownItems = items;
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Removing sent items from the outbox failed; they will be sent again.', error);
-        }
-    }
-
-    function armSendTimer(delay) {
-        if (sendTimerHandle) clearTimeout(sendTimerHandle);
-        sendTimerHandle = setTimeout(runScheduledSend, delay);
-    }
-
-    // Debounced: 3 s after the last change, but at most 15 s after the first unsent one.
-    function scheduleSendAfterChange() {
-        if (!syncSettings() || Object.keys(ownItems).length === 0) return;
-        const now = Date.now();
-        if (!firstUnsentAt) firstUnsentAt = now;
-        armSendTimer(Math.max(0, Math.min(SEND_DELAY_MS, firstUnsentAt + SEND_MAX_DELAY_MS - now)));
-    }
-
-    function runScheduledSend() {
-        sendTimerHandle = null;
-        sendOwnOutbox();
-    }
-
-    function recordSyncError(message) {
-        GM_setValue(SYNC_LAST_ERROR_KEY, message);
-        if (message !== lastSyncWarning) {
-            console.warn(`[Cross-Market Seen Item Highlighter] Sync problem: ${message}. Items not yet sent stay in the outboxes.`);
-            lastSyncWarning = message;
-        }
-    }
-
-    function describeSyncError(error) {
-        return error instanceof SyncError ? error.message : `Unexpected error: ${error?.message || error}`;
-    }
-
-    function recordSendFailure(error) {
-        recordSyncError(describeSyncError(error));
-        if (error?.retry !== false && !sendTimerHandle) armSendTimer(SEND_RETRY_MS);
-    }
-
-    function cacheCursor(cache) {
-        return Number.isInteger(cache?.cursor) && cache.cursor >= 0 ? cache.cursor : 0;
-    }
-
-    // The cache holds server data only; its cursor is the last change number it is complete up to.
-    function writeCache(items, cursor) {
-        writeOutbox(CACHE_KEY, items, { cursor });
-    }
-
-    // Entries the server confirmed are server data now; the cursor stays, so a later pull still returns them.
-    function mergeConfirmedIntoCache(confirmed) {
-        const stored = GM_getValue(CACHE_KEY, null);
-        const items = readItems(stored, nowMinute());
-        confirmed.forEach(([key, entry]) => {
-            const current = items[key];
-            const merged = { s: Math.max(current?.s ?? 0, entry.s) };
-            const mark = entry.m !== undefined ? markOf(entry) : current?.m;
-            if (mark) merged.m = mark;
-            items[key] = merged;
-        });
-        writeCache(items, cacheCursor(stored));
-    }
-
-    // Applies server rows to this page: stored now, and hidden or unmarked by the next scan.
-    function applyPulledRows(rows) {
-        const now = nowMinute();
-        Object.entries(rows).forEach(([key, row]) => {
-            if (!isValidKey(key)) return;
-            const entry = normalizeEntry(row, now);
-            if (!encounteredThisVisit.has(key)) seenAtPageLoad.add(key);
-            knownKeys.add(key);
-            if (entry.m !== undefined) noteMark(key, entry);
-            else if (currentMarks.get(key)?.mt === 0) currentMarks.delete(key);
-        });
-        updatePanel();
-    }
-
-    // Once per page load: changes since the cached cursor.
-    async function pullAtLoad() {
-        const settings = syncSettings();
-        if (!settings) return;
-        try {
-            const stored = GM_getValue(CACHE_KEY, null);
-            const cursor = cacheCursor(stored);
-            const result = await callRpc(settings, 'pull', { since: cursor });
-            if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
-                throw new SyncError('The server answered with an unexpected pull result', false);
-            }
-            if (result.cursor < cursor) {
-                throw new SyncError('The server was reset or restored: its change number is lower than this browser\'s', false);
-            }
-            const now = nowMinute();
-            const items = readItems(GM_getValue(CACHE_KEY, null), now);
-            Object.entries(result.items).forEach(([key, row]) => {
-                if (!isValidKey(key)) return;
-                items[key] = normalizeEntry(row, now);
-            });
-            writeCache(items, result.cursor);
-            databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
-            applyPulledRows(result.items);
-            GM_deleteValue(SYNC_PAUSED_KEY);
-            if (String(GM_getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) GM_deleteValue(SYNC_LAST_ERROR_KEY);
-        } catch (error) {
-            recordSyncError(`Pull failed: ${describeSyncError(error)}`);
-        }
-    }
-
-    async function sendOwnOutbox() {
-        if (sendInFlight) {
-            sendAgain = true;
-            return;
-        }
-        const settings = syncSettings();
-        if (!settings || !ownOutboxKey || GM_getValue(SYNC_PAUSED_KEY, '')) return;
-        flushPendingWrites();
-        const entries = Object.entries(ownItems);
-        if (entries.length === 0) return;
-        sendInFlight = true;
-        firstUnsentAt = 0;
-        const confirmedEntries = [];
-        let succeeded = false;
-        try {
-            await pushEntries(settings, entries, confirmed => {
-                removeConfirmedEntries(confirmed);
-                confirmedEntries.push(...confirmed);
-            });
-            GM_setValue(SYNC_LAST_OK_KEY, Date.now());
-            if (GM_getValue(SYNC_LAST_ERROR_KEY, null) !== null) GM_deleteValue(SYNC_LAST_ERROR_KEY);
-            lastSyncWarning = '';
-            succeeded = true;
-        } catch (error) {
-            recordSendFailure(error);
-        } finally {
-            sendInFlight = false;
-        }
-        invalidateUnsentCount();
-        updatePanel();
-        if (confirmedEntries.length > 0) {
-            try {
-                mergeConfirmedIntoCache(confirmedEntries);
-            } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Updating the cache after sending failed; the next pull restores it.', error);
-            }
-        }
-        if (sendAgain) {
-            sendAgain = false;
-            if (succeeded) armSendTimer(0);
-        }
-    }
-
-    // A closed tab's outbox is sent by whichever tab finds it, then deleted unless its owner wrote it again meanwhile.
-    async function sendClosedOutbox(storeKey) {
-        const settings = syncSettings();
-        if (!settings || adoptingKeys.has(storeKey) || GM_getValue(SYNC_PAUSED_KEY, '')) return;
-        const stored = GM_getValue(storeKey, null);
-        const entries = Object.entries(readItems(stored, nowMinute()));
-        if (entries.length === 0) {
-            GM_deleteValue(storeKey);
-            return;
-        }
-        adoptingKeys.add(storeKey);
-        const base = Number.isInteger(stored?.base) ? stored.base : undefined;
-        const confirmedEntries = [];
-        try {
-            await pushEntries(settings, entries, confirmed => confirmedEntries.push(...confirmed), base);
-            GM_setValue(SYNC_LAST_OK_KEY, Date.now());
-            if (GM_getValue(SYNC_LAST_ERROR_KEY, null) !== null) GM_deleteValue(SYNC_LAST_ERROR_KEY);
-            lastSyncWarning = '';
-            if (GM_getValue(storeKey, null)?.last === stored?.last) GM_deleteValue(storeKey);
-        } catch (error) {
-            recordSyncError(describeSyncError(error));
-        } finally {
-            adoptingKeys.delete(storeKey);
-        }
-        invalidateUnsentCount();
-        updatePanel();
-        if (confirmedEntries.length > 0) {
-            try {
-                mergeConfirmedIntoCache(confirmedEntries);
-            } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Updating the cache after sending failed; the next pull restores it.', error);
-            }
-        }
-    }
-
-    // Outboxes of tabs that are no longer open; a recent write may only mean the tab list lags.
-    function adoptClosedOutboxes(skipAgeGuard) {
-        if (!syncSettings()) return;
-        GM_getTabs(tabs => {
-            const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
-            const now = Date.now();
-            GM_listValues()
-                .filter(key => key.startsWith(OUTBOX_PREFIX) && key !== ownOutboxKey && !openIds.has(key.slice(OUTBOX_PREFIX.length)))
-                .filter(key => skipAgeGuard || now - (GM_getValue(key, null)?.last ?? 0) > ORPHAN_MIN_AGE_MS)
-                .forEach(sendClosedOutbox);
-        });
-    }
-
-    function runOrphanCheck() {
-        adoptClosedOutboxes(false);
-        setTimeout(runOrphanCheck, ORPHAN_CHECK_MS);
-    }
-
-    function hasUnsentEntries() {
-        return pendingWrites.size > 0 || Object.keys(ownItems).length > 0;
-    }
-
-    function invalidateUnsentCount() {
-        unsentCountAt = 0;
-    }
-
-    // Entries in every outbox of this browser, recomputed at most every few seconds.
-    function countUnsentEntries() {
-        if (Date.now() - unsentCountAt > UNSENT_COUNT_MAX_AGE_MS) {
-            const now = nowMinute();
-            unsentCount = GM_listValues().filter(key => key.startsWith(OUTBOX_PREFIX))
-                .reduce((sum, key) => sum + Object.keys(readItems(GM_getValue(key, null), now)).length, 0);
-            unsentCountAt = Date.now();
-        }
-        return unsentCount;
-    }
-
-    function syncStatusLine() {
-        if (!syncSettings()) return null;
-        const count = countUnsentEntries();
-        const error = GM_getValue(SYNC_LAST_ERROR_KEY, '');
-        if (error) return { text: count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`, className: 'pending' };
-        if (count > 0) return { text: `Sync: ${count} not sent`, className: 'sync-warn' };
-        const lastOk = GM_getValue(SYNC_LAST_OK_KEY, 0);
-        if (!lastOk) return { text: 'Sync: up to date', className: 'sync-ok' };
-        const time = new Date(lastOk);
-        const clock = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
-        return { text: `Sync: all sent ${clock}`, className: 'sync-ok' };
-    }
-
-    // Sends this tab's outbox and the closed tabs' at once, and asks every other open tab to send its own.
-    function sendAll() {
-        flushPendingWrites();
-        sendOwnOutbox();
-        adoptClosedOutboxes(true);
-        GM_setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
-    }
-
     // Chrome delivers requests started when the tab becomes hidden or just before it unloads, but not from pagehide.
     // The prompt appears only while sync is set up and something is unsent; the script's own reload never asks.
     function sendBeforeLeaving(event) {
-        if (!syncSettings() || !hasUnsentEntries()) return;
-        sendOwnOutbox();
+        if (!sync.isSetUp() || !store.hasUnsent()) return;
+        sync.sendOwn();
         if (leavingByScript) return;
         event.preventDefault();
         event.returnValue = '';
     }
 
-    function currentItems() {
-        const items = readAllItems();
-        pendingWrites.forEach((entry, key) => mergeEntry(items, key, entry));
-        return items;
-    }
-
     function downloadBackup() {
-        downloadItems(currentItems());
+        downloadItems(store.allItems());
     }
 
     function downloadItems(items) {
@@ -954,7 +1125,7 @@
 
     // Empty when the last download is under a day old or nothing is stored yet.
     function backupReminderText() {
-        if (knownKeys.size === 0) return '';
+        if (store.size() === 0) return '';
         const lastBackup = GM_getValue(LAST_BACKUP_KEY, 0);
         if (!lastBackup) return 'Last backup: never';
         const days = Math.floor((Date.now() - lastBackup) / BACKUP_REMINDER_MS);
@@ -1047,12 +1218,11 @@
         if (invalid.length > 0 && !window.confirm(`${invalid.length} entries in the file are invalid and cannot be fixed:\n\n${listInvalidEntries(invalid, 'the backup file')}\n\nSkip them and continue the ${action}?`)) {
             return;
         }
-        const current = currentItems();
+        const current = store.allItems();
         const currentCount = Object.keys(current).length;
         const incomingKeys = Object.keys(incoming);
         const matching = incomingKeys.filter(key => Object.hasOwn(current, key)).length;
-        const candidate = mode === 'merge' ? { ...ownItems } : {};
-        if (mode === 'merge') pendingWrites.forEach((entry, key) => mergeEntry(candidate, key, entry));
+        const candidate = mode === 'merge' ? store.ownItemsWithPending() : {};
         incomingKeys.forEach(key => mergeEntry(candidate, key, incoming[key]));
         const preview = mode === 'merge'
             ? `Add ${incomingKeys.length - matching} new items. ${matching} incoming items already stored. ${currentCount - matching} existing items are not in the file and will be kept.`
@@ -1063,56 +1233,37 @@
         const saved = mode === 'merge' ? commitOwnItems(candidate, current) : replaceAllItems(candidate, current);
         if (saved) {
             const label = mode === 'merge' ? 'Merge' : 'Restore';
-            window.alert(`${label} complete: ${Object.keys(currentItems()).length} items stored. Reload to hide imported items on this page.`);
+            window.alert(`${label} complete: ${Object.keys(store.allItems()).length} items stored. Reload to hide imported items on this page.`);
         }
         updatePanel();
     }
 
-    // Writes this tab's outbox; on failure puts the previous outbox back or offers the data as a download.
+    // Writes this tab's outbox; on failure the store puts the previous outbox back, or the data is offered as a download.
     function commitOwnItems(items, current) {
-        if (!ownOutboxKey) {
+        const result = store.commitOwnItems(items);
+        if (result === 'ok') return true;
+        if (result === 'not-ready') {
             window.alert('Failed: this tab is not ready yet. Stored data was not changed.');
-            return false;
-        }
-        const previous = ownItems;
-        try {
-            writeOwnOutbox(items);
-            ownItems = items;
-            pendingWrites.clear();
-            Object.keys(items).forEach(key => knownKeys.add(key));
-            scheduleSendAfterChange();
-            return true;
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);
-        }
-        try {
-            writeOwnOutbox(previous);
+        } else if (result === 'restored-previous') {
             window.alert('Failed: the data could not be saved. Previous data was put back.');
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Putting previous data back failed.', error);
-            if (window.confirm('Failed: the data could not be saved, and putting the previous data back also failed.\n\nOK = download the previous data as a backup file. Restore it later with "Restore data".')) {
-                downloadItems(current);
-            }
+        } else if (window.confirm('Failed: the data could not be saved, and putting the previous data back also failed.\n\nOK = download the previous data as a backup file. Restore it later with "Restore data".')) {
+            downloadItems(current);
         }
         return false;
     }
 
     // Keeps a snapshot, writes the file's items to this tab's outbox, then removes the cache and other outboxes.
     function replaceAllItems(items, current) {
-        try {
-            writeOutbox(SNAPSHOT_KEY, current);
-        } catch (error) {
-            console.error('[Cross-Market Seen Item Highlighter] Could not keep a snapshot; stored data was not touched.', error);
+        if (!store.keepSnapshot(current)) {
             window.alert('Failed: the new data could not be saved. Stored data was not changed.');
             return false;
         }
         if (!commitOwnItems(items, current)) return false;
-        GM_listValues().filter(key => isItemStoreKey(key) && key !== ownOutboxKey).forEach(key => GM_deleteValue(key));
-        knownKeys.clear();
-        Object.keys(items).forEach(key => knownKeys.add(key));
+        store.removeOtherStores();
         console.info(`[Cross-Market Seen Item Highlighter] Restore saved. Previous items kept in ${SNAPSHOT_KEY} until the next restore.`);
         return true;
     }
+
     function chooseBackupFile(mode) {
         const input = document.createElement('input');
         input.type = 'file';
@@ -1170,62 +1321,21 @@
         if (panelElements) panelElements.setupMessage.textContent = text;
     }
 
-    function startSyncAfterSetup() {
-        pullAtLoad();
-        scheduleSendAfterChange();
-        adoptClosedOutboxes(false);
-    }
-
-    // The password is used once for the sign-in request and then forgotten; only the session is stored.
     async function signIn() {
         const inputs = panelElements.setupInputs;
-        const url = inputs.url.value.trim().replace(/\/+$/, '');
-        const key = inputs.key.value.trim();
-        const email = inputs.email.value.trim();
-        const password = inputs.password.value;
-        if (!SYNC_URL_PATTERN.test(url) || !key || !email || !password) {
-            showSetupMessage('Enter the project URL (https://<project>.supabase.co), the publishable key, the email and the password.');
-            return;
-        }
         showSetupMessage('Signing in...');
-        try {
-            const response = await supabaseRequest({ url, key }, '/auth/v1/token?grant_type=password', { email, password });
-            const session = response.body;
-            if (response.status !== 200 || typeof session?.access_token !== 'string' || typeof session.refresh_token !== 'string') {
-                throw new SyncError(session?.error_description || session?.msg || `HTTP ${response.status}`, false);
-            }
-            GM_setValue(SYNC_URL_KEY, url);
-            GM_setValue(SYNC_PUBLISHABLE_KEY_KEY, key);
-            GM_setValue(SYNC_EMAIL_KEY, email);
-            GM_setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
-            GM_deleteValue(SYNC_LAST_ERROR_KEY);
-            GM_deleteValue(SYNC_PAUSED_KEY);
-            inputs.password.value = '';
-            showSetupMessage('Signed in.');
-            startSyncAfterSetup();
-        } catch (error) {
-            showSetupMessage(`Sign-in failed: ${describeSyncError(error)}`);
-        }
+        const result = await sync.signIn({
+            url: inputs.url.value, key: inputs.key.value, email: inputs.email.value, password: inputs.password.value
+        });
+        if (result.ok) inputs.password.value = '';
+        showSetupMessage(result.message);
         updatePanel();
     }
 
     function signOut() {
-        GM_deleteValue(SYNC_SESSION_KEY);
-        GM_deleteValue(SYNC_LAST_ERROR_KEY);
-        GM_deleteValue(SYNC_PAUSED_KEY);
-        if (sendTimerHandle) clearTimeout(sendTimerHandle);
-        sendTimerHandle = null;
+        sync.signOut();
         showSetupMessage('Signed out.');
         updatePanel();
-    }
-
-    function syncSummaryText() {
-        if (!syncSettings()) return { text: 'Sync - not set up', className: '' };
-        if (GM_getValue(SYNC_LAST_ERROR_KEY, '')) return { text: 'Sync - failed', className: 'pending' };
-        const lastOk = GM_getValue(SYNC_LAST_OK_KEY, 0);
-        if (!lastOk) return { text: 'Sync - ready', className: '' };
-        const time = new Date(lastOk);
-        return { text: `Sync - last ${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`, className: '' };
     }
 
     function ensurePanel() {
@@ -1261,7 +1371,7 @@
         const countdown = document.createElement('p');
         const syncStatus = document.createElement('p');
         syncStatus.hidden = true;
-        const sendAllButton = createButton('Send all', 'send-all', sendAll);
+        const sendAllButton = createButton('Send all', 'send-all', () => sync.sendAll());
         sendAllButton.hidden = true;
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
         const backup = createButton('Back up data', 'backup', downloadBackup);
@@ -1290,10 +1400,11 @@
         const setupMenu = document.createElement('details');
         const setupSummary = document.createElement('summary');
         setupSummary.textContent = 'Setup';
+        const saved = sync.savedSetup();
         const setupInputs = {
-            url: createSetupInput('url', 'Project URL', 'text', GM_getValue(SYNC_URL_KEY, '')),
-            key: createSetupInput('key', 'Publishable key', 'text', GM_getValue(SYNC_PUBLISHABLE_KEY_KEY, '')),
-            email: createSetupInput('email', 'Email', 'text', GM_getValue(SYNC_EMAIL_KEY, '')),
+            url: createSetupInput('url', 'Project URL', 'text', saved.url),
+            key: createSetupInput('key', 'Publishable key', 'text', saved.key),
+            email: createSetupInput('email', 'Email', 'text', saved.email),
             password: createSetupInput('password', 'Password', 'password', '')
         };
         const signInButton = createButton('Sign in', 'sign-in', signIn);
@@ -1324,31 +1435,31 @@
 
     function updatePanel() {
         if (!panelElements) return;
-        panelElements.total.textContent = `Stored items: ${knownKeys.size}`;
+        panelElements.total.textContent = `Stored items: ${store.size()}`;
         panelElements.hidden.textContent = `Hidden on this page: ${hiddenElements.size}`;
-        panelElements.pending.hidden = pendingWrites.size === 0;
-        panelElements.pending.textContent = `Not yet saved: ${pendingWrites.size}`;
-        const hideMarks = [...currentMarks.values()].filter(mark => mark.m === 'hide').length;
+        panelElements.pending.hidden = store.pendingCount() === 0;
+        panelElements.pending.textContent = `Not yet saved: ${store.pendingCount()}`;
+        const hideMarks = store.hideMarkCount();
         panelElements.hideWarning.hidden = hideMarks <= HIDE_MARK_WARNING_COUNT;
         panelElements.hideWarning.textContent = 'Hide-forever list over 20,000 items';
-        const status = syncStatusLine();
+        const syncState = sync.status();
+        const status = syncState.line;
         panelElements.syncStatus.hidden = !status;
         panelElements.sendAllButton.hidden = !status;
         if (status) {
             panelElements.syncStatus.textContent = status.text;
             panelElements.syncStatus.className = status.className;
         }
-        panelElements.dbWarning.hidden = databaseBytes <= DATABASE_WARNING_BYTES;
+        panelElements.dbWarning.hidden = syncState.databaseBytes <= DATABASE_WARNING_BYTES;
         panelElements.dbWarning.textContent = 'Database over 400 MB of 500 MB';
         const reminder = backupReminderText();
         panelElements.backupReminder.hidden = !reminder;
         panelElements.backupReminder.textContent = reminder;
         panelElements.backupNow.hidden = !reminder;
-        const summary = syncSummaryText();
-        panelElements.syncSummary.textContent = summary.text;
-        panelElements.syncSummary.className = summary.className;
+        panelElements.syncSummary.textContent = syncState.summary.text;
+        panelElements.syncSummary.className = syncState.summary.className;
         panelElements.signedIn.hidden = !status;
-        panelElements.signedIn.textContent = `Signed in as ${GM_getValue(SYNC_EMAIL_KEY, '')}`;
+        panelElements.signedIn.textContent = `Signed in as ${syncState.email}`;
         panelElements.signInButton.hidden = Boolean(status);
         panelElements.signOutButton.hidden = !status;
         panelElements.toggle.textContent = showHidden ? 'Hide seen items' : 'Show hidden items';
@@ -1488,10 +1599,10 @@
     function toggleHideMark(card, key, event) {
         event.preventDefault();
         event.stopPropagation();
-        const marked = isHideMarked(key);
+        const marked = store.isHideMarked(key);
         recordMark(key, marked ? MARK_NONE : 'hide');
         hideSeenItem(card, !marked);
-        flushPendingWrites();
+        store.flush();
         updatePanel();
     }
 
@@ -1504,11 +1615,11 @@
         const itemId = getItemId(location.href);
         if (!itemId) return true;
 
-        if (!knownKeys.has(itemKey(itemId))) {
+        if (!store.has(itemKey(itemId))) {
             console.info(`[Cross-Market Seen Item Highlighter] Marked ZenMarket item ${itemId} as seen.`);
         }
         markSeen(itemId);
-        flushPendingWrites();
+        store.flush();
 
         return true;
     }
@@ -1544,7 +1655,7 @@
                 recordEncounter(key);
                 return;
             }
-            if (seenThisVisit.has(key) || knownKeys.has(key)) {
+            if (seenThisVisit.has(key) || store.has(key)) {
                 paintSeenItem(card);
                 return;
             }
@@ -1562,7 +1673,7 @@
             }
         });
 
-        flushPendingWrites();
+        store.flush();
 
         return true;
     }
@@ -1573,7 +1684,7 @@
             neokyoProcessEntryReported = true;
         }
 
-        subscribeStoredKeys();
+        store.refresh();
 
         if (processZenMarketItemPage()) return;
         if (processBuyeeItemRecommendations()) return;
@@ -1590,7 +1701,7 @@
             const sampleId = sampleLink ? getItemId(sampleLink.href) : null;
             const previouslySeenCount = cardLinks.filter(link => {
                 const id = link ? getItemId(link.href) : null;
-                return id && knownKeys.has(itemKey(id));
+                return id && store.has(itemKey(id));
             }).length;
             console.info(`[Cross-Market Seen Item Highlighter] Neokyo scan: ${cards.length} cards, ${cardLinks.length} Mercari product links, sample ID ${sampleId || 'none'}, ${previouslySeenCount} already stored.`);
             neokyoCardDiagnosticReported = true;
@@ -1612,7 +1723,7 @@
             if (isValidItemId(itemId)) ensureEyeButton(card, key);
 
             if (seenAtPageLoad.has(key) || markedThisVisit.has(key)) {
-                hideSeenItem(card, isHideMarked(key));
+                hideSeenItem(card, store.isHideMarked(key));
                 recordEncounter(key);
                 return;
             }
@@ -1621,7 +1732,7 @@
                 paintSeenItem(card);
                 return;
             }
-            if (knownKeys.has(key)) return;
+            if (store.has(key)) return;
 
             const position = card.getBoundingClientRect();
             const hasCompletelyLeftScreen = (position.bottom < 0);
@@ -1639,7 +1750,7 @@
         });
 
         newItemAlarm.update(unseenCount);
-        flushPendingWrites();
+        store.flush();
         updatePanel();
     }
 
@@ -1661,13 +1772,10 @@
     window.addEventListener('scroll', () => { lastScrollAt = Date.now(); });
     window.addEventListener('scroll', runStateEngineSafely);
     window.addEventListener('beforeunload', sendBeforeLeaving);
-    GM_addValueChangeListener(SEND_REQUEST_KEY, (key, oldValue, newValue, remote) => {
-        if (remote) sendOwnOutbox();
-    });
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') sendOwnOutbox();
+        if (document.visibilityState === 'hidden') sync.sendOwn();
     });
     setInterval(runStateEngineSafely, 1500);
-    pullAtLoad();
+    sync.pullAtLoad();
     if (isSearchPage() && (!isEbaySearch() || ebayAutoReload)) scheduleAutoReload(randomBetween(RELOAD_MIN_MS, RELOAD_MAX_MS));
 })();

@@ -1215,6 +1215,60 @@ test('local first: switching back to the first database sends what was seen in b
     assert.equal(x.storage.sync_last_error, undefined);
 });
 
+// Loads only the store and sync factories: the script stops before its page code, and the context has no
+// document and no window, so these tests prove neither factory needs a page.
+function loadModules(timers = []) {
+    const marker = '    cleanupLegacyLocalStorage();';
+    assert.equal(highlighter.split(marker).length, 2, 'the page start marker occurs once');
+    const context = { console, setTimeout: (callback, ms) => timers.push({ callback, ms }), clearTimeout() {} };
+    vm.createContext(context);
+    vm.runInContext(highlighter.replace(marker, '    globalThis.api = { createStore, createSync }; return;'), context);
+    return context.api;
+}
+
+const gmOf = fake => ({
+    getValue: fake.api.GM_getValue, setValue: fake.api.GM_setValue, deleteValue: fake.api.GM_deleteValue,
+    listValues: fake.api.GM_listValues, addValueChangeListener: fake.api.GM_addValueChangeListener,
+    getTab: fake.api.GM_getTab, saveTab: fake.api.GM_saveTab, getTabs: fake.api.GM_getTabs,
+    xmlhttpRequest: fake.api.GM_xmlhttpRequest
+});
+
+test('store: works without a page; two tabs share items through storage', () => {
+    const { createStore } = loadModules();
+    const storage = migrated();
+    const browser = fakeBrowser();
+    const first = createStore(gmOf(fakeGm(storage, [], { browser })));
+    const second = createStore(gmOf(fakeGm(storage, [], { browser })));
+    first.start();
+    second.start();
+    first.recordEncounter('/a1');
+    first.recordMark('/a2', 'hide');
+    first.flush();
+    second.refresh();
+    assert.equal(second.has('/a1'), true);
+    assert.equal(second.isHideMarked('/a2'), true);
+    assert.equal(second.countUnsent(), 2);
+    assert.deepEqual(Object.keys(second.allItems()).sort(), ['/a1', '/a2']);
+});
+
+test('sync client: works without a page; signs in, sends, and empties the outbox', async t => {
+    const server = await newServer(t);
+    const { createStore, createSync } = loadModules();
+    const gm = gmOf(fakeGm(migrated(), [], { server }));
+    const store = createStore(gm);
+    const sync = createSync(store, gm);
+    store.start();
+    store.recordEncounter('/s1');
+    store.flush();
+    const signedIn = await sync.signIn({ url: server.url, key: server.key, email: server.email, password: server.password });
+    assert.equal(signedIn.ok, true);
+    sync.sendAll();
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/s1']);
+    assert.equal(store.hasUnsent(), false);
+    assert.match(sync.status().line.text, /^Sync: all sent/);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
