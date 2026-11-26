@@ -213,6 +213,8 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     const link = { href: itemUrl, closest: () => card };
     const cardSelectors = [];
     card.querySelector = selector => { cardSelectors.push(selector); return link; };
+    card.children = [];
+    card.append = (...nodes) => { card.children.push(...nodes); };
     const legacyLocalStorage = {
         buyee_item_registry: 'legacy-copy',
         removeItem(key) { delete this[key]; }
@@ -244,6 +246,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
             title: 'Item results',
             body,
             createElement: tag => { const element = fakeElement(tag); created.push(element); return element; },
+            createElementNS: (namespace, tag) => fakeElement(tag),
             documentElement: { scrollHeight: atBottom ? 900 : 5000 },
             querySelectorAll: query => {
                 if (query.startsWith('a[href*=')) return [link];
@@ -1071,6 +1074,102 @@ test('items written by another tab after load count as stored and are not marked
     assert.equal(result.card.style.border, undefined);
     assert.equal(result.storage[ownOutboxKey(result)], undefined);
     assert.equal(panelText(result.body)[0], 'Stored items: 2');
+});
+
+const SEEN_BORDER = '4px dashed #e74c3c';
+const MARKED_BORDER = '4px solid #8b5a2b';
+const eyeButtons = result => result.card.children.filter(node => node.attributes?.['data-action'] === 'hide-forever');
+function clickEye(result) {
+    const event = { prevented: 0, stopped: 0, preventDefault() { this.prevented++; }, stopPropagation() { this.stopped++; } };
+    eyeButtons(result)[0].listeners.click(event);
+    return event;
+}
+
+test('search cards get one hide-forever button that does not open the item', () => {
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated());
+    result.tick();
+    assert.equal(eyeButtons(result).length, 1);
+    const [button] = eyeButtons(result);
+    assert.equal(button.attributes.title, 'Hide forever');
+    assert.equal(button.children[0].tag, 'svg');
+    const event = clickEye(result);
+    assert.equal(event.prevented, 1);
+    assert.equal(event.stopped, 1);
+});
+
+test('clicking the eye hides the card at once and stores a hide mark', () => {
+    const before = Date.now();
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated());
+    clickEye(result);
+    assert.equal(result.wrapper.style.display, 'none');
+    assert.equal(result.card.style.border, MARKED_BORDER);
+    const entry = ownOutbox(result).items['/m42470092884'];
+    assert.equal(entry.m, 'hide');
+    assert.ok(entry.mt >= before);
+    assert.ok(entry.s >= minuteNow() - 1);
+    assert.equal(panelText(result.body)[1], 'Hidden on this page: 1');
+    result.tick();
+    assert.equal(result.wrapper.style.display, 'none');
+    assert.equal(result.card.style.border, MARKED_BORDER);
+});
+
+test('show hidden items shows marked cards in brown and the eye unmarks them', () => {
+    const storage = migrated({ outbox_other: outbox({ '/m42470092884': { s: minuteNow(), m: 'hide', mt: 1000 } }) });
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, storage);
+    assert.equal(result.wrapper.style.display, 'none');
+    findByAction(result.body, 'toggle-hidden').listeners.click();
+    assert.equal(result.wrapper.style.display, '');
+    assert.equal(result.card.style.border, MARKED_BORDER);
+    assert.equal(result.card.style.backgroundColor, '#f3e9dc');
+    clickEye(result);
+    assert.equal(ownOutbox(result).items['/m42470092884'].m, 'none');
+    assert.equal(result.card.style.border, SEEN_BORDER);
+    result.tick();
+    assert.equal(result.card.style.border, SEEN_BORDER);
+});
+
+test('repeated clicks keep only the last mark state', () => {
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated());
+    clickEye(result);
+    clickEye(result);
+    clickEye(result);
+    assert.deepEqual(Object.keys(ownOutbox(result).items), ['/m42470092884']);
+    assert.equal(ownOutbox(result).items['/m42470092884'].m, 'hide');
+});
+
+test('the newest mark change wins across outboxes of one browser', () => {
+    const now = minuteNow();
+    const style = (hideAt, noneAt) => {
+        const storage = migrated({
+            outbox_a: outbox({ '/m42470092884': { s: now, m: 'hide', mt: hideAt } }),
+            outbox_b: outbox({ '/m42470092884': { s: now, m: 'none', mt: noneAt } })
+        });
+        const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, storage);
+        return result.card.style.border;
+    };
+    assert.equal(style(2000, 1000), MARKED_BORDER);
+    assert.equal(style(1000, 2000), SEEN_BORDER);
+});
+
+test('more than 20,000 hide marks show a warning', () => {
+    const now = minuteNow();
+    const items = {};
+    for (let i = 0; i <= 20000; i++) items[`/h${i}`] = { s: now, m: 'hide', mt: 1 };
+    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated({ outbox_other: outbox(items) }));
+    assert.ok(panelText(result.body).includes('Hide-forever list over 20,000 items'));
+    const few = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated());
+    assert.equal(panelText(few.body).some(text => text.startsWith('Hide-forever')), false);
+});
+
+test('detail pages and recommendation cards get no hide-forever button', () => {
+    const item = 'https://zenmarket.jp/product.aspx?itemCode=x1248934501';
+    assert.equal(eyeButtons(scan(item, item, false)).length, 0);
+    const pageUrl = 'https://buyee.jp/item/jdirectitems/auction/x1248934501';
+    const cards = [createRecommendationCard(pageUrl, ['/mercari/item/mUnseen'])];
+    cards[0].children = [];
+    cards[0].append = (...nodes) => cards[0].children.push(...nodes);
+    scanBuyeeDetailRecommendations(pageUrl, cards);
+    assert.equal(cards[0].children.length, 0);
 });
 
 function pendingTimers(result, name) {

@@ -65,6 +65,12 @@ replaces all stored items after a preview, keeps the previous items in
 `seen_items_previous`, and removes other tabs' outboxes. Version 1 files still import;
 their items count as seen at import time. Imported items are hidden after the next reload.
 
+Each search card has a crossed-eye "Hide forever" button in its top-right corner. A
+click hides the card at once without opening the item and keeps the item for 180 days
+after it was last seen instead of 7. With "Show hidden items", marked cards appear
+in brown; clicking the button again removes the mark. Within one browser the latest
+click wins. Above 20,000 marked items the panel shows a warning.
+
 Search items are recorded when their cards leave the viewport above it, or during
 a bottom-of-page scan, including Buyee Mercari. The opened detail page remains
 visible; opening a supported ZenMarket detail page still records its item.

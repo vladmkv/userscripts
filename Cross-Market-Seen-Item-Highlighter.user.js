@@ -52,6 +52,9 @@
     const CLOCK_TOLERANCE_MINUTES = 10;
     const MARKET_PATTERN = /^[a-z0-9]{0,20}$/;
     const MARK_PATTERN = /^[a-z]{1,20}$/;
+    // Mark value of an item whose mark was removed; it must outrank older marks in other outboxes.
+    const MARK_NONE = 'none';
+    const HIDE_MARK_WARNING_COUNT = 20000;
     const BACKUP_FORMAT = 'cross-market-seen-items-backup';
     const MAX_BACKUP_BYTES = 20 * 1024 * 1024;
     const ID_PATTERN = /^[a-zA-Z0-9_:-]+$/;
@@ -160,20 +163,35 @@
     }
 
     // A time outside 2020 to now plus the clock tolerance, including the legacy "hide", counts as seen now.
+    // m is the mark and mt the time of the click that set it (milliseconds, this browser's clock).
     function normalizeEntry(entry, now) {
         const s = entry?.s;
         const normalized = { s: Number.isInteger(s) && s >= FIRST_VALID_MINUTE && s <= now + CLOCK_TOLERANCE_MINUTES ? s : now };
-        if (typeof entry?.m === 'string' && MARK_PATTERN.test(entry.m)) normalized.m = entry.m;
+        if (typeof entry?.m === 'string' && MARK_PATTERN.test(entry.m)) {
+            normalized.m = entry.m;
+            if (Number.isInteger(entry.mt) && entry.mt > 0) normalized.mt = entry.mt;
+        }
         return normalized;
     }
 
-    function isExpired(entry, now) {
-        return entry.s < now - (entry.m === 'hide' ? HIDE_PURGE_AFTER_MINUTES : PURGE_AFTER_MINUTES);
+    function markOf(entry) {
+        return entry?.m && entry.m !== MARK_NONE ? entry.m : null;
     }
 
+    function isExpired(entry, now) {
+        return entry.s < now - (markOf(entry) === 'hide' ? HIDE_PURGE_AFTER_MINUTES : PURGE_AFTER_MINUTES);
+    }
+
+    // The later seen time wins; of two marks, the later click wins.
     function mergeEntry(items, key, entry) {
         const current = items[key];
-        items[key] = { ...current, ...entry, s: Math.max(current?.s ?? 0, entry.s) };
+        const merged = { ...current, s: Math.max(current?.s ?? 0, entry.s) };
+        if (entry.m !== undefined && (current?.m === undefined || (entry.mt ?? 0) >= (current.mt ?? 0))) {
+            merged.m = entry.m;
+            if (entry.mt === undefined) delete merged.mt;
+            else merged.mt = entry.mt;
+        }
+        items[key] = merged;
     }
 
     // Valid, unexpired items of one stored cache or outbox value.
@@ -223,7 +241,7 @@
         const saved = GM_getValue(storeKey, null)?.items;
         const keys = Object.keys(items);
         if (!isPlainObject(saved) || Object.keys(saved).length !== keys.length
-            || keys.some(key => saved[key]?.s !== items[key].s || saved[key]?.m !== items[key].m)) {
+            || keys.some(key => saved[key]?.s !== items[key].s || saved[key]?.m !== items[key].m || saved[key]?.mt !== items[key].mt)) {
             throw new Error(`${storeKey} did not read back as written`);
         }
     }
@@ -246,13 +264,19 @@
 
     cleanupLegacyLocalStorage();
     migrateLegacyRegistry();
+    const loadedItems = readAllItems(true);
     // Load-time snapshot: search pages hide these; fixed so cards do not vanish mid-visit.
-    const seenAtPageLoad = new Set(Object.keys(readAllItems(true)));
+    const seenAtPageLoad = new Set(Object.keys(loadedItems));
     const loadedStoreKeys = GM_listValues().filter(isItemStoreKey);
     // Every stored key, including keys other tabs store after this page loaded.
     const knownKeys = new Set(seenAtPageLoad);
+    // Latest known mark per item: { m, mt }; updated by clicks here and by other tabs' outboxes.
+    const currentMarks = new Map();
+    Object.entries(loadedItems).forEach(([key, entry]) => noteMark(key, entry));
     // Marked by this tab: shown framed, never hidden, until reload.
     const seenThisVisit = new Set();
+    const markedThisVisit = new Set();
+    const eyeCards = new WeakSet();
     const encounteredThisVisit = new Set();
     // Encounters not yet written to this tab's outbox.
     const pendingWrites = new Map();
@@ -296,7 +320,20 @@
     }
 
     function addKnownKeys(value) {
-        Object.keys(readItems(value, nowMinute())).forEach(key => knownKeys.add(key));
+        Object.entries(readItems(value, nowMinute())).forEach(([key, entry]) => {
+            knownKeys.add(key);
+            noteMark(key, entry);
+        });
+    }
+
+    function noteMark(key, entry) {
+        if (entry.m === undefined) return;
+        const current = currentMarks.get(key);
+        if (!current || (entry.mt ?? 0) >= current.mt) currentMarks.set(key, { m: entry.m, mt: entry.mt ?? 0 });
+    }
+
+    function isHideMarked(key) {
+        return currentMarks.get(key)?.m === 'hide';
     }
 
     // The tab object survives reloads, so a reloaded tab keeps its outbox.
@@ -431,6 +468,16 @@
         encounteredThisVisit.add(key);
         knownKeys.add(key);
         pendingWrites.set(key, { s: nowMinute() });
+    }
+
+    // A click replaces any unsaved state of the item, so only the last of several clicks is stored.
+    function recordMark(key, mark) {
+        encounteredThisVisit.add(key);
+        knownKeys.add(key);
+        markedThisVisit.add(key);
+        const entry = { s: nowMinute(), m: mark, mt: Date.now() };
+        pendingWrites.set(key, entry);
+        noteMark(key, entry);
     }
 
     function markSeen(itemId) {
@@ -721,6 +768,8 @@
         const hidden = document.createElement('p');
         const pending = document.createElement('p');
         pending.className = 'pending';
+        const hideWarning = document.createElement('p');
+        hideWarning.className = 'pending';
         const countdown = document.createElement('p');
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
         const backup = createButton('Back up data', 'backup', downloadBackup);
@@ -734,13 +783,13 @@
         dataActions.className = 'data-actions';
         dataActions.append(backup, restore, merge);
         dataMenu.append(dataSummary, dataActions);
-        panel.append(total, hidden, pending, countdown, toggle);
+        panel.append(total, hidden, pending, countdown, hideWarning, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
         panel.append(dataMenu, move);
         root.append(style, panel);
         document.body.append(host);
-        panelElements = { host, total, hidden, pending, countdown, toggle, reloadToggle, move };
+        panelElements = { host, total, hidden, pending, countdown, hideWarning, toggle, reloadToggle, move };
         applyPanelSide();
         updateReloadCountdown();
     }
@@ -751,6 +800,9 @@
         panelElements.hidden.textContent = `Hidden on this page: ${hiddenElements.size}`;
         panelElements.pending.hidden = pendingWrites.size === 0;
         panelElements.pending.textContent = `Not yet saved: ${pendingWrites.size}`;
+        const hideMarks = [...currentMarks.values()].filter(mark => mark.m === 'hide').length;
+        panelElements.hideWarning.hidden = hideMarks <= HIDE_MARK_WARNING_COUNT;
+        panelElements.hideWarning.textContent = 'Hide-forever list over 20,000 items';
         panelElements.toggle.textContent = showHidden ? 'Hide seen items' : 'Show hidden items';
         panelElements.toggle.setAttribute('aria-pressed', String(showHidden));
         if (panelElements.reloadToggle) {
@@ -840,13 +892,59 @@
         card.style.backgroundColor = '#fdf2f2';
     }
 
-    function hideSeenItem(card) {
+    function paintMarkedItem(card) {
+        card.style.border = '4px solid #8b5a2b';
+        card.style.backgroundColor = '#f3e9dc';
+    }
+
+    function hideSeenItem(card, marked = false) {
         const wrapper = isZenMarketSearch() ? card.closest('.product')
             : isNeokyoSearch() ? card.closest('.col-lg-3, .col-md-4, .col-xs-6') : null;
         const target = wrapper || card;
-        paintSeenItem(card);
+        if (marked) paintMarkedItem(card);
+        else paintSeenItem(card);
         hiddenElements.add(target);
         target.style.display = showHidden ? '' : 'none';
+    }
+
+    function crossedEyeIcon() {
+        const namespace = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(namespace, 'svg');
+        [['viewBox', '0 0 24 24'], ['width', '16'], ['height', '16'], ['fill', 'none'], ['stroke', '#333'],
+            ['stroke-width', '2'], ['stroke-linecap', 'round']].forEach(([name, value]) => svg.setAttribute(name, value));
+        ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z', 'M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z', 'M3 3l18 18'].forEach(d => {
+            const path = document.createElementNS(namespace, 'path');
+            path.setAttribute('d', d);
+            svg.append(path);
+        });
+        return svg;
+    }
+
+    function ensureEyeButton(card, key) {
+        if (eyeCards.has(card)) return;
+        eyeCards.add(card);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('data-action', 'hide-forever');
+        button.setAttribute('title', 'Hide forever');
+        button.setAttribute('aria-label', 'Hide forever');
+        button.style.cssText = 'position:absolute;top:4px;right:4px;z-index:5;width:24px;height:24px;padding:3px;'
+            + 'border:1px solid #777;border-radius:3px;background:#fffd;cursor:pointer;line-height:0;';
+        button.append(crossedEyeIcon());
+        button.addEventListener('click', event => toggleHideMark(card, key, event));
+        if (window.getComputedStyle?.(card)?.position === 'static') card.style.position = 'relative';
+        card.append(button);
+    }
+
+    // Card links must not open the item; the card hides at once and stays hidden until reload.
+    function toggleHideMark(card, key, event) {
+        event.preventDefault();
+        event.stopPropagation();
+        const marked = isHideMarked(key);
+        recordMark(key, marked ? MARK_NONE : 'hide');
+        hideSeenItem(card, !marked);
+        flushPendingWrites();
+        updatePanel();
     }
 
     function processZenMarketItemPage() {
@@ -963,9 +1061,10 @@
             if (!itemId) return;
             if (isBuyeeSite() && ['jdirectitems', 'auction', 'item', 'search', 'mercari'].includes(itemId)) return;
             const key = itemKey(itemId);
+            if (isValidItemId(itemId)) ensureEyeButton(card, key);
 
-            if (seenAtPageLoad.has(key)) {
-                hideSeenItem(card);
+            if (seenAtPageLoad.has(key) || markedThisVisit.has(key)) {
+                hideSeenItem(card, isHideMarked(key));
                 recordEncounter(key);
                 return;
             }
