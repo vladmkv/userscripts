@@ -34,14 +34,14 @@ export async function createDatabase() {
 
 const jsonText = value => JSON.stringify(value, (key, item) => typeof item === 'bigint' ? Number(item) : item);
 
-export async function createFakeSupabase({ now = Date.now } = {}) {
+export async function createFakeSupabase({ now = Date.now, url = 'https://test.supabase.co' } = {}) {
     const db = await createDatabase();
     const accessTokens = new Map();
     const refreshTokens = new Set();
     const inflight = new Set();
     let issued = 0;
     const server = {
-        url: 'https://test.supabase.co',
+        url,
         key: 'test-publishable-key',
         email: 'me@example.com',
         password: 'secret',
@@ -156,6 +156,7 @@ export async function createFakeSupabase({ now = Date.now } = {}) {
         if (server.errors.length) throw server.errors.shift();
     };
 
+    server.busy = () => inflight.size > 0;
     server.close = () => db.close();
     return server;
 }

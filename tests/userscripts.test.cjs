@@ -1111,6 +1111,110 @@ test('backup reminder: a backup made from the Locally group counts too', () => {
     assert.ok(storage.last_backup_download_at > 0);
 });
 
+// Routes each request to the fake database whose URL it starts with, like the real internet would.
+function fakeNetwork(...servers) {
+    return {
+        request(details) {
+            const target = servers.find(server => details.url.startsWith(server.url));
+            if (target) return target.request(details);
+            setImmediate(() => details.onerror?.({ error: 'unknown host' }));
+            return { abort() {} };
+        },
+        async idle() {
+            do {
+                for (const server of servers) await server.idle();
+            } while (servers.some(server => server.busy()));
+        }
+    };
+}
+
+const WEEKS_AGO_MS = 30 * DAY_MINUTES * MINUTE_MS;
+const serverRows = async server =>
+    Object.fromEntries((await server.db.query('select key, mark from public.sync_item order by key')).rows.map(row => [row.key, row.mark]));
+const viewKeys = storage => Object.keys(storedItems(storage)).sort();
+
+// One page visit in a browser: the item is scrolled past, so it is recorded.
+function visit(storage, browser, network, id, options = {}) {
+    return scan(neokyoUrl, neokyoItem(id), false, true, storage, false, { browser, server: network, ...options });
+}
+
+async function signInThroughPanel(tab, server, network) {
+    fillSetup(tab, server);
+    await findByAction(tab.body, 'sign-in').listeners.click();
+    await network.idle();
+    if (sendTimers(tab).length > 0) await sendNow(tab, network);
+}
+
+// A browser that worked offline for weeks: two closed tabs, one hide mark.
+function offlineBrowser(network, prefix) {
+    const storage = migrated();
+    const browser = fakeBrowser();
+    const longAgo = { now: () => Date.now() - WEEKS_AGO_MS };
+    const first = visit(storage, browser, network, `${prefix}1`, longAgo);
+    clickEye(first);
+    first.close();
+    visit(storage, browser, network, `${prefix}2`, longAgo).close();
+    return { storage, browser };
+}
+
+test('local first: browsers that worked offline for weeks each send everything when they first connect', async t => {
+    const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
+    const network = fakeNetwork(db1);
+    const x = offlineBrowser(network, 'mx');
+    const y = offlineBrowser(network, 'my');
+    assert.deepEqual(viewKeys(x.storage), ['/mx1', '/mx2']);
+    assert.equal(db1.requests.length, 0, 'nothing leaves a browser before setup');
+
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
+    await signInThroughPanel(visit(y.storage, y.browser, network, 'my3'), db1, network);
+    await network.idle();
+    assert.deepEqual(await serverRows(db1), {
+        '/mx1': 'hide', '/mx2': null, '/mx3': null, '/my1': 'hide', '/my2': null, '/my3': null
+    });
+
+    const reloaded = visit(x.storage, x.browser, network, 'my2');
+    await network.idle();
+    assert.deepEqual(viewKeys(x.storage), ['/mx1', '/mx2', '/mx3', '/my1', '/my2', '/my3'], 'the other browser\'s items arrive');
+    reloaded.tick();
+    assert.equal(visit(x.storage, x.browser, network, 'my1').wrapper.style.display, 'none');
+});
+
+test('local first: a browser switched to an empty database sends everything it knows, also what came from the first one', { todo: 'task 15 fix: the cache belongs to one database' }, async t => {
+    const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
+    const db2 = await newServer(t, { url: 'https://db2.supabase.co' });
+    const network = fakeNetwork(db1, db2);
+    const x = offlineBrowser(network, 'mx');
+    const y = offlineBrowser(network, 'my');
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
+    await signInThroughPanel(visit(y.storage, y.browser, network, 'my3'), db1, network);
+    visit(x.storage, x.browser, network, 'mx3');
+    await network.idle();
+
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx4'), db2, network);
+    await network.idle();
+    assert.deepEqual(await serverRows(db2), {
+        '/mx1': 'hide', '/mx2': null, '/mx3': null, '/mx4': null, '/my1': 'hide', '/my2': null, '/my3': null
+    });
+    assert.equal(x.storage.sync_last_error, undefined);
+    assert.deepEqual(viewKeys(x.storage), ['/mx1', '/mx2', '/mx3', '/mx4', '/my1', '/my2', '/my3']);
+});
+
+test('local first: switching back to the first database sends what was seen in between', { todo: 'task 15 fix: the cache belongs to one database' }, async t => {
+    const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
+    const db2 = await newServer(t, { url: 'https://db2.supabase.co' });
+    const network = fakeNetwork(db1, db2);
+    const x = offlineBrowser(network, 'mx');
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx4'), db2, network);
+    const onDb2 = visit(x.storage, x.browser, network, 'mx5');
+    await sendNow(onDb2, network);
+
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx6'), db1, network);
+    await network.idle();
+    assert.deepEqual(Object.keys(await serverRows(db1)), ['/mx1', '/mx2', '/mx3', '/mx4', '/mx5', '/mx6']);
+    assert.equal(x.storage.sync_last_error, undefined);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
