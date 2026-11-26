@@ -117,25 +117,16 @@ test('validation rejects bad keys, marks, times, and shapes', async () => {
     assert.ok(await mark(A, '/v2', 'pinned'), 'unknown lowercase mark value accepted');
 });
 
-test('purge drops items after 7 days, hide-marked after 180 days', async () => {
+test('old items are never purged', async () => {
     const t = nowMin();
-    const rows = [
-        ['/old', t - 8 * DAY, null], ['/fresh', t - 6 * DAY, null],
-        ['/show-old', t - 8 * DAY, 'show'],
-        ['/hide-mid', t - 100 * DAY, 'hide'], ['/hide-old', t - 181 * DAY, 'hide']
-    ];
+    const rows = [['/old', t - 400 * DAY, null], ['/show-old', t - 400 * DAY, 'show'], ['/hide-old', t - 400 * DAY, 'hide']];
     for (const [key, seen, m] of rows) {
         await db.query('insert into public.sync_item values ($1, $2, $3, $4, 1)', [A, key, seen, m]);
     }
-    await db.query('insert into public.sync_item values ($1, $2, $3, null, 1)', [B, '/b-old', t - 8 * DAY]);
     await push(A, { '/trigger': t });
-    const bLeft = (await db.query('select key from public.sync_item where user_id = $1', [B])).rows.map(r => r.key);
-    assert.ok(bLeft.includes('/b-old'), "A's purge must not touch B's rows");
-    await db.query('delete from public.sync_item where user_id = $1', [B]);
+    await mark(A, '/trigger', 'hide');
     const left = (await db.query('select key from public.sync_item where user_id = $1', [A])).rows.map(r => r.key);
-    assert.ok(left.includes('/fresh'));
-    assert.ok(left.includes('/hide-mid'));
-    for (const gone of ['/old', '/show-old', '/hide-old']) assert.ok(!left.includes(gone), gone);
+    for (const kept of ['/old', '/show-old', '/hide-old']) assert.ok(left.includes(kept), kept);
 });
 
 test('users only see and change their own items', async () => {
@@ -161,7 +152,6 @@ test('direct table access, helpers, and anonymous calls are denied', async () =>
             await assert.rejects(as(role, A, `delete from public.${table}`), /permission denied/);
         }
         await assert.rejects(as(role, A, 'select public.sync_next_change()'), /permission denied/);
-        await assert.rejects(as(role, A, 'select public.sync_purge()'), /permission denied/);
     }
     await assert.rejects(as('anon', null, 'select public.pull(0)'), /permission denied/);
     await assert.rejects(as('anon', null, `select public.push_seen('{}'::jsonb)`), /permission denied/);

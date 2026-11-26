@@ -34,17 +34,8 @@ begin
   return n;
 end $$;
 
--- Same rule as the client purge (D2, D7, D8): 7 days, 180 for hide-marked items.
-create function public.sync_purge() returns void
-language sql security definer set search_path = '' as $$
-  delete from public.sync_item i
-  where i.user_id = auth.uid()
-    and i.seen_at < floor(extract(epoch from now()) / 60)::integer
-                    - (case when i.mark = 'hide' then 180 else 7 end) * 1440;
-$$;
-
 -- Encounters: { "<key>": <minutes>, ... }. Keeps the larger time; unchanged rows keep their number,
--- so resending is harmless. Returns the change number used.
+-- so resending is harmless. Nothing is deleted for its age (D57). Returns the change number used.
 create function public.push_seen(entries jsonb) returns bigint
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -63,12 +54,10 @@ begin
   select auth.uid(), e.key, (e.value #>> '{}')::integer, n from jsonb_each(entries) e
   on conflict (user_id, key) do update set seen_at = excluded.seen_at, changed = excluded.changed
   where excluded.seen_at > i.seen_at;
-  perform public.sync_purge();
   return n;
 end $$;
 
--- One click: sets or clears a mark. Also counts as an encounter (seen_at = now), so an unmarked row
--- lives at least 7 more days and other browsers can still pull the unmark. base (optional, sent only
+-- One click: sets or clears a mark. Also counts as an encounter (seen_at = now). base (optional, sent only
 -- when resending a closed tab's outbox) is the cursor that tab had pulled; the resend is dropped if the
 -- mark changed after it, so a late resend never undoes a newer click. Encounters do not count as mark
 -- changes. Returns null if dropped or the item already had that mark.
@@ -111,7 +100,7 @@ begin
   return result;
 end $$;
 
-revoke execute on function public.sync_next_change(), public.sync_purge() from public, anon, authenticated;
+revoke execute on function public.sync_next_change() from public, anon, authenticated;
 revoke execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) from public, anon;
 grant execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) to authenticated;
 

@@ -627,7 +627,7 @@ const pullRequests = server => server.requests.filter(request => request.name ==
 
 test('pull at load: server items go to the cache with the cursor and hide the card without a reload', async t => {
     const server = await newServer(t);
-    await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60, '/other': minuteNow() - 60 });
+    await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60, '/other': minuteNow() - 400 * DAY_MINUTES });
     const storage = syncStorage(server);
     const tab = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, false, storage, false, { browser: fakeBrowser(), server });
     assert.equal(tab.wrapper.style.display, undefined, 'the card is shown until the answer arrives');
@@ -1641,24 +1641,26 @@ for (const action of ['restore', 'merge']) {
     });
 }
 
-test('backups are written as version 2 with times and imported with them', async () => {
+test('backups are written as version 2 with times and imported with them, however old', async () => {
     const seenAt = minuteNow() - 2 * DAY_MINUTES;
+    const oldAt = minuteNow() - 400 * DAY_MINUTES;
     const file = JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2,
-        items: { '/kept': { s: seenAt }, '/badTime': { s: 'x' }, '/tooOld': { s: minuteNow() - 8 * DAY_MINUTES }, 'no-slash': { s: seenAt }, '/notObject': 5 } });
+        items: { '/kept': { s: seenAt }, '/badTime': { s: 'x' }, '/old': { s: oldAt }, 'no-slash': { s: seenAt }, '/notObject': 5 } });
     const { result, prompts } = restoreFrom(file, [true, true]);
     await result.merge(file);
     assert.match(prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"no-slash": not a valid item entry\n"\/notObject": not a valid item entry\n\n/);
-    assert.match(prompts[1], /\n\n1 items not seen for over 7 days are skipped\.$/);
+    assert.doesNotMatch(prompts[1], /skipped|removed/);
     const items = storedItems(result.storage);
     assert.equal(items['/kept'].s, seenAt);
     assert.ok(items['/badTime'].s >= minuteNow() - 1);
-    assert.equal(items['/tooOld'], undefined);
+    assert.equal(items['/old'].s, oldAt);
 
     findByAction(result.body, 'backup').listeners.click();
     const backup = JSON.parse(await result.blobs.at(-1).text());
     assert.equal(backup.version, 2);
-    assert.equal(backup.itemCount, 3);
+    assert.equal(backup.itemCount, 4);
     assert.equal(backup.items['/kept'].s, seenAt);
+    assert.equal(backup.items['/old'].s, oldAt);
 });
 
 test('import accepts colon IDs and fixes legacy IDs in the preview', async () => {
@@ -1700,18 +1702,17 @@ test('import rejects files that are not seen-item backups', async () => {
     }
 });
 
-test('merge preview reports the oldest items pruned at the cap', async () => {
+test('merge keeps every item, also above 60,000', async () => {
     const now = minuteNow();
     const items = { '/old1': { s: now - 9000 }, '/old2': { s: now - 8999 } };
     for (let i = 0; i < 60000; i++) items[`/n${i}`] = { s: now };
     const file = JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2, items });
     const { result, prompts } = restoreFrom(file, [true], { storage: migrated() });
     await result.merge(file);
-    assert.match(prompts[0], /\n\n2 oldest items will be removed to stay within 60000 items\.$/);
+    assert.doesNotMatch(prompts[0], /removed/);
     const saved = ownOutbox(result).items;
-    assert.equal(Object.keys(saved).length, 60000);
-    assert.equal('/old1' in saved || '/old2' in saved, false);
-    assert.ok(saved['/n59999']);
+    assert.equal(Object.keys(saved).length, 60002);
+    assert.ok(saved['/old1'] && saved['/old2'] && saved['/n59999']);
 });
 
 test('a failed snapshot leaves stored data untouched', async () => {
@@ -1830,20 +1831,16 @@ test('the legacy registry is copied once into outbox_migrated and kept for a dow
     assert.deepEqual(storage.outbox_migrated, migratedCopy);
 });
 
-test('items expire after 7 days, hide-marked items after 180 days', () => {
+test('items are kept however long ago they were seen, marked or not', () => {
     const now = minuteNow();
     const storage = migrated({
         outbox_old: outbox({
-            '/mFresh': { s: now - 7 * DAY_MINUTES },
-            '/mStale': { s: now - 7 * DAY_MINUTES - 1 },
-            '/mHideKept': { s: now - 100 * DAY_MINUTES, m: 'hide' },
-            '/mHideGone': { s: now - 180 * DAY_MINUTES - 1, m: 'hide' }
+            '/mWeek': { s: now - 7 * DAY_MINUTES - 1 },
+            '/mYear': { s: now - 400 * DAY_MINUTES },
+            '/mHideOld': { s: now - 400 * DAY_MINUTES, m: 'hide' }
         })
     });
-    assert.equal(hiddenAtLoad('mFresh', storage), true);
-    assert.equal(hiddenAtLoad('mStale', storage), false);
-    assert.equal(hiddenAtLoad('mHideKept', storage), true);
-    assert.equal(hiddenAtLoad('mHideGone', storage), false);
+    for (const id of ['mWeek', 'mYear', 'mHideOld']) assert.equal(hiddenAtLoad(id, storage), true, id);
 });
 
 test('stored times outside 2020 to now plus 10 minutes count as seen now', () => {
@@ -1880,16 +1877,16 @@ test('an outbox removed by another tab is not written back with old items', () =
     assert.deepEqual(Object.keys(ownOutbox(result).items), ['/mSecond']);
 });
 
-test('outboxes whose entries have all expired are deleted at page load', () => {
+test('only empty outboxes are deleted at page load; old entries keep theirs', () => {
     const now = minuteNow();
     const storage = migrated({
-        outbox_dead: outbox({ '/mOld': { s: now - 8 * DAY_MINUTES } }),
+        outbox_old: outbox({ '/mOld': { s: now - 400 * DAY_MINUTES } }),
         outbox_empty: outbox({}),
-        outbox_live: outbox({ '/mOld2': { s: now - 8 * DAY_MINUTES }, '/mFresh': { s: now } }),
+        outbox_live: outbox({ '/mFresh': { s: now } }),
         cache: { cursor: 0, items: {} }
     });
     const result = scan(neokyoUrl, neokyoItem('mFresh'), false, false, storage);
-    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) && key !== ownOutboxKey(result)).sort(), ['cache', 'outbox_live']);
+    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) && key !== ownOutboxKey(result)).sort(), ['cache', 'outbox_live', 'outbox_old']);
 });
 
 test('items written by another tab after load count as stored and are not marked again', () => {

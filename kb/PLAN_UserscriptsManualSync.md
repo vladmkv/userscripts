@@ -140,6 +140,8 @@ in the sections named in the last column.
 | D54 | 11-26 | Purge counts active days, not calendar days (O7): active days are the distinct UTC days among stored seen times; an item is forgotten once 7 newer active days exist (hide marks: 180 newer active days, which may err on the long side when older days lose all their items). Same rule in `sync_purge`. Replaces the calendar windows of D2, D7, D8. | A week without browsing must not wipe the list. | Task 12a (postponed 11-26) |
 | D55 | 11-26 | Sending (task 7, slice A): storage keys `sync_url`, `sync_publishable_key`, `sync_session` (`{ access_token, refresh_token, expires_at }` in seconds), `sync_last_ok_at` (ms), `sync_last_error` (text, deleted on success). Sync is "set up" only with URL, key and session; otherwise nothing is sent and no timer runs. Send timer: 3 s after a change, at most 15 s after the first unsent one. Requests: 30 s timeout; `push_seen` in chunks of 5,000, `set_mark` one by one without `base`; a confirmed entry is removed only if it is unchanged since it was sent; an empty outbox is deleted. Session: reread storage first, refresh once when expired (60 s margin) or after a 401, then repeat the request once; a refresh that fails while another tab stored a newer session uses that one. Retry after 60 s only for network errors, timeouts, 5xx and 429; sign-in problems and other 4xx wait for the next change, "Send all" or reload. | Keeps every outbox safe and repeat-safe (D43, D47, D50); permanent errors must not loop. | Client |
 | D55a | 11-26 | Tests drive the client with a fake Supabase (`tests/supabase-fake.mjs`: `schema.sql` in PGlite behind sign-in, refresh with single-use tokens, expiry, RPC, `Date` header; flags `offline`, `loseResponses`, `timeoutResponses`, `dbBytes`; request log; `idle()`), `fakeBrowser()` (several script instances, remote change notifications, `GM_getTabs`) and `scan(..., { browser, server })`. | D51. | Test-First Rule |
+| D58 | 11-26 | Order and structure (user): storage separated as option A (one file, `createStore(gm)` and `createSync(store, transport)` factories, page code uses only their interfaces); order 14, then the task 15 scenario tests, then the task 16 refactor under green tests, then the task 15 fix. | Keeps one install (D51); tests guard the refactor. | Tasks 14-16 |
+| D57 | 11-26 | No automatic deletion (user): nothing is purged by age, locally or on the server; no per-outbox cap; Restore and Merge keep every entry of a backup file. Forgetting old items becomes a user action later (not designed yet). Supersedes D2, D7, D8, D54 and the 60,000 cap. | User wants to keep everything and decide himself. | Task 14 |
 | D56 | 11-26 | Client slices B-D. Cache: server rows replace cache entries, `cursor` = last pulled change number; pull once per page load; confirmed sends are merged into the cache after a send with the cursor unchanged (F2), so an offline reload still shows them. Pulled rows reach the page at once (hidden by the next scan; an item this tab met this visit stays visible; a pulled unmark clears a mark that came from the cache). A cursor below the cache's means a server reset: the pull stops with an error and writes nothing; no recovery action yet. Outbox `base` = the cache cursor when the outbox was created, kept while it has entries; a closed tab's marks are resent with it. Adoption: tab not in `GM_getTabs`, last write over 30 s ago, at load and every 60 s; Send all skips the age; the outbox is deleted only if its owner did not write it again meanwhile. Send when the tab becomes hidden; `beforeunload` tries one more send and asks to confirm only when sync is set up and something is unsent, never for the script's own reload. Status line and Send all stay at the top level of the panel (D48 over D33), counted from all outboxes (recomputed at most every 5 s); the `Sync - ...` group holds the setup form (URL must be `https://<project>.supabase.co`; the password is used once); `Locally` replaces `Manage data`. Clock: a server `Date` more than 10 minutes away pauses sending (`sync_paused`) until a pull at load is within tolerance. Panel warns above 400 MB database. Backup reminder: line and `Back up now` button when the last download is over 1 day old, or `never` when items exist. | Each slice was needed for the S1-S6 scenarios and the Chrome-check findings. | Client |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
@@ -1187,12 +1189,31 @@ token, and network-error cases.
 11. [TODO] **low** Update README (Supabase setup steps: sign-up, project, SQL, user, script setup;
     day-7 mass purge; deletions and removed hide-forever marks do not sync; report bad data quickly)
     and bump the highlighter version; then ask about commit and push.
-12a. [TODO] **future** (postponed 2026-11-26 by the user; no longer a prerequisite of task 7; the
-    calendar purge of 7/180 days stays in the script and in `sync_purge` until this is done) Purge by
-    active days (D54), test first: script `isExpired`/`readAllItems`/
-    `limitItems`/import (cutoff from all stored entries), and `sync_purge` in `supabase/schema.sql`
-    (7th / 180th most recent distinct seen day per user). Tests: a 3-week pause keeps items; 7 active
-    days without the item forget it; hide marks after 180 active days.
+12a. [OBSOLETE 2026-11-26, D57] Purge by active days (D54): there is no automatic purge any more.
+14. [TODO] **high** No automatic deletion (D57), test first: client `isExpired` no longer drops entries
+    (read, cache write, pulled rows, import preview), the 60,000-per-outbox cap is removed, Restore and
+    Merge of a version 2 file keep every entry; `supabase/schema.sql`: `push_seen` no longer calls
+    `sync_purge` (function kept unused or removed). Existing expiry tests become "nothing is dropped"
+    tests. Check: full suite; the real-export check script still reports 37,103.
+15. [TODO] **high** Local first, connect later, switch database (user requirement 2026-11-26), test first:
+    scenario tests on the fake server: (a) two browsers work offline for "weeks" (several tabs, closed
+    tabs, marks), then each signs in to database 1: database 1 holds the union, each browser shows it;
+    (b) one browser then signs in to an empty database 2: database 2 receives everything the browser
+    knows, including items that are only in its cache; (c) going back to database 1 works the same way.
+    Finding (code review 2026-11-26): (b) fails today: the cache is never sent (it holds server data
+    only), and its cursor from database 1 is reused against database 2 (lower cursor: stops with
+    "server was reset"; higher: silently skips changes). Proposed fix: the cache records which
+    database it belongs to (URL plus a database id returned by `pull`); on a mismatch its items move to
+    an outbox (sent like a closed tab's) and the cache restarts from `pull(0)`. Open: mark conflicts
+    when histories meet (server wins via `base`, local wins, or latest click wins with a stored click time).
+16. [TODO] **high** Separate storage from page and sync code (user requirement 2026-11-26): today the
+    store, the sync client and the page code share globals in one function (sync code adds to
+    `seenAtPageLoad` and calls `updatePanel`; 82 direct `GM_*Value` calls spread over the file). No
+    precedent in the repo (the Neokyo selector also calls `GM_getValue` directly; tests inject it through
+    the vm context). Proposed: one file (D51) with `createStore(gm)` (outboxes, cache, view, record
+    encounter or mark, unsent entries, confirm, import, export, change events), `createSync(store,
+    transport, settings)` (session, send, pull, adopt, status), page code that uses only these two
+    interfaces; store and sync tested without a page. Refactor under the existing tests, behaviour unchanged.
 12. [TODO] **future** Automatic sync: page load, every 5 minutes on search pages, after new saves (at
     most once a minute), with the shared `sync_last_at` key so tabs do not sync within 1 minute of each
     other.

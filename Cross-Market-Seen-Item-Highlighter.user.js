@@ -35,7 +35,6 @@
 
     // --- PREFIX REGEX CONSTANT ---
     const ORIGINAL_SEARCH_REGEX = /^https?:\/\/[^\/]+\/(?:item(?:\/[^\/]+)*|mercari\/item|paypayfleamarket\/item)\/([a-zA-Z0-9_]+)(?:[\?,]|$)/;
-    const MAX_TRACKED_ITEMS = 60000;
     // Pre-sync registry { "<id>": "hide" }; read once by the migration and kept for a downgrade.
     const REGISTRY_KEY = 'buyee_item_registry';
     const MIGRATED_ORIGINS_KEY = 'buyee_item_registry_migrated_origins';
@@ -49,8 +48,6 @@
     const MIGRATED_OUTBOX_KEY = 'outbox_migrated';
     const STORAGE_MIGRATED_KEY = 'seen_storage_migrated_at';
     const MINUTE_MS = 60000;
-    const PURGE_AFTER_MINUTES = 7 * 24 * 60;
-    const HIDE_PURGE_AFTER_MINUTES = 180 * 24 * 60;
     const FIRST_VALID_MINUTE = 26297280; // 2020-01-01 UTC
     const CLOCK_TOLERANCE_MINUTES = 10;
     const MARKET_PATTERN = /^[a-z0-9]{0,20}$/;
@@ -202,10 +199,6 @@
         return entry?.m && entry.m !== MARK_NONE ? entry.m : null;
     }
 
-    function isExpired(entry, now) {
-        return entry.s < now - (markOf(entry) === 'hide' ? HIDE_PURGE_AFTER_MINUTES : PURGE_AFTER_MINUTES);
-    }
-
     // The later seen time wins; of two marks, the later click wins.
     function mergeEntry(items, key, entry) {
         const current = items[key];
@@ -218,14 +211,12 @@
         items[key] = merged;
     }
 
-    // Valid, unexpired items of one stored cache or outbox value.
+    // Valid items of one stored cache or outbox value. Nothing is dropped for its age (D57).
     function readItems(value, now) {
         const items = {};
         if (!isPlainObject(value?.items)) return items;
         Object.entries(value.items).forEach(([key, entry]) => {
-            if (!isValidKey(key)) return;
-            const normalized = normalizeEntry(entry, now);
-            if (!isExpired(normalized, now)) items[key] = normalized;
+            if (isValidKey(key)) items[key] = normalizeEntry(entry, now);
         });
         return items;
     }
@@ -234,7 +225,7 @@
         return key === CACHE_KEY || key.startsWith(OUTBOX_PREFIX);
     }
 
-    // At page load, outboxes with no unexpired entry left (usually from closed tabs) are removed.
+    // At page load, empty outboxes (usually from closed tabs whose entries were sent) are removed.
     function readAllItems(deleteEmptyOutboxes = false) {
         const now = nowMinute();
         const items = {};
@@ -247,16 +238,6 @@
             Object.entries(stored).forEach(([key, entry]) => mergeEntry(items, key, entry));
         });
         return items;
-    }
-
-    // Drops expired entries and, above the cap, the oldest ones; returns how many the cap removed.
-    function limitItems(items, now) {
-        Object.keys(items).forEach(key => { if (isExpired(items[key], now)) delete items[key]; });
-        const keys = Object.keys(items);
-        const overflow = keys.length - MAX_TRACKED_ITEMS;
-        if (overflow <= 0) return 0;
-        keys.sort((a, b) => items[a].s - items[b].s).slice(0, overflow).forEach(key => { delete items[key]; });
-        return overflow;
     }
 
     // GM_setValue returns nothing, so success is confirmed by reading every entry back.
@@ -542,7 +523,6 @@
         const entries = [...pendingWrites];
         const items = { ...ownItems };
         entries.forEach(([key, entry]) => mergeEntry(items, key, entry));
-        limitItems(items, nowMinute());
         try {
             writeOwnOutbox(items);
             ownItems = items;
@@ -734,7 +714,6 @@
 
     // The cache holds server data only; its cursor is the last change number it is complete up to.
     function writeCache(items, cursor) {
-        limitItems(items, nowMinute());
         writeOutbox(CACHE_KEY, items, { cursor });
     }
 
@@ -758,7 +737,6 @@
         Object.entries(rows).forEach(([key, row]) => {
             if (!isValidKey(key)) return;
             const entry = normalizeEntry(row, now);
-            if (isExpired(entry, now)) return;
             if (!encounteredThisVisit.has(key)) seenAtPageLoad.add(key);
             knownKeys.add(key);
             if (entry.m !== undefined) noteMark(key, entry);
@@ -1050,23 +1028,21 @@
         const items = {};
         if (backup.version === 2) {
             const invalid = [];
-            let expired = 0;
             Object.entries(backup.items).forEach(([key, entry]) => {
                 if (!isValidKey(key) || !isPlainObject(entry)) invalid.push(`"${key}": not a valid item entry`);
-                else if (isExpired(normalizeEntry(entry, now), now)) expired++;
                 else items[key] = normalizeEntry(entry, now);
             });
-            return { items, fixed: [], invalid, expired };
+            return { items, fixed: [], invalid };
         }
         const { clean, fixed, invalid } = sanitizeRegistry(backup.registry);
         Object.keys(clean).forEach(id => { items[itemKey(id)] = { s: now }; });
-        return { items, fixed, invalid: invalid.map(([id, value]) => describeInvalidEntry(id, value)), expired: 0 };
+        return { items, fixed, invalid: invalid.map(([id, value]) => describeInvalidEntry(id, value)) };
     }
 
     function importBackup(text, mode) {
         const backup = parseBackup(text);
         if (!backup) return;
-        const { items: incoming, fixed, invalid, expired } = readBackupItems(backup);
+        const { items: incoming, fixed, invalid } = readBackupItems(backup);
         const action = mode === 'merge' ? 'merge' : 'restore';
         if (invalid.length > 0 && !window.confirm(`${invalid.length} entries in the file are invalid and cannot be fixed:\n\n${listInvalidEntries(invalid, 'the backup file')}\n\nSkip them and continue the ${action}?`)) {
             return;
@@ -1083,9 +1059,6 @@
             : `Replace all ${currentCount} stored items with the ${incomingKeys.length} items from the file. ${currentCount - matching} stored items are not in the file and will be lost.`;
         const notes = [preview];
         if (fixed.length > 0) notes.push(`${fixed.length} legacy IDs will be fixed${fixExample(fixed)}.`);
-        if (expired > 0) notes.push(`${expired} items not seen for over 7 days are skipped.`);
-        const pruned = limitItems(candidate, nowMinute());
-        if (pruned > 0) notes.push(`${pruned} oldest items will be removed to stay within ${MAX_TRACKED_ITEMS} items.`);
         if (!window.confirm(notes.join('\n\n'))) return;
         const saved = mode === 'merge' ? commitOwnItems(candidate, current) : replaceAllItems(candidate, current);
         if (saved) {
