@@ -887,6 +887,24 @@ test('invalid item IDs are not recorded', () => {
     assert.equal(result.writes.includes('buyee_item_registry'), false);
 });
 
+test('item IDs longer than 100 characters are not recorded', () => {
+    const tooLong = scan('https://zenmarket.jp/en/search.aspx', `https://zenmarket.jp/product.aspx?itemCode=${'a'.repeat(101)}`, false, true);
+    assert.deepEqual(tooLong.storage.buyee_item_registry, {});
+    const longest = scan('https://zenmarket.jp/en/search.aspx', `https://zenmarket.jp/product.aspx?itemCode=${'a'.repeat(100)}`, false, true);
+    assert.equal(longest.storage.buyee_item_registry['a'.repeat(100)], 'hide');
+});
+
+test('import and stored-ID checks treat IDs longer than 100 characters as invalid', async () => {
+    const tooLong = 'a'.repeat(101);
+    const skipped = restoreFrom({ good: 'hide', [tooLong]: 'hide', [`${tooLong},conversionType=x`]: 'hide' }, [true, true]);
+    await skipped.result.merge(skipped.text);
+    assert.match(skipped.prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"a{101}": longer than 100 characters\n"a{101},conversionType=x": longer than 100 characters\n\n/);
+    assert.deepEqual(skipped.result.storage.buyee_item_registry, { current: 'hide', good: 'hide' });
+
+    const stored = restoreFrom({}, [], { storage: { buyee_item_registry: { a: 'hide', [tooLong]: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] } });
+    assert.equal(findByAction(stored.result.body, 'fix-ids').hidden, false);
+});
+
 test('late shared-storage updates do not hide or frame cards in this visit', () => {
     const result = scan('https://neokyo.com/en/search/mercari', 'https://neokyo.com/en/product/mercari/m42470092884', false);
     result.storage.buyee_item_registry[result.id] = 'hide';

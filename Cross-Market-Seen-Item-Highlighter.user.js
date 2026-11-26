@@ -39,6 +39,7 @@
     const BACKUP_FORMAT = 'cross-market-seen-items-backup';
     const MAX_BACKUP_BYTES = 20 * 1024 * 1024;
     const ID_PATTERN = /^[a-zA-Z0-9_:-]+$/;
+    const MAX_ID_LENGTH = 100;
     // Older Buyee extraction kept URL tracking text after a comma, e.g. "c123,conversionType=...".
     const LEGACY_ID_PATTERN = /^([a-zA-Z0-9_:-]+),/;
     const MAX_LISTED_PROBLEMS = 10;
@@ -281,10 +282,14 @@
         }
     }
 
+    function isValidItemId(id) {
+        return id.length <= MAX_ID_LENGTH && ID_PATTERN.test(id);
+    }
+
     function markSeen(itemId) {
-        if (!ID_PATTERN.test(itemId)) {
+        if (!isValidItemId(itemId)) {
             if (!reportedInvalidIds.has(itemId)) {
-                console.warn(`[Cross-Market Seen Item Highlighter] Not saving item ID "${itemId}": it contains characters that are not allowed.`);
+                console.warn(`[Cross-Market Seen Item Highlighter] Not saving item ID "${itemId}": it is longer than ${MAX_ID_LENGTH} characters or contains characters that are not allowed.`);
                 reportedInvalidIds.add(itemId);
             }
             return;
@@ -361,8 +366,12 @@
                 : typeof value === 'object' ? 'an object' : `a ${typeof value}`;
             return `"${id}": value is ${kind}, not text`;
         }
+        const legacyId = LEGACY_ID_PATTERN.exec(id)?.[1];
+        if (legacyId !== undefined && legacyId.length > MAX_ID_LENGTH) return `"${id}": longer than ${MAX_ID_LENGTH} characters`;
         const badChar = [...id].find(char => !ID_PATTERN.test(char));
-        return badChar === undefined ? `"${id}": empty ID` : `"${id}": character "${badChar}" not allowed`;
+        if (badChar !== undefined) return `"${id}": character "${badChar}" not allowed`;
+        if (id.length === 0) return `"${id}": empty ID`;
+        return `"${id}": longer than ${MAX_ID_LENGTH} characters`;
     }
 
     // Valid entries keep their order; fixed legacy IDs are appended unless the fixed ID already exists.
@@ -371,8 +380,9 @@
         const legacy = [];
         const invalid = [];
         Object.entries(registry).forEach(([id, value]) => {
-            if (typeof value === 'string' && ID_PATTERN.test(id)) clean[id] = value;
-            else if (typeof value === 'string' && LEGACY_ID_PATTERN.test(id)) legacy.push([id, value]);
+            const legacyId = LEGACY_ID_PATTERN.exec(id)?.[1];
+            if (typeof value === 'string' && isValidItemId(id)) clean[id] = value;
+            else if (typeof value === 'string' && legacyId !== undefined && isValidItemId(legacyId)) legacy.push([id, value]);
             else invalid.push([id, value]);
         });
         const fixed = legacy.map(([id, value]) => {
@@ -385,7 +395,7 @@
 
     function countInvalidStoredIds() {
         return Object.entries(readStoredRegistry())
-            .filter(([id, value]) => typeof value !== 'string' || !ID_PATTERN.test(id)).length;
+            .filter(([id, value]) => typeof value !== 'string' || !isValidItemId(id)).length;
     }
 
     function fixExample(fixed) {
