@@ -45,9 +45,10 @@ line), D49 (nothing is sent on window close), D46 (leave prompt), D50 (own sends
 resends of adopted closed-tab outboxes do), D51 (sync code inside the highlighter, harness runs one
 script instance per simulated tab), D52/D53 (local storage model). User does not want publishing yet.
 
-Open questions: none blocking. Known simulation notes F5, F6 (plan "Simulation") are unanalysed.
+Open questions: none blocking. O7 decided as D54 (purge by active days, derived from stored seen times); implementation is task 12a, not started. Known simulation notes F5, F6 (plan "Simulation") are unanalysed.
 
 Next steps, each test first, one local commit each:
+0. Task 12a (D54): purge by active days, test first, in the script and in `supabase/schema.sql`.
 1. Client harness: extend `fakeGm` in `tests/userscripts.test.cjs` with `GM_getTabs`, an async fake
    `GM_xmlhttpRequest` answered by `supabase/schema.sql` in PGlite (reuse the emulation in
    `tests/sql.test.mjs`), and several script instances sharing one storage. Check: a smoke scenario
@@ -130,6 +131,7 @@ in the sections named in the last column.
 | D51 | 11-26 | Sync code lives inside the highlighter script; the client harness runs one script instance per simulated tab (vm, shared fake GM storage, fake `GM_getTabs`, fake `GM_xmlhttpRequest` answered by PGlite). | Existing precedent: tests run the whole script in vm; one published file. | Test-First Rule |
 | D52 | 11-26 | O6: local storage is only `cache` plus one outbox per tab; no reachable server (not set up, offline, paused) is the same offline path: entries stay in outboxes until confirmed or purged. The legacy registry is copied once into `outbox_migrated` (all IDs at the migration time, D3) and sent like any closed-tab outbox; `buyee_item_registry` is kept untouched for downgrade. Without a server, a tab moves closed tabs' outbox entries into its own outbox and deletes their key. | One code path; no shared multi-writer registry. | Multi-tab rules |
 | D53 | 11-26 | Amends D52 and R7: without a server, closed tabs' outboxes are not moved into the own outbox; they stay and are deleted at page load once no entry is left unexpired. "Fix invalid IDs" is removed: the migration fixes legacy IDs and writes refuse invalid ones. | Moving orphans would make one outbox hold up to a week of items and be rewritten on every save (C9: about 60 ms at 35,000 items); nothing can create invalid stored IDs any more. | Multi-tab rules |
+| D54 | 11-26 | Purge counts active days, not calendar days (O7): active days are the distinct UTC days among stored seen times; an item is forgotten once 7 newer active days exist (hide marks: 180 newer active days, which may err on the long side when older days lose all their items). Same rule in `sync_purge`. Replaces the calendar windows of D2, D7, D8. | A week without browsing must not wipe the list. | Task 12a |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
@@ -1176,6 +1178,11 @@ token, and network-error cases.
 11. [TODO] **low** Update README (Supabase setup steps: sign-up, project, SQL, user, script setup;
     day-7 mass purge; deletions and removed hide-forever marks do not sync; report bad data quickly)
     and bump the highlighter version; then ask about commit and push.
+12a. [TODO] **high** Purge by active days (D54), test first: script `isExpired`/`readAllItems`/
+    `limitItems`/import (cutoff from all stored entries), and `sync_purge` in `supabase/schema.sql`
+    (7th / 180th most recent distinct seen day per user). Tests: a 3-week pause keeps items; 7 active
+    days without the item forget it; hide marks after 180 active days. Do before task 7 (first step of
+    the next chat, before the client harness).
 12. [TODO] **future** Automatic sync: page load, every 5 minutes on search pages, after new saves (at
     most once a minute), with the shared `sync_last_at` key so tabs do not sync within 1 minute of each
     other.
