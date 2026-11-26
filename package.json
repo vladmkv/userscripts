@@ -3,7 +3,8 @@
   "private": true,
   "description": "Tampermonkey userscripts and their offline tests",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "supabase-local": "node tools/supabase-local/server.mjs"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.16"

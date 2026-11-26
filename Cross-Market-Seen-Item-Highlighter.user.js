@@ -28,6 +28,8 @@
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      supabase.co
+// @connect      127.0.0.1
+// @connect      localhost
 // ==/UserScript==
 
 (function() {
@@ -86,7 +88,8 @@
     const UNSENT_COUNT_MAX_AGE_MS = 5000;
     const SYNC_EMAIL_KEY = 'sync_email';
     const SYNC_PAUSED_KEY = 'sync_paused';
-    const SYNC_URL_PATTERN = /^https:\/\/[a-z0-9-]+\.supabase\.co$/;
+    // A Supabase project, or the local stand-in from tools/supabase-local on this PC.
+    const SYNC_URL_PATTERN = /^(?:https:\/\/[a-z0-9-]+\.supabase\.co|http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5})$/;
     const DATABASE_WARNING_BYTES = 400 * 1024 * 1024;
     const LAST_BACKUP_KEY = 'last_backup_download_at';
     const BACKUP_REMINDER_MS = 24 * 60 * 60 * 1000;
@@ -841,7 +844,7 @@
             const key = form.key.trim();
             const email = form.email.trim();
             if (!SYNC_URL_PATTERN.test(url) || !key || !email || !form.password) {
-                return { ok: false, message: 'Enter the project URL (https://<project>.supabase.co), the publishable key, the email and the password.' };
+                return { ok: false, message: 'Enter the project URL (https://<project>.supabase.co, or http://127.0.0.1:<port> for the local test server), the publishable key, the email and the password.' };
             }
             try {
                 const response = await supabaseRequest({ url, key }, '/auth/v1/token?grant_type=password', { email, password: form.password });

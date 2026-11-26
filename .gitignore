@@ -2,3 +2,4 @@
 node_modules/
 clip.txt
 tools/chrome-checks/results.jsonl
+tools/supabase-local/data/

@@ -1011,6 +1011,21 @@ test('setup: a wrong password or an incomplete form shows the reason and stores 
     assert.equal(server.requests.filter(request => request.name === 'auth:password').length, 1, 'a bad URL sends nothing');
 });
 
+test('setup: a local test server at http://127.0.0.1:<port> is accepted', async t => {
+    const server = await newServer(t, { url: 'http://127.0.0.1:54321' });
+    const storage = migrated();
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, true, storage, false, { browser: fakeBrowser(), server });
+    fillSetup(tab, server);
+    await findByAction(tab.body, 'sign-in').listeners.click();
+    await server.idle();
+    assert.equal(setupMessage(tab), 'Signed in.');
+    assert.equal(storage.sync_url, 'http://127.0.0.1:54321');
+    assert.ok(highlighter.includes('// @connect      127.0.0.1') && highlighter.includes('// @connect      localhost'));
+    fillSetup(tab, server, { url: 'http://192.168.1.5:54321' });
+    await findByAction(tab.body, 'sign-in').listeners.click();
+    assert.match(setupMessage(tab), /project URL/, 'other plain-HTTP hosts are refused');
+});
+
 test('setup: the form is prefilled after a reload and signing out keeps URL, key and email but drops the session', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server, { sync_email: server.email });

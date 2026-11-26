@@ -1,10 +1,13 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 
 // Runs supabase/schema.sql in PGlite (Postgres in WebAssembly) with a small emulation of Supabase roles,
 // auth.uid(), and default grants. createFakeSupabase puts GoTrue sign-in and PostgREST RPC calls in front
-// of it, shaped like GM_xmlhttpRequest, for the script tests. PGlite has one connection, so requests run
-// one at a time; the server's own clock is only used for tokens and the Date header, not inside SQL.
+// of it, shaped like GM_xmlhttpRequest, for the script tests and for tools/supabase-local. PGlite has one
+// connection, so requests run one at a time; the server's own clock is only used for tokens and the Date
+// header, not inside SQL. With dataDir the database and the sessions are kept on disk.
 const SCHEMA = new URL('../supabase/schema.sql', import.meta.url);
 export const USER_A = '11111111-1111-1111-1111-111111111111';
 export const USER_B = '22222222-2222-2222-2222-222222222222';
@@ -25,26 +28,36 @@ alter default privileges in schema public grant all on functions to anon, authen
 insert into auth.users values ('${USER_A}'), ('${USER_B}');
 `;
 
-export async function createDatabase() {
-    const db = new PGlite();
-    await db.exec(SUPABASE_EMULATION);
-    await db.exec(readFileSync(SCHEMA, 'utf8'));
+// A database directory is set up once; later runs only open it.
+export async function createDatabase(dataDir) {
+    const db = dataDir ? new PGlite(dataDir) : new PGlite();
+    const ready = dataDir && (await db.query(`select to_regclass('public.sync_item') as t`)).rows[0].t;
+    if (!ready) {
+        await db.exec(SUPABASE_EMULATION);
+        await db.exec(readFileSync(SCHEMA, 'utf8'));
+    }
     return db;
 }
 
 const jsonText = value => JSON.stringify(value, (key, item) => typeof item === 'bigint' ? Number(item) : item);
 
-export async function createFakeSupabase({ now = Date.now, url = 'https://test.supabase.co' } = {}) {
-    const db = await createDatabase();
-    const accessTokens = new Map();
-    const refreshTokens = new Set();
+export async function createFakeSupabase({
+    now = Date.now, url = 'https://test.supabase.co', dataDir, email = 'me@example.com', password = 'secret', key = 'test-publishable-key'
+} = {}) {
+    const db = await createDatabase(dataDir);
+    const sessionFile = dataDir && path.join(dataDir, 'sessions.json');
+    const saved = sessionFile && existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {};
+    const accessTokens = new Map(Object.entries(saved.access || {}));
+    const refreshTokens = new Set(saved.refresh || []);
+    const saveSessions = () => {
+        if (sessionFile) writeFileSync(sessionFile, JSON.stringify({ access: Object.fromEntries(accessTokens), refresh: [...refreshTokens] }));
+    };
     const inflight = new Set();
-    let issued = 0;
     const server = {
         url,
-        key: 'test-publishable-key',
-        email: 'me@example.com',
-        password: 'secret',
+        key,
+        email,
+        password,
         db,
         offline: false,
         loseResponses: false,
@@ -61,15 +74,15 @@ export async function createFakeSupabase({ now = Date.now, url = 'https://test.s
 
     server.session = () => {
         const seconds = Math.floor(now() / 1000);
-        issued++;
         const session = {
-            access_token: `access-${issued}`,
-            refresh_token: `refresh-${issued}`,
+            access_token: `access-${randomUUID()}`,
+            refresh_token: `refresh-${randomUUID()}`,
             expires_at: seconds + ACCESS_SECONDS,
             expires_in: ACCESS_SECONDS
         };
         accessTokens.set(session.access_token, session.expires_at);
         refreshTokens.add(session.refresh_token);
+        saveSessions();
         return session;
     };
 
@@ -141,7 +154,10 @@ export async function createFakeSupabase({ now = Date.now, url = 'https://test.s
             if (server.loseResponses) return details.onerror?.({ error: 'response lost' });
             if (server.timeoutResponses) return details.ontimeout?.({});
             return details.onload?.(response);
-        })().catch(error => { server.errors.push(error); });
+        })().catch(error => {
+            server.errors.push(error);
+            details.onerror?.({ error: String(error) });
+        });
         inflight.add(pending);
         pending.then(() => inflight.delete(pending));
         return { abort() {} };
