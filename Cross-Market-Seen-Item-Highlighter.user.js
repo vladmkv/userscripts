@@ -329,6 +329,7 @@
     let sendAgain = false;
     let lastSyncWarning = '';
     const adoptingKeys = new Set();
+    let leavingByScript = false;
     loadedStoreKeys.forEach(key => subscribe(key, false));
     startOwnOutbox();
 
@@ -483,6 +484,7 @@
             reloadTimeoutHandle = null;
         }
         reloadDueAt = 0;
+        leavingByScript = true;
         location.reload();
     }
 
@@ -858,6 +860,20 @@
     function runOrphanCheck() {
         adoptClosedOutboxes(false);
         setTimeout(runOrphanCheck, ORPHAN_CHECK_MS);
+    }
+
+    function hasUnsentEntries() {
+        return pendingWrites.size > 0 || Object.keys(ownItems).length > 0;
+    }
+
+    // Chrome delivers requests started when the tab becomes hidden or just before it unloads, but not from pagehide.
+    // The prompt appears only while sync is set up and something is unsent; the script's own reload never asks.
+    function sendBeforeLeaving(event) {
+        if (!syncSettings() || !hasUnsentEntries()) return;
+        sendOwnOutbox();
+        if (leavingByScript) return;
+        event.preventDefault();
+        event.returnValue = '';
     }
 
     function currentItems() {
@@ -1457,6 +1473,10 @@
     setTimeout(runStateEngineSafely, 800);
     window.addEventListener('scroll', () => { lastScrollAt = Date.now(); });
     window.addEventListener('scroll', runStateEngineSafely);
+    window.addEventListener('beforeunload', sendBeforeLeaving);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') sendOwnOutbox();
+    });
     setInterval(runStateEngineSafely, 1500);
     pullAtLoad();
     if (isSearchPage() && (!isEbaySearch() || ebayAutoReload)) scheduleAutoReload(randomBetween(RELOAD_MIN_MS, RELOAD_MAX_MS));

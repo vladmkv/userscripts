@@ -236,6 +236,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     const timers = [];
     const intervals = [];
     const windowListeners = {};
+    const documentListeners = {};
     const events = [];
     let reloads = 0;
     location.reload = () => { reloads++; };
@@ -258,6 +259,8 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         document: {
             title: 'Item results',
             body,
+            visibilityState: 'visible',
+            addEventListener(type, listener) { (documentListeners[type] ||= []).push(listener); },
             createElement: tag => { const element = fakeElement(tag); created.push(element); return element; },
             createElementNS: (namespace, tag) => fakeElement(tag),
             documentElement: { scrollHeight: atBottom ? 900 : 5000 },
@@ -296,7 +299,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     const merge = text => importFile('merge', text);
     return {
         card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore, merge,
-        timers, intervals, windowListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
+        timers, intervals, windowListeners, documentListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
         gm: gm.api, close: gm.close
     };
 }
@@ -840,6 +843,62 @@ test('closed tabs: nothing is adopted without setup', async t => {
     assert.ok(storage.outbox_gone);
 });
 
+const leaveEvent = () => ({ prevented: 0, returnValue: undefined, preventDefault() { this.prevented++; } });
+const fireLeave = (tab, event = leaveEvent()) => {
+    (tab.windowListeners.beforeunload || []).forEach(listener => listener(event));
+    return event;
+};
+
+test('leaving: becoming hidden sends the own outbox at once, becoming visible does not', async t => {
+    const server = await newServer(t);
+    const tab = await syncScan(server, syncStorage(server));
+    tab.document.visibilityState = 'visible';
+    tab.documentListeners.visibilitychange.forEach(listener => listener());
+    await server.idle();
+    assert.equal(server.requests.length, 0);
+    tab.document.visibilityState = 'hidden';
+    tab.documentListeners.visibilitychange.forEach(listener => listener());
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
+test('leaving: unsent entries make beforeunload ask for confirmation and try one more send', async t => {
+    const server = await newServer(t);
+    const tab = await syncScan(server, syncStorage(server));
+    const event = fireLeave(tab);
+    assert.equal(event.prevented, 1);
+    assert.equal(event.returnValue, '');
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+    assert.equal(fireLeave(tab).prevented, 0, 'nothing is left to lose once everything is sent');
+});
+
+test('leaving: an unreachable server keeps the prompt because the entries are still unsent', async t => {
+    const server = await newServer(t);
+    const tab = await syncScan(server, syncStorage(server));
+    server.offline = true;
+    fireLeave(tab);
+    await server.idle();
+    assert.equal(fireLeave(tab).prevented, 1);
+});
+
+test('leaving: there is no prompt without setup', async t => {
+    const server = await newServer(t);
+    const tab = await syncScan(server, migrated());
+    assert.equal(fireLeave(tab).prevented, 0);
+    assert.equal(server.requests.length, 0);
+});
+
+test('leaving: the script\'s own auto reload does not prompt but still tries to send', async t => {
+    const server = await newServer(t);
+    const tab = await syncScan(server, syncStorage(server));
+    pendingTimers(tab, 'tryAutoReload').at(-1).callback();
+    assert.equal(tab.reloads(), 1);
+    assert.equal(fireLeave(tab).prevented, 0);
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
@@ -898,6 +957,8 @@ function scanBuyeeDetailRecommendations(pageUrl, cards, existingStorage, options
         document: {
             title: 'Item results',
             body,
+            visibilityState: 'visible',
+            addEventListener() {},
             createElement: fakeElement,
             documentElement: { scrollHeight },
             querySelectorAll: query => query === '.recommendItem__list .recommendItem__items' ? cards : []
