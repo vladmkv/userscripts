@@ -117,6 +117,25 @@ test('validation rejects bad keys, marks, times, and shapes', async () => {
     assert.ok(await mark(A, '/v2', 'pinned'), 'unknown lowercase mark value accepted');
 });
 
+test('pull reports the same database id and metadata every time; another database has another id', { todo: 'task 15: database id in pull' }, async () => {
+    const first = await pull(A, 0);
+    const again = await pull(A, 0);
+    assert.match(first.database.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    assert.equal(again.database.id, first.database.id);
+    assert.equal(first.database.schema_version, 1);
+    assert.ok(Date.parse(first.database.created_at) > 0);
+    const other = await createDatabase();
+    try {
+        await other.exec('set role authenticated');
+        await other.query(`select set_config('request.jwt.claim.sub', $1, false)`, [A]);
+        const otherPull = (await other.query('select public.pull(0) as p')).rows[0].p;
+        assert.notEqual(otherPull.database.id, first.database.id);
+    } finally {
+        await other.close();
+    }
+    await assert.rejects(as('authenticated', A, 'select * from public.sync_meta'), /permission denied/);
+});
+
 test('old items are never purged', async () => {
     const t = nowMin();
     const rows = [['/old', t - 400 * DAY, null], ['/show-old', t - 400 * DAY, 'show'], ['/hide-old', t - 400 * DAY, 'hide']];
