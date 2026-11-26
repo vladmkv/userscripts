@@ -22,6 +22,56 @@ journals, change revisions, eviction cutoffs, or 100,000-item retention.
 Working rules: source edits, cloud setup, Git writes, and publishing each need explicit user approval.
 ASCII only, minimal changes, reuse existing helpers and the existing test harness.
 
+## Handoff (2026-11-26)
+
+Goal: sync the highlighter's seen items and hide marks between the user's browsers (2 PCs, several
+tabs) through Supabase, with a weekly purge; single user.
+
+Where things stand (repo `.agent-tmp/userscripts`, branch `main`, 10 local commits ahead of origin,
+not pushed, script version still 7.33):
+- Done and tested (`npm test`: 145 tests, 138 pass; the 7 failures are pre-existing Cross-Platform
+  Item Links auction tests): task 2 (per-tab outboxes, minute timestamps, 7/180-day purge, migration to
+  `outbox_migrated`, backup v2, merge/restore on the new storage), task 3 (hide-forever button, marks
+  `{ s, m, mt }`), task 4 obsolete, F1 fixed in `supabase/schema.sql` (D50).
+- Chrome checks C1-C9 done (results in "Chrome checks"); decisions D44-D53 recorded.
+- Not done: task 5 rest (backup reminder D19), task 7 sync client, task 8 invalid cloud data and cloud
+  backups UI, panel regrouping D33 (moved into task 7), task 6 user setup, task 10 Chrome verification,
+  task 11 README setup steps and version bump.
+- Not verified in Chrome: hide-forever button look and click on all 4 sites (ZenMarket cards are links).
+
+Decisions that shape the next phase: per-record sync (D42; SQL in `supabase/schema.sql`, the plan
+section's SQL is older); multi-tab rules D43, D47 (send on hide, 3 s / 15 s), D48 (Send all, status
+line), D49 (nothing is sent on window close), D46 (leave prompt), D50 (own sends carry no `base`; only
+resends of adopted closed-tab outboxes do), D51 (sync code inside the highlighter, harness runs one
+script instance per simulated tab), D52/D53 (local storage model). User does not want publishing yet.
+
+Open questions: none blocking. Known simulation notes F5, F6 (plan "Simulation") are unanalysed.
+
+Next steps, each test first, one local commit each:
+1. Client harness: extend `fakeGm` in `tests/userscripts.test.cjs` with `GM_getTabs`, an async fake
+   `GM_xmlhttpRequest` answered by `supabase/schema.sql` in PGlite (reuse the emulation in
+   `tests/sql.test.mjs`), and several script instances sharing one storage. Check: a smoke scenario
+   (S1: encounter, send, reload) passes.
+2. Sync client in the highlighter (task 7): setup form and sign-in (D20, D31), push own outbox
+   (`push_seen` batch, `set_mark` without base) on 3 s / 15 s and on hide (D47), pull at load and every
+   60 s in a visible tab into `cache` (D43), adopt closed-tab outboxes (`GM_getTabs` + age; marks with
+   base), remove confirmed entries, status line and Send all (D48), leave prompt (D46), clock check
+   (D17), 30 s timeout (D30), database size warning (D27), panel groups (D33). Check: scenarios S1-S6.
+3. Task 8 and the backup reminder; then README setup steps (task 11).
+4. User: Supabase setup and real-project check (task 6); Chrome verification (task 10); then bump
+   version and push.
+
+Key files: `Cross-Market-Seen-Item-Highlighter.user.js`, `tests/userscripts.test.cjs`,
+`supabase/schema.sql`, `tests/sql.test.mjs`, `tools/chrome-checks/`, this plan. Simulation prototype:
+Copilot session folder `files\sqltest\sim.mjs` (not in the repo).
+
+Constraints and pitfalls: test first; local commits only, no push or publish without approval; ASCII
+only; PowerShell: `R` is an alias (do not name helper functions `R`), .NET file APIs need absolute
+paths; `npm test` output contains the "i" info symbol, filter with `'^\S+ (tests|pass|fail) \d+'`.
+
+First message for the new chat: "Continue the seen-item sync: read the Handoff in
+.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then start step 1 (client harness with PGlite),
+test first, local commits only."
 ## Decisions
 
 Current decisions only; the Devlog keeps the dated history, including superseded choices. Details are
