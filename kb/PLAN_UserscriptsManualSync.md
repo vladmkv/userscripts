@@ -27,7 +27,7 @@ ASCII only, minimal changes, reuse existing helpers and the existing test harnes
 Goal: sync the highlighter's seen items and hide marks between the user's browsers (2 PCs, several
 tabs) through Supabase, with a weekly purge; single user.
 
-Where things stand (repo `.agent-tmp/userscripts`, branch `main`, 10 local commits ahead of origin,
+Where things stand (repo `.agent-tmp/userscripts`, branch `main`, 13 local commits ahead of origin,
 not pushed, script version still 7.33):
 - Done and tested (`npm test`: 145 tests, 138 pass; the 7 failures are pre-existing Cross-Platform
   Item Links auction tests): task 2 (per-tab outboxes, minute timestamps, 7/180-day purge, migration to
@@ -71,8 +71,8 @@ only; PowerShell: `R` is an alias (do not name helper functions `R`), .NET file 
 paths; `npm test` output contains the "i" info symbol, filter with `'^\S+ (tests|pass|fail) \d+'`.
 
 First message for the new chat: "Continue the seen-item sync: read the Handoff in
-.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then start step 1 (client harness with PGlite),
-test first, local commits only."
+.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then start step 0 (task 12a, purge by active
+days, D54), test first, local commits only."
 ## Decisions
 
 Current decisions only; the Devlog keeps the dated history, including superseded choices. Details are
