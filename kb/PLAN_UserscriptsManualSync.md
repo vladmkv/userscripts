@@ -621,6 +621,9 @@ Findings:
   `mark_changed` and `mark_origin` columns; drop only if another browser changed the mark after `base`;
   send only the last mark per item from one outbox. With it: 1 lost sequential mark in 5 seeds without
   F2's fix, none with it.
+- F1 fixed 2026-11-26 in `supabase/schema.sql` (D50): `sync_item.mark_changed`, compared with `base`;
+  restore_snapshot raises it only when a mark changes. Tests: F1 scenario and a late resend after a
+  restore; a mutation of the restore rule is caught. The plan section's SQL is now older than the repo file.
 - F2 **medium**: an offline page load shows an older seen time (never a missing item so far) because a
   tab's own confirmed sends leave its outbox but only pulls write the cache. Candidate fix (`cacheOwn`):
   also merge confirmed sends into the cache. Reduced from 69 to 12 cases in 5 seeds; the remaining
