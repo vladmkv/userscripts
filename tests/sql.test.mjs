@@ -1,32 +1,11 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { PGlite } from '@electric-sql/pglite';
+import { createDatabase, USER_A as A, USER_B as B } from './supabase-fake.mjs';
 
-// Runs supabase/schema.sql in PGlite (Postgres in WebAssembly) with a small emulation of Supabase roles,
-// auth.uid(), and default grants. Concurrent writers are not covered: PGlite has one connection.
-const SCHEMA = new URL('../supabase/schema.sql', import.meta.url);
-const A = '11111111-1111-1111-1111-111111111111';
-const B = '22222222-2222-2222-2222-222222222222';
+// Runs supabase/schema.sql in PGlite with a small emulation of Supabase roles (see supabase-fake.mjs).
+// Concurrent writers are not covered: PGlite has one connection.
 const DAY = 1440;
 const nowMin = () => Math.floor(Date.now() / 60000);
-
-const SUPABASE_EMULATION = `
-create role anon nologin;
-create role authenticated nologin;
-create schema auth;
-create table auth.users (id uuid primary key);
-create function auth.uid() returns uuid language sql stable as $$
-  select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
-$$;
-grant usage on schema public, auth to anon, authenticated;
-grant execute on function auth.uid() to anon, authenticated;
-alter default privileges in schema public grant all on tables to anon, authenticated;
-alter default privileges in schema public grant all on functions to anon, authenticated;
-insert into auth.users values ('${A}'), ('${B}');
-`;
-
-const schemaSql = () => readFileSync(SCHEMA, 'utf8');
 
 let db;
 
@@ -50,9 +29,7 @@ const pull = (sub, since) =>
 const rawRow = key => db.query('select * from public.sync_item where user_id = $1 and key = $2', [A, key]).then(r => r.rows[0]);
 
 before(async () => {
-    db = new PGlite();
-    await db.exec(SUPABASE_EMULATION);
-    await db.exec(schemaSql());
+    db = await createDatabase();
 });
 
 test('push inserts, keeps the larger time, and resends change nothing', async () => {

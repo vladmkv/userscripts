@@ -134,13 +134,22 @@ const DAY_MINUTES = 1440;
 const minuteNow = () => Math.floor(Date.now() / MINUTE_MS);
 const isOutboxKey = key => key === 'cache' || key.startsWith('outbox_');
 
-// Tampermonkey storage, tab, and change-listener fakes shared by the highlighter harnesses.
+// Tabs created with the same fakeBrowser share change notifications and list each other in GM_getTabs.
+const fakeBrowser = () => ({ members: [] });
+
+// Tampermonkey storage, tab, change-listener, and network fakes shared by the highlighter harnesses.
 function fakeGm(storage, writes, options = {}) {
     let tabObject = structuredClone(options.tab ?? {});
     const listeners = [];
-    const notify = (key, oldValue, newValue, remote) => {
-        listeners.filter(listener => listener.key === key)
+    const browser = options.browser ?? fakeBrowser();
+    const member = { id: `tab${browser.members.length + 1}`, listeners, open: true, tab: () => tabObject };
+    browser.members.push(member);
+    const deliver = (target, key, oldValue, newValue, remote) => {
+        target.listeners.filter(listener => listener.key === key)
             .forEach(listener => listener.callback(key, structuredClone(oldValue), structuredClone(newValue), remote));
+    };
+    const notify = (key, oldValue, newValue) => {
+        for (const other of browser.members) if (other.open) deliver(other, key, oldValue, newValue, other !== member);
     };
     const api = {
         GM_getValue: (key, fallback) => structuredClone(storage[key] ?? fallback),
@@ -149,26 +158,30 @@ function fakeGm(storage, writes, options = {}) {
             const oldValue = storage[key];
             if (options.setValue) options.setValue(key, value, storage);
             else storage[key] = structuredClone(value);
-            notify(key, oldValue, storage[key], false);
+            notify(key, oldValue, storage[key]);
         },
         GM_deleteValue: key => {
             const oldValue = storage[key];
             delete storage[key];
-            notify(key, oldValue, undefined, false);
+            notify(key, oldValue, undefined);
         },
         GM_listValues: () => Object.keys(storage),
         GM_addValueChangeListener: (key, callback) => listeners.push({ key, callback }),
         GM_getTab: callback => callback(structuredClone(tabObject)),
-        GM_saveTab: tab => { tabObject = structuredClone(tab); }
+        GM_saveTab: tab => { tabObject = structuredClone(tab); },
+        GM_getTabs: callback => callback(Object.fromEntries(browser.members
+            .filter(other => other.open).map(other => [other.id, structuredClone(other.tab())])))
     };
+    if (options.server) api.GM_xmlhttpRequest = details => options.server.request(details);
     return {
         api,
         tab: () => tabObject,
+        close() { member.open = false; },
         fromOtherTab(key, value) {
             const oldValue = storage[key];
             if (value === undefined) delete storage[key];
             else storage[key] = structuredClone(value);
-            notify(key, oldValue, value, true);
+            deliver(member, key, oldValue, value, true);
         }
     };
 }
@@ -283,9 +296,161 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     const merge = text => importFile('merge', text);
     return {
         card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore, merge,
-        timers, intervals, windowListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab
+        timers, intervals, windowListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
+        gm: gm.api, close: gm.close
     };
 }
+
+// Sync harness: a fake Supabase (supabase/schema.sql in PGlite) behind GM_xmlhttpRequest, and several
+// script instances ("tabs") sharing one storage.
+async function newServer(t, options) {
+    const { createFakeSupabase } = await import('./supabase-fake.mjs');
+    const server = await createFakeSupabase(options);
+    t.after(() => server.close());
+    return server;
+}
+
+const request = (gm, details) => new Promise((resolve, reject) =>
+    gm.GM_xmlhttpRequest({ ...details, onload: resolve, onerror: reject, ontimeout: reject }));
+
+const authRequest = async (gm, server, grant, body) => {
+    const response = await request(gm, {
+        method: 'POST', url: `${server.url}/auth/v1/token?grant_type=${grant}`,
+        headers: { apikey: server.key, 'Content-Type': 'application/json' }, data: JSON.stringify(body)
+    });
+    return { status: response.status, body: JSON.parse(response.responseText) };
+};
+
+const rpc = async (gm, server, token, name, args = {}, apikey = server.key) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (apikey) headers.apikey = apikey;
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const response = await request(gm, { method: 'POST', url: `${server.url}/rest/v1/rpc/${name}`, headers, data: JSON.stringify(args) });
+    return { status: response.status, body: JSON.parse(response.responseText), headers: response.responseHeaders };
+};
+
+const serverKeys = async server =>
+    (await server.db.query('select key from public.sync_item order by key')).rows.map(row => row.key);
+
+const EBAY_SEARCH = 'https://www.ebay.com/sch/293/i.html?_nkw=sony+watchman&_pgn=3';
+const EBAY_ITEM = 'https://www.ebay.com/itm/267830127486';
+
+test('fake Supabase signs in, refreshes with single-use tokens, and rejects bad or expired credentials', async t => {
+    const clock = { ms: Date.now() };
+    const server = await newServer(t, { now: () => clock.ms });
+    const gm = fakeGm({}, [], { server }).api;
+    const wrong = await authRequest(gm, server, 'password', { email: server.email, password: 'nope' });
+    assert.equal(wrong.status, 400);
+    const signedIn = await authRequest(gm, server, 'password', { email: server.email, password: server.password });
+    assert.equal(signedIn.status, 200);
+    assert.ok(signedIn.body.access_token && signedIn.body.refresh_token);
+    assert.equal(signedIn.body.expires_at, Math.floor(clock.ms / 1000) + 3600);
+    assert.equal((await rpc(gm, server, signedIn.body.access_token, 'pull', { since: 0 })).status, 200);
+    const refreshed = await authRequest(gm, server, 'refresh_token', { refresh_token: signedIn.body.refresh_token });
+    assert.equal(refreshed.status, 200);
+    assert.notEqual(refreshed.body.refresh_token, signedIn.body.refresh_token);
+    const reused = await authRequest(gm, server, 'refresh_token', { refresh_token: signedIn.body.refresh_token });
+    assert.equal(reused.status, 400, 'a refresh token works once');
+    assert.equal((await rpc(gm, server, refreshed.body.access_token, 'pull', { since: 0 }, '')).status, 401, 'no apikey');
+    clock.ms += 3601 * 1000;
+    assert.equal((await rpc(gm, server, refreshed.body.access_token, 'pull', { since: 0 })).status, 401, 'expired token');
+});
+
+test('fake Supabase serves the schema.sql functions and denies the anonymous role', async t => {
+    const server = await newServer(t);
+    const gm = fakeGm({}, [], { server }).api;
+    const token = server.session().access_token;
+    const minute = Math.floor(Date.now() / MINUTE_MS);
+    const pushed = await rpc(gm, server, token, 'push_seen', { entries: { '/h1': minute, '/h2': minute } });
+    assert.equal(pushed.status, 200);
+    assert.equal(typeof pushed.body, 'number');
+    assert.match(pushed.headers, /^date: \w{3}, \d\d \w{3} \d{4} [\d:]{8} GMT/im, 'the Date header feeds the clock check');
+    const marked = await rpc(gm, server, token, 'set_mark', { item_key: '/h1', new_mark: 'hide' });
+    assert.ok(marked.body > pushed.body);
+    assert.equal((await rpc(gm, server, token, 'set_mark', { item_key: '/h1', new_mark: 'hide' })).body, null);
+    const pulled = await rpc(gm, server, token, 'pull', { since: 0 });
+    assert.deepEqual(Object.keys(pulled.body.items).sort(), ['/h1', '/h2']);
+    assert.equal((await rpc(gm, server, '', 'push_seen', { entries: { '/h3': minute } })).status, 401);
+    assert.deepEqual(await serverKeys(server), ['/h1', '/h2']);
+    assert.equal((await rpc(gm, server, '', 'keep_alive')).status, 200);
+    assert.equal((await rpc(gm, server, token, 'no_such_function')).status, 404);
+});
+
+test('fake Supabase can lose the network before or after the server handles a request', async t => {
+    const server = await newServer(t);
+    const gm = fakeGm({}, [], { server }).api;
+    const token = server.session().access_token;
+    const minute = Math.floor(Date.now() / MINUTE_MS);
+    server.offline = true;
+    await assert.rejects(rpc(gm, server, token, 'push_seen', { entries: { '/n1': minute } }));
+    assert.deepEqual(await serverKeys(server), [], 'an offline request never arrives');
+    server.offline = false;
+    server.loseResponses = true;
+    await assert.rejects(rpc(gm, server, token, 'push_seen', { entries: { '/n1': minute } }));
+    assert.deepEqual(await serverKeys(server), ['/n1'], 'a lost response was still handled');
+    assert.equal(server.requests.length, 1, 'only requests that arrived are logged');
+    server.loseResponses = false;
+    assert.equal((await rpc(gm, server, token, 'push_seen', { entries: { '/n1': minute } })).status, 200);
+    assert.equal(server.requests.at(-1).name, 'push_seen');
+});
+
+test('tabs of one browser share storage, notify each other as remote, and list open tabs', () => {
+    const browser = fakeBrowser();
+    const storage = {};
+    const first = fakeGm(storage, [], { browser });
+    const second = fakeGm(storage, [], { browser });
+    const heard = [];
+    first.api.GM_addValueChangeListener('k', (key, oldValue, newValue, remote) => heard.push(['first', newValue, remote]));
+    second.api.GM_addValueChangeListener('k', (key, oldValue, newValue, remote) => heard.push(['second', newValue, remote]));
+    first.api.GM_setValue('k', 1);
+    assert.deepEqual(heard, [['first', 1, false], ['second', 1, true]]);
+    first.api.GM_saveTab({ seenOutboxId: 'abc' });
+    let tabs;
+    second.api.GM_getTabs(all => { tabs = all; });
+    assert.equal(Object.keys(tabs).length, 2);
+    assert.ok(Object.values(tabs).some(tab => tab.seenOutboxId === 'abc'));
+    first.close();
+    second.api.GM_getTabs(all => { tabs = all; });
+    assert.equal(Object.keys(tabs).length, 1, 'a closed tab disappears from GM_getTabs');
+    heard.length = 0;
+    second.api.GM_setValue('k', 2);
+    assert.deepEqual(heard, [['second', 2, false]], 'a closed tab hears nothing');
+});
+
+test('a script instance gets the browser and the server from the harness', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const first = scan(EBAY_SEARCH, EBAY_ITEM, false, true, migrated(), false, { browser, server });
+    const second = scan(EBAY_SEARCH, EBAY_ITEM, false, false, first.storage, false, { browser, server });
+    assert.notEqual(first.tab().seenOutboxId, second.tab().seenOutboxId);
+    let tabs;
+    first.gm.GM_getTabs(all => { tabs = all; });
+    assert.equal(Object.keys(tabs).length, 2);
+    const minute = Math.floor(Date.now() / MINUTE_MS);
+    const outboxItems = Object.fromEntries(Object.entries(first.storage[ownOutboxKey(first)].items).map(([key, entry]) => [key, entry.s]));
+    assert.ok(outboxItems[`/${first.id}`] >= minute - 1);
+    const pushed = await rpc(first.gm, server, server.session().access_token, 'push_seen', { entries: outboxItems });
+    assert.equal(pushed.status, 200);
+    assert.deepEqual(await serverKeys(server), [`/${first.id}`]);
+    first.close();
+    second.gm.GM_getTabs(all => { tabs = all; });
+    assert.equal(Object.keys(tabs).length, 1);
+});
+
+test('S1 one tab: an encountered item is sent after 3 s and still hidden after a reload', { todo: 'sync client, task 7' }, async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = migrated({ sync_url: server.url, sync_publishable_key: server.key, sync_session: server.session() });
+    const tab = scan(EBAY_SEARCH, EBAY_ITEM, false, true, storage, false, { browser, server });
+    assert.ok(stored(storage, tab.id));
+    const send = tab.timers.findLast(timer => timer && timer.ms === 3000);
+    assert.ok(send, 'a 3 s send timer is armed');
+    send.callback();
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), [`/${tab.id}`]);
+    const reloaded = scan(EBAY_SEARCH, EBAY_ITEM, false, false, storage, false, { browser, server, tab: tab.tab() });
+    assert.equal(reloaded.card.style.display, 'none');
+});
 
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
