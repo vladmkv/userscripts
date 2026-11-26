@@ -334,6 +334,18 @@ Verification on 2026-11-03: both offline suites passed with the explicit command
 above. No live website requests or new Chrome/Tampermonkey validation were performed
 for this documentation update.
 
+### Sync Chrome Checks
+
+`tools/chrome-checks/` holds a throwaway measurement script for the planned
+seen-item sync (checks C1-C9 in `kb/PLAN_UserscriptsManualSync.md`): storage
+delay between tabs, the Tampermonkey tab list, leave prompts, sends on close,
+hidden-tab timers, request details, and storage speed. Start the local endpoint
+with `node tools/chrome-checks/server.mjs` (writes `results.jsonl` there, git-ignored),
+then install
+[Sync Chrome Checks](https://raw.githubusercontent.com/vladmkv/userscripts/main/tools/chrome-checks/Sync-Chrome-Checks.user.js)
+and allow its connection to `127.0.0.1`. It adds a panel on Buyee, ZenMarket,
+Neokyo, and eBay pages; remove it after the checks.
+
 ## Development Handoff
 
 Continue with the remaining auction work above; this README update itself changes

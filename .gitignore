@@ -1,3 +1,4 @@
 .agent-tmp/
 node_modules/
 clip.txt
+tools/chrome-checks/results.jsonl
