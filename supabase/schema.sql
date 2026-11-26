@@ -12,6 +12,7 @@ create table public.sync_item (
   seen_at integer not null,                                  -- minutes since epoch (D6)
   mark    text    check (mark ~ '^[a-z]{1,20}$'),            -- 'hide', 'show', null = unmarked
   changed bigint  not null,                                  -- change number of the last change
+  mark_changed bigint not null default 0,                    -- change number of the last mark change
   primary key (user_id, key)
 );
 create index sync_item_changed on public.sync_item (user_id, changed);
@@ -67,9 +68,10 @@ begin
 end $$;
 
 -- One click: sets or clears a mark. Also counts as an encounter (seen_at = now), so an unmarked row
--- lives at least 7 more days and other browsers can still pull the unmark. base (optional) is the
--- cursor the clicking tab had pulled; a resend is dropped if the item changed after it, so a late
--- resend never undoes a newer change. Returns null if dropped or the item already had that mark.
+-- lives at least 7 more days and other browsers can still pull the unmark. base (optional, sent only
+-- when resending a closed tab's outbox) is the cursor that tab had pulled; the resend is dropped if the
+-- mark changed after it, so a late resend never undoes a newer click. Encounters do not count as mark
+-- changes. Returns null if dropped or the item already had that mark.
 create function public.set_mark(item_key text, new_mark text, base bigint default null) returns bigint
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -80,13 +82,14 @@ begin
   n := public.sync_next_change();
   if exists (select 1 from public.sync_item i
              where i.user_id = auth.uid() and i.key = item_key
-               and (i.mark is not distinct from new_mark or i.changed > base)) then
+               and (i.mark is not distinct from new_mark or i.mark_changed > base)) then
     return null;
   end if;
-  insert into public.sync_item as i (user_id, key, seen_at, mark, changed)
-  values (auth.uid(), item_key, now_min, new_mark, n)
+  insert into public.sync_item as i (user_id, key, seen_at, mark, changed, mark_changed)
+  values (auth.uid(), item_key, now_min, new_mark, n, n)
   on conflict (user_id, key) do update
-    set mark = excluded.mark, seen_at = greatest(i.seen_at, excluded.seen_at), changed = excluded.changed;
+    set mark = excluded.mark, seen_at = greatest(i.seen_at, excluded.seen_at), changed = excluded.changed,
+        mark_changed = excluded.mark_changed;
   return n;
 end $$;
 
@@ -166,10 +169,11 @@ begin
   select s.items into snap from public.sync_snapshot s where s.user_id = auth.uid() and s.day = snapshot_day;
   if snap is null then raise exception 'no snapshot for %', snapshot_day; end if;
   n := public.sync_next_change();
-  insert into public.sync_item as i (user_id, key, seen_at, mark, changed)
-  select auth.uid(), e.key, (e.value ->> 's')::integer, e.value ->> 'm', n from jsonb_each(snap) e
+  insert into public.sync_item as i (user_id, key, seen_at, mark, changed, mark_changed)
+  select auth.uid(), e.key, (e.value ->> 's')::integer, e.value ->> 'm', n, n from jsonb_each(snap) e
   on conflict (user_id, key) do update
-    set seen_at = greatest(i.seen_at, excluded.seen_at), mark = excluded.mark, changed = excluded.changed
+    set seen_at = greatest(i.seen_at, excluded.seen_at), mark = excluded.mark, changed = excluded.changed,
+        mark_changed = case when i.mark is distinct from excluded.mark then excluded.changed else i.mark_changed end
   where excluded.seen_at > i.seen_at or i.mark is distinct from excluded.mark;
   return n;
 end $$;

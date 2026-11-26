@@ -191,6 +191,17 @@ test('direct table access, helpers, and anonymous calls are denied', async () =>
     await assert.rejects(as('anon', null, `select public.set_mark('/x', 'hide')`), /permission denied/);
 });
 
+test('scrolling past an item after base does not drop a mark resend (F1)', async () => {
+    const base = num((await pull(A, 0)).cursor);
+    await push(A, { '/f1': nowMin() });
+    const n = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/f1', 'hide', base]);
+    assert.ok(num(n.rows[0].n), 'an encounter is not a mark change');
+    assert.equal((await rawRow('/f1')).mark, 'hide');
+    await push(A, { '/f1': nowMin() + 1 });
+    const stale = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/f1', null, base]);
+    assert.equal(stale.rows[0].n, null, 'a mark change after base still drops the resend');
+});
+
 test('a resend with an old base never undoes a newer change', async () => {
     await push(A, { '/b1': nowMin() });
     const base = num((await pull(A, 0)).cursor);
@@ -270,6 +281,8 @@ test('restore merges a snapshot: old marks return, newer items stay, other brows
     assert.ok(await rawRow('/r3'), 'item added after the snapshot kept');
     const p = await pull(A, cursor);
     assert.equal(p.items['/r1'].m, 'hide', 'restore is visible to a later pull');
+    const lateResend = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/r1', null, cursor]);
+    assert.equal(lateResend.rows[0].n, null, 'a resend from before the restore does not undo it');
     assert.equal(p.items['/r3'], undefined, 'items not in the snapshot are untouched');
     assert.equal(p.items['/r4'], undefined, 'rows equal to the snapshot keep their change number');
 });
