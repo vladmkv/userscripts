@@ -1208,6 +1208,16 @@ token, and network-error cases.
     Progress 2026-11-26: scenario tests written (commit `7a4852d`): (a) passes, so local first then
     connect already works by design; (b) and (c) fail as predicted and are marked `todo`. Fix waits
     for the mark-conflict decision.
+17. [DONE 2026-11-26, commit `7b9586c`] Local Supabase stand-in (user request): `tools/supabase-local/server.mjs`
+    (`npm run supabase-local`) serves `supabase/schema.sql` in PGlite over plain HTTP on 127.0.0.1:54321,
+    reusing `tests/supabase-fake.mjs`; database and sessions are kept in `tools/supabase-local/data/`
+    (git-ignored); switches `/__mock/status`, `/__mock/offline/on|off`. The setup form also accepts
+    `http://127.0.0.1:<port>` and `http://localhost:<port>` (`@connect` added). Setup values: key
+    `local-publishable-key`, email `me@example.com`, password `local-password`. Test: HTTP round trip
+    and restart with data and sessions kept.
+18. [DONE 2026-11-26, commit `9604e66`] Storage group in the panel (user request): closed by default, read
+    only, reads storage only while open, one line per key (cache with cursor; outboxes as this tab, open
+    tab or closed tab with items, marks and age), plus unwritten changes; refreshed with the panel.
 16. [DONE 2026-11-26, commit `df1e1bf`] Separate storage from page and sync code (D58 option A):
     `createStore(gm)` (cache, outboxes, view, record, flush, unsent entries, confirm, import and export,
     events `ready`, `ownChange`, `serverItems`) and `createSync(store, gm)` (session, send, pull, adopt,
