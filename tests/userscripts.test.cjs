@@ -1056,7 +1056,7 @@ test('panel: the Sync group title shows the last send time or a failure, and Man
     assert.equal(syncSummary(tab).textContent, 'Sync - failed');
     const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
     const titles = section.children.filter(node => node.tag === 'details').map(node => node.children[0].textContent);
-    assert.deepEqual(titles, ['Sync - failed', 'Locally']);
+    assert.deepEqual(titles, ['Sync - failed', 'Locally', 'Storage']);
 });
 
 test('clock check: a server clock more than 10 minutes off stops sending until a pull at load succeeds again', async t => {
@@ -1282,6 +1282,38 @@ test('sync client: works without a page; signs in, sends, and empties the outbox
     assert.deepEqual(await serverKeys(server), ['/s1']);
     assert.equal(store.hasUnsent(), false);
     assert.match(sync.status().line.text, /^Sync: all sent/);
+});
+
+const storageMenu = tab => {
+    const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
+    return section.children.find(node => node.tag === 'details' && node.children[0].textContent === 'Storage');
+};
+const storageLines = tab => findByAction(tab.body, 'storage-view').textContent.split('\n').filter(Boolean);
+
+test('storage view: a closed Storage group lists the cache and each outbox with its tab, items, marks and age', () => {
+    const browser = fakeBrowser();
+    const storage = migrated({
+        cache: { last: Date.now(), cursor: 7, items: { '/c1': { s: minuteNow() }, '/c2': { s: minuteNow(), m: 'hide' } } },
+        outbox_gone: { last: Date.now() - 2 * DAY_MS, items: { '/g1': { s: minuteNow() } } }
+    });
+    const other = scan(neokyoUrl, neokyoItem('mOther'), false, true, storage, false, { browser });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser });
+    clickEye(tab);
+    const menu = storageMenu(tab);
+    assert.equal(menu.open, undefined, 'closed by default');
+    assert.deepEqual(storageLines(tab), [], 'nothing is read while closed');
+    menu.open = true;
+    menu.listeners.toggle();
+    assert.deepEqual(storageLines(tab), [
+        'cache: 2 items, 1 mark, cursor 7',
+        `${ownOutboxKey(tab)} (this tab): 1 item, 1 mark, written 0 s ago`,
+        `${ownOutboxKey(other)} (open tab): 1 item, written 0 s ago`,
+        'outbox_gone (closed tab): 1 item, written 2 days ago'
+    ]);
+    tab.link.href = neokyoItem('mSecond');
+    tab.card.getBoundingClientRect = () => ({ top: -200, bottom: -10 });
+    tab.tick();
+    assert.equal(storageLines(tab)[1], `${ownOutboxKey(tab)} (this tab): 2 items, 1 mark, written 0 s ago`, 'refreshed with the panel');
 });
 
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {

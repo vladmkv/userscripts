@@ -538,7 +538,24 @@
             },
             commitOwnItems,
             keepSnapshot,
-            removeOtherStores
+            removeOtherStores,
+            // Read-only overview of every stored key, for the panel's Storage view.
+            describe() {
+                const now = nowMinute();
+                return gm.listValues().filter(isItemStoreKey).map(key => {
+                    const stored = gm.getValue(key, null);
+                    const entries = Object.values(readItems(stored, now));
+                    return {
+                        key,
+                        own: key === ownOutboxKey,
+                        id: isOutboxKey(key) ? key.slice(OUTBOX_PREFIX.length) : null,
+                        items: entries.length,
+                        marks: entries.filter(entry => markOf(entry)).length,
+                        last: Number.isFinite(stored?.last) ? stored.last : 0,
+                        cursor: key === CACHE_KEY ? cacheCursor() : undefined
+                    };
+                });
+            }
         };
     }
 
@@ -1361,6 +1378,7 @@
             summary:hover { background: #e5f3e8; }
             summary:focus-visible { outline: 2px solid #14652c; outline-offset: 2px; }
             .data-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+            .storage-view { margin-top: 6px; white-space: pre-wrap; word-break: break-all; font: 11px/1.35 Consolas, monospace; }
             input { box-sizing: border-box; width: 100%; min-height: 28px; padding: 4px 6px; border: 1px solid #777; border-radius: 3px; font: inherit; }
         `;
         const panel = document.createElement('section');
@@ -1422,18 +1440,57 @@
         syncActions.className = 'data-actions';
         syncActions.append(signedIn, setupMenu);
         syncMenu.append(syncSummary, syncActions);
+        const storageMenu = document.createElement('details');
+        const storageSummary = document.createElement('summary');
+        storageSummary.textContent = 'Storage';
+        const storageView = document.createElement('div');
+        storageView.className = 'storage-view';
+        storageView.setAttribute('data-action', 'storage-view');
+        storageMenu.append(storageSummary, storageView);
+        storageMenu.addEventListener('toggle', renderStorageView);
         panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
-        panel.append(syncMenu, dataMenu, move);
+        panel.append(syncMenu, dataMenu, storageMenu, move);
         root.append(style, panel);
         document.body.append(host);
         panelElements = {
             host, total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle, reloadToggle, move,
-            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage
+            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView
         };
         applyPanelSide();
         updateReloadCountdown();
+    }
+
+    function ageText(ms) {
+        const seconds = Math.max(0, Math.floor(ms / 1000));
+        if (seconds < 60) return `${seconds} s`;
+        if (seconds < 3600) return `${Math.floor(seconds / 60)} min`;
+        if (seconds < 48 * 3600) return `${Math.floor(seconds / 3600)} h`;
+        return `${Math.floor(seconds / 86400)} days`;
+    }
+
+    const countText = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+    // Reads storage only while the Storage group is open: the cache, then this tab's outbox, open tabs, closed tabs.
+    function renderStorageView() {
+        if (!panelElements?.storageMenu.open) {
+            if (panelElements) panelElements.storageView.textContent = '';
+            return;
+        }
+        gm.getTabs(tabs => {
+            const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
+            const now = Date.now();
+            const rank = entry => (entry.id === null ? 0 : entry.own ? 1 : openIds.has(entry.id) ? 2 : 3);
+            const lines = store.describe().sort((a, b) => rank(a) - rank(b) || a.key.localeCompare(b.key)).map(entry => {
+                const marks = entry.marks > 0 ? `, ${countText(entry.marks, 'mark')}` : '';
+                if (entry.id === null) return `${entry.key}: ${countText(entry.items, 'item')}${marks}, cursor ${entry.cursor}`;
+                const role = entry.own ? 'this tab' : openIds.has(entry.id) ? 'open tab' : 'closed tab';
+                return `${entry.key} (${role}): ${countText(entry.items, 'item')}${marks}, written ${ageText(now - entry.last)} ago`;
+            });
+            if (store.pendingCount() > 0) lines.push(`not yet written: ${store.pendingCount()}`);
+            panelElements.storageView.textContent = lines.join('\n');
+        });
     }
 
     function updatePanel() {
@@ -1472,6 +1529,7 @@
             panelElements.reloadToggle.setAttribute('aria-pressed', String(ebayAutoReload));
         }
         updateReloadCountdown();
+        renderStorageView();
     }
 
     function isAtPageBottom() {
