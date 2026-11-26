@@ -33,12 +33,12 @@ in the sections named in the last column.
 | D2 | 11-17 | Purge `seen` entries not encountered for 7 days. | Bounds the registry to about one week (at most about 7,000 IDs). | Local format and purge |
 | D3 | 11-17 | Existing IDs get the current time on upgrade; about 7 days later unseen ones are purged at once. | User choice; simplest migration. | Local format and purge |
 | D4 | 11-18 | Migration has no separate step: validation turns legacy `"hide"` values and the flat registry into `seen` with now. | One rule covers legacy and corrupt values. | Local format and purge |
-| D5 | 11-18 | Registry shape `{ seen: { id: minutes }, hide: [ids], show: [ids] }`. | Explicit schema without magic values. | Local format and purge |
+| D5 | 11-18 | Registry shape `{ seen: { key: minutes }, marks: { key: "hide" or "show" } }`. No entry in `marks` means unmarked. | One state per item; `hide` and `show` share one logic. | Local format and purge |
 | D6 | 11-18 | Timestamps are whole minutes since the Unix epoch (8 digits). | Exact in JSON, JavaScript, and Postgres; precise enough for a 7-day purge. | Local format and purge |
-| D7 | 11-18 | `hide` is never purged; set by a crossed button on each card. | User wants items that return after a week to stay hidden. | Tasks 2-3 |
-| D8 | 11-18 | `show` entries are dropped when their ID is purged; no UI for now. | Short list; star feature from an older prototype not in the repo. | Local format and purge |
-| D9 | 11-18 | Merge: max time per ID in `seen`, union of each list; an ID in both `hide` and `show` is removed from both. | Merges never lose an added ID; contradictory marks cancel. | Local format and purge |
-| D10 | 11-18 | Removed `hide` marks and deleted IDs do not sync. | Accepted cost of union merge. | Sync Safety |
+| D7 | 11-18 | An ID marked `hide` is purged (with its mark) only after 180 days without being encountered, instead of 7. Set by a crossed-eye button on each card. | Items that return after a week must stay hidden, but marks must not live forever. | Tasks 2-3 |
+| D8 | 11-18 | A `show` mark is dropped when its ID is purged (7 days); no UI for now. | Star feature from an older prototype not in the repo. | Local format and purge |
+| D9 | 11-18 | Merge: `seen` takes the max time per ID from everyone (observations, add-only). `marks` take the server state, then this browser's pending changes on top (user state, last sync wins). | Observations and user choices need different rules; the revision check already orders server states. | Sync Safety |
+| D10 | 11-18 | Marking and unmarking sync as explicit changes: each click overwrites the item's entry in a local pending map (`"hide"`, `"show"`, or `"none"`); only the last state per item is sent. Deleted `seen` IDs still do not sync. | Any number of clicks and browsers; no removal records, no per-mark times. | Sync Safety |
 | D11 | 11-17 | Sync through Supabase, one row per user. | Free, and a conditional write prevents lost updates. | Sync options, Supabase Design |
 | D12 | 11-18 | Sync only on a "Sync now" button for now; automatic sync is future task 12. | Simplest first step. | Sync options |
 | D13 | 11-18 | IDs from the other browser apply on the next reload. | No repaint of the current page. | Sync options |
@@ -54,17 +54,34 @@ in the sections named in the last column.
 | D23 | 11-18 | Supabase setup steps go in the README. | User choice. | Task 11 |
 | D24 | 11-18 | Test first for every task. | User choice. | Test-First Rule |
 | D25 | 11-18 | Backup rotation runs inside `sync_write` on the database clock (O1). | Clients cannot overwrite backups; no extra upload on rotation days. | Supabase Design |
-| D26 | 11-18 | Server rejects registries that are not `{seen: object, hide: array, show: array}`; `backup2_at` added; no reset function (O2). | A buggy client cannot store garbage; restore can show both backup ages. | Supabase Design |
+| D26 | 11-18 | Server rejects registries that are not `{seen: object, marks: object}` or whose mark values are not short lowercase words (`^[a-z]{1,20}$`); `backup2_at` added; no reset function (O2). | A buggy client cannot store garbage; new mark values need no SQL change. | Supabase Design |
 | D27 | 11-18 | No hard size limit on the registry. Warn only near real limits: panel warning when the database exceeds 400 MB (80% of the Free 500 MB), from `db_bytes` returned by `sync_read`. | User prefers warnings to hard caps; the 500 MB quota is the nearest real limit (3 copies per row). | Limits |
 | D28 | 11-18 | Item IDs (the part after `/`, D32) longer than 100 characters are refused by the script like IDs with invalid characters; cloud data containing them is invalid cloud data (D16). | Catches bad page parses before they spread. | Limits |
-| D29 | 11-18 | Panel warning when `hide` exceeds 20,000 IDs; no automatic removal. | `hide` is never purged. | Limits |
+| D29 | 11-18 | Panel warning when more than 20,000 items are marked `hide`. | Safety net; marks expire after 180 days (D7). | Limits |
 | D30 | 11-18 | Every Supabase request has a 30 s timeout, counted as a sync failure. | `GM_xmlhttpRequest` has no default timeout. | Limits |
 | D31 | 11-18 | Before refreshing the session, reread the stored session; if another tab already refreshed it, use that. | Refresh tokens are single use. | Limits |
 | D32 | 11-18 | Keys are `<market>/<id>`, valid if they match `^[a-z0-9]{0,20}/[a-zA-Z0-9_:-]{1,100}$`. Until the script knows markets, every key (legacy and new, including `ebay_<number>`) uses an empty market: `/x123`. Validation (D4) converts legacy `x123` to `/x123`. | Markets can be added later without changing the format, database, or merge; `/` is outside `ID_PATTERN` so parsing is unambiguous. Costs 1 byte per key. | Limits |
+| D33 | 11-18 | Panel: always visible are counts, the existing reload countdown, `Not yet saved`, red warning lines (only while true), Show hidden items, eBay auto refresh toggle. Collapsible `Sync - <status>` group: Sync now, signed-in user, Restore from cloud backup, Download server data and Overwrite server (only after invalid cloud data), nested collapsible Setup (URL, publishable key, email, password, Sign in/out). Collapsible `Locally` group (renamed from Manage data, manual operations only): Back up, Restore, Merge, Fix invalid IDs. Then Move panel. | User: group sync items, keep rarely needed items collapsed. | Panel and Card UI |
+| D34 | 11-18 | Card button: crossed-eye inline SVG in the card's top-right corner, tooltip "Hide forever". Click marks and hides the card at once without opening the item. Show hidden items also shows hide-marked cards, in brown; clicking the eye on a brown card removes the mark (D10). No button on item detail pages. | User choice. | Panel and Card UI |
+| D35 | 11-18 | Pending changes: at sync start they move to a "sending" slot; clicks during the sync go to a fresh pending map; success drops "sending"; failure puts it back under pending (newer clicks win). Pending writes reread and merge first, like the flush (D15). Restore and Merge from a file, and Restore from cloud backup, turn their mark differences into pending changes. | Clicks are never lost, even during a sync; restores are not undone by the server. | Sync Safety |
+| D36 | 11-18 | First sync on a browser is download only: take the server marks, discard local marks and pending changes, merge `seen` locally, upload nothing. Later syncs upload normally. The eye button and sync ship in the same release, so no marks exist before a browser's first sync. | A new, reset, or reinstalled browser can never push stale or empty data over the server. | Sync Safety |
+| D39 | 11-18 | Single user. No account switching in the client; the setup check needs no second test user (cross-user isolation is covered by the SQL test, D40). Per-user rows and sign-in stay, because they are what keeps the table closed to anyone holding the publishable key. | The user is the only user. | Supabase Design |
+| D40 | 11-18 | The SQL is tested locally with PGlite (Postgres compiled to WebAssembly, runs in Node, no Docker) plus a small emulation of Supabase roles, `auth.uid()`, and default grants. 9 tests; 8 deliberate SQL breakages each fail at least one test. Not covered locally: two concurrent writers (PGlite has one connection) and real Supabase behaviour, both left to the setup check (task 6). | Fast, repeatable, test-first for the database too. | Test-First Rule |
+| D41 | 11-24 | Per-record design only (O4): backups both ways. Server keeps a daily snapshot table (first pull of a day, newest 2 kept); Download cloud backup and Restore from cloud backup (merge: larger seen time, snapshot marks; newer items stay). Backup files keep working: Merge pushes file times and marks for locally unmarked keys; Restore replaces locally and pushes differences. | User: allow both. | Per-record Sync Design |
+| D42 | 11-24 | O4 decided: per-record sync (Per-record Sync Design). The snapshot design (Supabase Design SQL, D11 snapshot form, D14, D18, D25, D35-D37, task 0 R1, R2, R5, R8-R10) is superseded; its problems are listed in "Snapshot design: problems found". | Every requirement added after the first needed a client-side workaround. | Per-record Sync Design |
+| D43 | 11-26 | Multi-tab rev 4 confirmed: each tab sends only its own outbox, 3 s after its last change (at most 15 s); other tabs adopt closed tabs' outboxes (`GM_getTabs` plus age guard); only a visible tab polls (60 s, cache only, no repaint); every load pulls once since the cache cursor. | Single writer per outbox, no leader for sending. | Multi-tab rules |
+| D44 | 11-26 | The SQL moves to a repo file `supabase/schema.sql`; tests and the README setup read it there; the plan points to it. | Product tests must not depend on the plan notes. | Per-record Sync Design |
+| D45 | 11-26 | Repo gets a `package.json` with PGlite as a development dependency; tests run with `npm test`. | Database and simulation tests live with the code. | Test-First Rule |
+| D46 | 11-26 | Keep the leave prompt while unsent entries exist: Chrome showed it on tab close, window close, reload, and navigation (C4). | Checked by the user. | Multi-tab rules |
+| D47 | 11-26 | Send on hide: a tab sends its own outbox immediately when it becomes hidden (`visibilitychange`), plus 3 s after its last change (at most 15 s), plus a second try in `beforeunload`; no `pagehide` send. | C5: `pagehide` requests never arrived, hide and `beforeunload` requests did; C6: hidden timers slow to once a minute. | Multi-tab rules |
+| D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
+| D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
 Open:
 - None. O1 (rotation in `sync_write`) and O2 (database review) decided 2026-11-18: D25, D26.
 - None. O3 (limits) decided 2026-11-18: D27-D31.
+- None. O4 (sync design) decided 2026-11-24: per-record (D42).
+- O5: Multi-tab design without races (Per-record Sync Design, "Multi-tab rules", proposed 2026-11-24).
 
 ## Verified State (2026-11-17)
 
@@ -99,25 +116,27 @@ Open:
 
 ### Local format and purge (needed for every sync option)
 
-- Value format (revised 2026-11-18): the registry is
-  `{ "seen": { "<market>/<id>": <minutes> }, "hide": ["<market>/<id>"], "show": ["<market>/<id>"] }`. `seen` values are the
-  last-seen time in whole minutes since the Unix epoch (8 digits). JSON (RFC 8259) defines number syntax
-  only; JavaScript reads every number as a 64-bit double (integers exact up to 2^53) and Postgres
+- Value format (revised 2026-11-18, D5): the registry is
+  `{ "seen": { "<market>/<id>": <minutes> }, "marks": { "<market>/<id>": "hide" } }`. `seen` values are
+  the last-seen time in whole minutes since the Unix epoch (8 digits). JSON (RFC 8259) defines number
+  syntax only; JavaScript reads every number as a 64-bit double (integers exact up to 2^53) and Postgres
   `jsonb` stores numbers as `numeric` (about 2 bytes per 4 digits), so 8-digit minutes are safe
-  everywhere. `hide` (hide forever, crossed button on the card) is never purged; membership = in `seen`
-  or in `hide`. `show` (show always, no UI for now) entries are dropped when their ID is purged from
-  `seen`. Merge: max time per ID in `seen`, union of `hide` and union of `show`; then any ID found in
-  both `hide` and `show` is removed from both (neither wins). Membership becomes "key present" instead
-  of `=== 'hide'`; update every such check.
-- Validation: a `seen` value is valid if it is an integer from 2020-01-01 (`26297280`) to now plus 10
+  everywhere. `marks` values: `"hide"` (crossed-eye button, kept 180 days without an encounter, D7) and
+  `"show"` (no UI yet, kept like normal items, D8); no entry means unmarked; unknown values are kept and
+  ignored (D38). Every marked key also has a `seen` entry; validation gives a mark without one
+  `seen` = now. Membership = key present in `seen`, instead of `=== 'hide'`; update every such check.
+  Merge rules are in D9: `seen` max per ID, `marks` server state plus pending changes.- Validation: a `seen` value is valid if it is an integer from 2020-01-01 (`26297280`) to now plus 10
   minutes. Anything else, including legacy `"hide"`, becomes now. A legacy flat registry (no `seen`
   key) is read as `seen`. This is the migration: no separate step; the next save writes the new shape.
   Consequence for the README: about 7 days after upgrading, every item not seen again since is purged at
   once and can show again if it reappears.
 - Record encounters: when a card with a known ID is processed, refresh its last-seen time once per page
   visit (a per-visit Set), batched through the existing `pendingWrites` flush. New IDs get the current time.
-- Merging two registries follows D9. Use it in `flushPendingWrites`, Merge data, Restore, and sync.
-- Purge: remove entries with last-seen older than `PURGE_AFTER_MINUTES = 7 * 24 * 60`. Run it
+- `seen` merging (max per ID) is used in `flushPendingWrites`, Merge data, Restore, and sync. Marks
+  change locally only through clicks, file imports (as pending changes, D35), and sync (D9).
+- Purge: remove `seen` entries with last-seen older than `PURGE_AFTER_MINUTES = 7 * 24 * 60`, or
+  `HIDE_PURGE_AFTER_MINUTES = 180 * 24 * 60` for keys marked `hide`; drop the marks of purged keys.
+  Run it
   during the normal flush and before any sync upload, not on every scan. Keep `MAX_TRACKED_ITEMS` as a
   safety cap, now pruning oldest timestamps first.
 - Backup format version 2 carries timestamps. Version 1 files import with the current time for every ID.
@@ -145,12 +164,19 @@ repainted.
 
 ## Sync Safety (option B)
 
-Merge guarantee: a sync never replaces one side with the other. It reads the cloud row and its
-`revision`, merges with local (D9), purges, saves locally, then uploads only if `revision` is unchanged;
-otherwise it rereads and repeats. Merging never drops an added `seen` ID; only the purge does, and every
-browser applies the same rule. The only other removal is an ID marked both `hide` and `show` (D9). No
-locks, so no deadlock. Deletions do not propagate: Restore (replace) on one browser cannot remove IDs
-from the other (accepted, D10).
+Sync model (D9, D10, D35-D37): two kinds of data, two rules.
+- `seen` is observations: union, max time per ID, from every browser. Merging never drops an added
+  `seen` ID; only the purge does, and every browser applies the same rule. Deleted `seen` IDs do not
+  propagate: Restore (replace) on one browser cannot remove IDs from the other (accepted).
+- `marks` are user state: the server's copy wins, and each browser adds only its own pending changes
+  (last state per item). Unmarking is a pending `none`. Browsers that sync later adopt the server's
+  marks, so changes reach any number of browsers. If two browsers change the same item between syncs,
+  the one that syncs last wins (sync order, not click order; rare with one browser in use at a time).
+- A sync reads the row and its `revision`, builds the new state, saves locally, then uploads only if
+  `revision` is unchanged; otherwise it rereads and repeats. No locks, so no deadlock. A lost response
+  is harmless: resending the same pending states gives the same result.
+- First sync per browser downloads only (D36). Server revision going backwards, an empty row after
+  earlier syncs, or a sharp drop in marks stops or warns (D37).
 
 Details:
 - Tabs share one Tampermonkey store per browser, but each tab syncs on its own; the revision check
@@ -180,7 +206,7 @@ Details:
   differ by more than 10 minutes, stop the sync (no purge, no upload) and warn.
 - Purge runs through a snapshot (`commitRegistry`), and the exact 7-day boundary is tested.
 
-## Supabase Design
+## Supabase Design (superseded by Per-record Sync Design, D42; keep-alive, requests, setup still apply)
 
 Checked against Supabase docs on 2026-11-18: publishable keys (`sb_publishable_...`) replace the legacy
 `anon` key, which is deprecated by the end of 2026; new `public` tables may or may not be exposed to
@@ -203,7 +229,7 @@ database clock (O1 decided 2026-11-18).
 create table public.seen_registry (
   user_id    uuid primary key references auth.users on delete cascade,
   revision   bigint not null default 0,
-  registry   jsonb  not null default '{"seen":{},"hide":[],"show":[]}'::jsonb,
+  registry   jsonb  not null default '{"seen":{},"marks":{}}'::jsonb,
   updated_at timestamptz not null default now(),
   backup1    jsonb,
   backup1_at timestamptz,
@@ -238,28 +264,31 @@ returns bigint
 language plpgsql security definer set search_path = '' as $$
 declare
   result bigint;
-  due boolean;
+  due    boolean;
 begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
   if jsonb_typeof(new_registry) is distinct from 'object'
      or jsonb_typeof(new_registry -> 'seen') is distinct from 'object'
-     or jsonb_typeof(new_registry -> 'hide') is distinct from 'array'
-     or jsonb_typeof(new_registry -> 'show') is distinct from 'array' then
-    raise exception 'registry must be {seen: object, hide: array, show: array}';
+     or jsonb_typeof(new_registry -> 'marks') is distinct from 'object'
+     or exists (select 1 from jsonb_each(new_registry -> 'marks') m
+                where jsonb_typeof(m.value) <> 'string' or (m.value #>> '{}') !~ '^[a-z]{1,20}$') then
+    raise exception 'registry must be {seen: object, marks: object of short lowercase words}';
   end if;
+  -- If another write commits after this read, the revision check below fails, so a stale value is harmless.
+  select rotate and (r.backup1_at is null or r.backup1_at < now() - interval '24 hours') into due
+  from public.seen_registry r where r.user_id = auth.uid();
   update public.seen_registry r set
     registry   = new_registry,
     revision   = r.revision + 1,
     updated_at = now(),
-    backup2    = case when rotate and (r.backup1_at is null or r.backup1_at < now() - interval '24 hours') then r.backup1    else r.backup2    end,
-    backup2_at = case when rotate and (r.backup1_at is null or r.backup1_at < now() - interval '24 hours') then r.backup1_at else r.backup2_at end,
-    backup1    = case when rotate and (r.backup1_at is null or r.backup1_at < now() - interval '24 hours') then r.registry   else r.backup1    end,
-    backup1_at = case when rotate and (r.backup1_at is null or r.backup1_at < now() - interval '24 hours') then now()        else r.backup1_at end
+    backup2    = case when due then r.backup1    else r.backup2    end,
+    backup2_at = case when due then r.backup1_at else r.backup2_at end,
+    backup1    = case when due then r.registry   else r.backup1    end,
+    backup1_at = case when due then now()        else r.backup1_at end
   where r.user_id = auth.uid() and r.revision = expected_revision
   returning r.revision into result;
   return result;
 end $$;
-
 revoke execute on function public.sync_read(boolean), public.sync_write(bigint, jsonb, boolean) from public, anon;
 grant execute on function public.sync_read(boolean), public.sync_write(bigint, jsonb, boolean) to authenticated;
 ```
@@ -267,10 +296,12 @@ grant execute on function public.sync_read(boolean), public.sync_write(bigint, j
 In an `UPDATE`, right-hand column references use the old row, so `backup1 = r.registry` copies the
 previous registry and `backup2 = r.backup1` the previous backup. Concurrency: if two `sync_write` calls
 arrive together, Postgres makes the second wait for the first, then rechecks `revision =
-expected_revision` against the new row, finds a mismatch, and updates nothing (`null`). One row, one
-statement: no lost update and no deadlock. Shape and size errors are raised as exceptions (HTTP error),
+expected_revision` against the committed row, finds a mismatch, and updates nothing (`null`). One row,
+one statement: no lost update and no deadlock. All merge logic stays in the script; the database only
+checks shape, enforces the revision, and rotates backups. Shape and size errors are raised as exceptions (HTTP error),
 distinct from the `null` conflict result. Each sync reads `db_bytes` (`pg_database_size`) for the
 quota warning (D27).
+
 ### Keep-alive (decided 2026-11-18)
 
 Free projects pause after 1 week of inactivity. A daily scheduled job on the user's machine calls a
@@ -350,7 +381,10 @@ $USER` so it runs without an active login.
 | Write | `POST .../rest/v1/rpc/sync_write`, body `{expected_revision, new_registry, rotate}` | `null` result means conflict: reread, merge, retry (at most 3). |
 
 Stored GM keys: `sync_url`, `sync_publishable_key`, `sync_email`, `sync_session` (access token,
-refresh token, expiry), `sync_last_ok_at`, `sync_last_error`, `last_backup_download_at`.
+refresh token, expiry), `sync_last_ok_at`, `sync_last_error`, `last_backup_download_at`,
+`sync_pending` and `sync_sending` (mark changes not yet confirmed, D10, D35), `sync_last_revision`
+(last server revision seen; absent means this browser never synced, D36, D37), `sync_last_mark_count`
+(D37).
 Header: `@grant GM_xmlhttpRequest` and `@connect supabase.co` (Tampermonkey matches subdomains; the
 project host is not known when the script is written).
 
@@ -360,11 +394,17 @@ project host is not known when the script is written).
 2. `sync_read`. Validate: object, valid IDs, valid values. If invalid: stop, persistent error, offer
    Download server data, then Overwrite server (`rotate = false`).
 3. Clock check against `Date`. If off by more than 10 minutes: warn and stop.
-4. Merge cloud into the latest local registry (max per ID), purge, save locally through the same reread
-   and merge path as the flush.
-5. `sync_write(revision, merged, true)`. On `null`: back to step 2, at most 3 times with a random 1-3 s
-   delay, then warning.
-6. Store `sync_last_ok_at`; panel shows "Last synced: HH:MM".
+4. Safety checks (D37): if `revision` is lower than `sync_last_revision`, or the row is empty although
+   this browser synced before, stop and ask "Push local or accept server?". If the server mark count
+   dropped sharply since `sync_last_mark_count`, warn.
+5. Build the new state: `seen` = max per ID of cloud and the latest local registry; `marks` = cloud marks
+   with pending changes applied (`none` deletes). First sync (no `sync_last_revision`): discard local
+   marks and pending changes, take the cloud marks, save locally, store the revision, and stop here
+   without uploading (D36). Otherwise move pending into `sync_sending` (D35), purge, and save locally
+   through the same reread and merge path as the flush.
+6. `sync_write(revision, new state, true)`. On `null`: back to step 2, at most 3 times with a random 1-3 s
+   delay, then warning; on final failure put `sync_sending` back under pending (newer clicks win). On
+   success clear `sync_sending` and store the new revision and mark count.7. Store `sync_last_ok_at`; panel shows "Sync - last HH:MM".
 
 Size: about 7,000 IDs x about 25 bytes = about 175 KB per request after the purge. The first sync after
 the upgrade uploads up to 35,000 IDs (under 1 MB), which is fine for one request.
@@ -379,14 +419,573 @@ the upgrade uploads up to 35,000 IDs (under 1 MB), which is fine for one request
 5. Project Settings > API Keys: copy the project URL and the publishable key.
 6. In each browser: panel > Sync setup: paste URL, key, email; enter the password once.
 
-### Security check (task 6)
+### Real-project check (task 6; local SQL test, D40, covers the rest)
 
-With a second test user: `sync_read` returns only that user's own new row; `sync_write` cannot reach
-the first user's row; a direct `GET /rest/v1/seen_registry` and `/rest/v1/heartbeat` are denied; sync
-RPC calls without a user token are denied; `sync_write` rejects a wrong shape; `sync_read` returns
-`db_bytes`;
-a stale `expected_revision` returns `null`; `keep_alive` works with only the publishable key. Delete
-the test user afterwards.
+With the publishable key and the real user, against the real project: a direct `GET
+/rest/v1/seen_registry` and `/rest/v1/heartbeat` are denied; `sync_read` and `sync_write` without a user
+token are denied; `keep_alive` works without a token; two quick `sync_write` calls with the same
+revision: one succeeds, one returns `null` (the concurrency case PGlite cannot test); the first upload of
+about 1 MB is accepted (request size limit, Limits #5).
+
+## Per-record Sync Design (chosen 2026-11-24, D42)
+
+### Snapshot design: problems found (why it was dropped)
+
+| # | Problem | Where it came up |
+| --- | --- | --- |
+| 1 | Every sync uploads and downloads the whole list; syncing every minute needs about 15 GB a month against the free 5 GB | R14 |
+| 2 | All merging happens in the browser, on storage without transactions, so tabs race | R2, R4, R11, R15 |
+| 3 | A union merge cannot carry removals: unmarking and deleting did not sync | D10 first version |
+| 4 | Fixes for 3 each added machinery: per-mark times, server removal records (`unhidden`), mark/unmark queues, a row lock | 2026-11-18 Devlog |
+| 5 | Pending map and sending slot: retries dropped the batch in flight; tabs could overwrite each other's batch | R1, R2 |
+| 6 | First sync had to be download-only, discarding marks made before it | D36, R5 |
+| 7 | Server-wins for marks spreads server data loss to every browser, needing revision-regression and mark-drop checks | D37 |
+| 8 | Those checks raised false alarms (new empty project) and had no defined recovery actions | R8, R10 |
+| 9 | Mark precedence when restoring files or two cloud backups was undefined | R9 |
+| 10 | Pending changes could revive marks that had expired by the purge | R6 |
+| 11 | Clashes on the single row mean retries, at most 3, which get frequent with automatic sync | D14 |
+| 12 | Every new field (note, rating) would enlarge every sync | 2026-11-18 discussion |
+
+Problems that remain in any design (local code): R3 (`saveVerified` compares nested maps by
+reference), R7 (helpers that assume the flat registry), R12 (real-project transport check).
+
+Why: the whole-registry snapshot (D11) forces every merge into the client, and Tampermonkey storage has no
+transactions, so marks, unmarks, several tabs, and automatic sync each needed a new workaround (pending
+and sending slots, first-sync rule, retries, R2, R14). The common pattern instead: one server row per
+item, writes sent per record and applied atomically by the server, reads as "changes since N". Local
+storage becomes a cache of the server.
+
+### Multi-tab rules (rev 2, proposed 2026-11-26, O5; replaces the leader/periodic-pull draft of 11-24)
+
+User requirements (2026-11-26): a tab needs the latest data only when it loads; no continuous pulling
+(future, low priority); no extra page reloads (sites dislike them); no "reload" nag on fresh tabs; send
+about 10 s after local changes stop, not per scroll; unsent changes must not sit unnoticed.
+
+No lock and no leader. Tampermonkey storage has no compare-and-set, and correctness rests on
+repeat-safe server calls plus one writer per key.
+
+| Key | Writer | Contents |
+| --- | --- | --- |
+| `cache` | any tab after its load-time pull | server data and `cursor` only (never local unsent changes); one value, rebuildable from the server |
+| `outbox_<tabId>` | only that tab | its unsent operations, `last` write time; a durability backup, deleted entry by entry after the server confirms |
+| settings, session | the tab where you act | as before |
+
+Read path (once per page load, never later):
+1. View = `cache` plus all `outbox_*` (in memory: larger time; outbox marks over cache marks). Hide at once.
+2. `pull(cache.cursor)`; apply the returned rows to this page when they arrive (part of the same load, no
+   reload); write `cache`. Idle pull is a few hundred bytes.
+3. Adopt orphans: an `outbox_X` whose tab is not in `GM_getTabs` and whose `last` is older than 2 minutes
+   is sent by this tab and then deleted.
+No "newer data" notice and no repaint later; long-open tabs pick up changes at their next reload (search
+pages auto-reload already). Live updates stay a future, low-priority option.
+
+Write path (each tab sends its own, no shared write queue):
+- Any local change (encounter, eye click, import, future note or rating) is applied to the page and to
+  this tab's outbox at once (cheap local write, survives close and crash).
+- Send when no new change for 10 s, at most 60 s after the first unsent change (steady scrolling still
+  sends), before the script's own auto-reload, and on `pagehide` (best effort).
+- Entries are removed only after the server confirms. Offline or paused server: the outbox keeps growing
+  and the view still includes it.
+- While this tab has unsent entries, a `beforeunload` handler asks the browser to confirm leaving
+  (generic browser dialog; not for the script's own reloads). Removed as soon as the outbox is empty.
+
+Status line (every tab, browser-wide, recomputed every few seconds from `GM_listValues`):
+`Sync: up to date 14:05` / `Sync: 3 not sent` (sum of all outboxes) / `Sync: offline, 40 not sent` /
+`Sync: server reset - action needed`. Browser-wide because the risk it shows (closing the browser or
+switching PC) concerns the whole browser.
+
+Repeat safety (why two tabs doing the same thing is harmless):
+- Two tabs pulling at once: both write the same server data; a slower writer may rewind `cursor`, so the
+  next load pulls a little extra.
+- Resent encounters: larger time wins. Resent marks: `base` drops a resend if the item changed since.
+- One non-repeat-safe step: deleting another tab's outbox during adoption. If that tab is in fact still
+  alive and writes at the same moment, its newest entry is lost. Guards: owner registers in `GM_getTabs`
+  before its first outbox write; adoption needs both "not in `GM_getTabs`" and `last` older than 2
+  minutes, while a live tab sends unsent entries within 60 s. Residual risk accepted: one lost batch,
+  re-encountered later; one lost mark, redone.
+
+Proposed refinements (2026-11-26, rev 4, not yet confirmed; replaces rev 3):
+- Sending: each tab sends only its own outbox, 3 s after its own last change (at most 15 s after the
+  first unsent one), and tries again on `pagehide`. On success it removes exactly the entries it sent;
+  entries added meanwhile stay. Only the owner ever writes its outbox, so no sequence numbers or `acks`.
+  Changes only come from a tab you are using, which is visible at that moment; Chrome keeps timers of a
+  recently hidden tab running at about 1 s resolution for the first 5 minutes (Chrome documentation on
+  timer throttling, not checked here; C6), so the 3 s send also works after minimizing the browser.
+- Closed tabs (orphans): every tab, at load and every 60 s, looks for outboxes whose tab is not in
+  `GM_getTabs` and whose last write is older than 30 s (age guard against `GM_getTabs` lag; tune after C3).
+  It sends them and deletes them after the server confirms. The owner is gone, so this hands ownership
+  over; two tabs adopting the same orphan send twice (harmless) and both delete (harmless).
+- Closing the active tab within 3 s of a change: `pagehide` send (best effort); otherwise any other open
+  tab adopts its outbox within about a minute; if it was the last tab, it is sent when the browser opens
+  next (status line and leave prompt warn about this case).
+- Polling (optional): only a visible tab pulls every 60 s and writes `cache`; no repaint; status shows
+  `last sync 14:05, new data 13:58`. With no visible tab nothing polls; nobody is looking. This is the
+  only leader-like role.
+- Page load in any tab: view = `cache` plus all outboxes; `pull(cursor)` once and apply to this page.
+Trade-offs:
+| Simplification | Gives | Costs |
+| --- | --- | --- |
+| Pull only at load | No leader, no timers, no notices, no extra reloads | Long-open tabs show older data until their next reload |
+| Each load pulls since `cursor` (shared `cache`) | Always current at load; tiny requests | One request per page load (unlimited on the free plan); `pull(0)` per load instead would be about 200 KB each and could exceed 5 GB a month |
+| Each tab sends its own, debounced | No shared write queue, no leader | Up to about 10-60 s unsent per tab |
+| Outbox kept as backup | Nothing lost on close, crash, or offline; view complete while offline | One local write per change; orphan adoption step |
+| `beforeunload` while unsent | Reduces "closed before sending" and the PC-switch risk | Generic dialog only, needs a prior click on the page, also on navigation away; prompting when a whole window closes is unverified |
+Findings 2026-11-24 (Tampermonkey documentation, documentation.php; not yet tried in Chrome):
+- Storage (`GM_setValue` etc.) is per script, shared by every tab on every matched site, and survives
+  closing the browser. `GM_listValues` lists all keys of the script. No compare-and-set exists.
+- `GM_addValueChangeListener(key, cb)` fires in other tabs when a key changes (`remote` = true).
+- `GM_getTab`/`GM_saveTab`/`GM_getTabs`: a per-tab object that lives while the tab is open, and the list
+  of those objects for all open tabs. Could replace the `alive` heartbeat (an outbox whose tab is not in
+  `GM_getTabs` is orphaned) and pick one leader tab (oldest open) to pull and adopt orphans. Two leaders
+  during a tab open/close are harmless under the single-writer rule.
+- Message Passing (Tampermonkey 5.6+): `window.postMessage(data, 'tampermonkey:*')` broadcasts to the
+  script in all tabs; best-effort, dropped if a tab is not listening. Usable for "reload" notices, not
+  for locking.
+- Browser alternatives ruled out: `navigator.locks`, IndexedDB, and local SQLite (WASM) are per site, so
+  our 4 sites would get 4 separate copies; a shared hidden iframe is split per top-level site by
+  Chrome's storage partitioning.
+- TODO **high**: verify in Chrome before implementation: `GM_getTabs` across sites, storage visibility
+  delay between tabs, `beforeunload` dialog on tab close and on window close, `pagehide` send.
+
+### Chrome checks (planned 2026-11-26; run before implementation)
+
+Setup: a throwaway test userscript (not the highlighter) with `@match` on the 4 sites, the grants
+under test, and a status box on each page showing its measurements; a small local Node HTTP server on
+localhost as the request target (`@connect localhost`), logging each request with its arrival time. No
+Supabase or third-party service needed. Files in `.agent-tmp\userscripts\runs\<run-id>\`. The user runs the
+steps in Chrome with Tampermonkey; results are copied from the status boxes and the server log.
+
+| # | Check | Steps | Pass / decision |
+| --- | --- | --- | --- |
+| C1 | Storage shared across sites and its delay (R15) | Tab on Buyee writes a counter with a timestamp every 200 ms; tab on eBay reads it every 50 ms and via `GM_addValueChangeListener` | Every value appears in the other tab; record delay (median, max). Decides how fresh `cache` and outbox reads are |
+| C2 | `GM_listValues` sees other tabs' keys | Tab A creates `outbox_test_<n>` keys; tab B lists them | New keys visible in B; record delay |
+| C3 | `GM_getTabs` across sites | Open tabs on 4 sites, each `GM_saveTab`; list from each tab; close one; restart the browser with restored tabs | All open tabs listed in each tab; closed tab disappears (record delay); after restart old entries gone. Decides the orphan guard |
+| C4 | Leave prompt | Set "unsent" after a click; close the tab; close a window with 3 tabs; reload; navigate; repeat without a click on the page | Record where Chrome shows the dialog. Decides whether the prompt is worth keeping |
+| C5 | Send on close | On `pagehide`, `GM_xmlhttpRequest` to the local server; close tab, close window, quit Chrome, navigate | Record which requests arrive. Decides whether "send on close" can be relied on |
+| C6 | Timers in background tabs | `setInterval` 60 s and 3 s in a hidden tab for 15 min | Record actual intervals. Decides the poll and send timing for hidden tabs |
+| C7 | Response details through Tampermonkey | Local server returns JSON with a `Date` header, a `null` body, and a slow 35 s reply | `Date` readable in `responseHeaders`; null parsed; `timeout` fires at 30 s (D17, D30) |
+| C8 | Back/forward cache | Navigate away and back on each site | Record whether the script runs again or the page is restored (`pageshow` persisted) |
+| C9 | Storage speed at real size | Write and read a 7,000-item `cache` (about 200 KB) and a 35,000-item one | Record times; must stay well under the 300 ms first scan |
+
+Kit built 2026-11-26 in the repo's git-ignored `.agent-tmp\chrome-checks\`: `server.mjs` (local endpoint, writes
+`results.jsonl`) and `chrome-checks.user.js` (panel with buttons for C1, C2, C4, C6, C7, C9; C3, C5, C8 run
+automatically). Moved to `tools/chrome-checks/` and published (commit f80dc25).
+
+Results 2026-11-26 (one PC, Chrome, 4 sites, `results.jsonl` 312 rows; all checks done):
+| # | Result | Consequence |
+| --- | --- | --- |
+| C1 | A write is delivered to other tabs' change listeners in 2-11 ms median, at most about 75 ms, also in hidden tabs | R15 closed: cross-tab storage is effectively immediate |
+| C2 | New keys show up in other tabs' `GM_listValues` after about 0.9 s in hidden tabs, 25-43 s when minimized | The delay is the hidden-tab timer, not storage |
+| C3 | Tab list updates within about 1 s; reload keeps the tab id (9 of 23 starts reused it); after a browser restart all ids are new | Orphan guard works; a reloaded tab keeps owning its outbox |
+| C4 | Leave dialog appeared on tab close, window close, reload, navigation (user) | D46 |
+| C5 | Requests from `pagehide`: 0 arrived. From `beforeunload`: arrived (9 of 9 armed, 21 total). From `visibilitychange` to hidden: arrived (24). Storage writes in `pagehide`: all 29 found later | Do not rely on `pagehide` requests; send when the tab becomes hidden; storage written at change time is safe |
+| C6 | Minimized: a 3 s timer fired with gaps of 25 and 44 s after 1-2 minutes and once a minute from minute 3; a 60 s timer after 47-73 s | The 3 s send delay does not hold in hidden tabs; send on hide instead |
+| C7 | `Date` header readable in `responseHeaders` (whole seconds; local clock 194 ms ahead of it); body `null` parses to null; a 30 s `timeout` fired after 30.2 s | Clock check (D17) and timeout (D30) work as designed |
+| C9 | Cache of 7,000 items (327 KB JSON): write 11-22 ms, read 17-20 ms; 35,000 items (1.6 MB): write 59-71 ms, read 68-83 ms; round trip intact | Fast enough for page load; the earlier 200 KB estimate was low |
+| C8 | No page restored from the back/forward cache (22 `pageshow` incl. Back navigation, none persisted) | Restored-page resends are not a practical case |
+| Requests | Median transit through Tampermonkey to localhost about 130 ms | |
+
+Design adjustments from the results (confirmed 2026-11-26 as D47):
+- Send the own outbox immediately when the tab becomes hidden (`visibilitychange`), in addition to 3 s
+  after the last change; try again in `beforeunload`; drop the `pagehide` send.
+- Timers in hidden tabs (orphan adoption, retries) run late; acceptable, since changes come from visible
+  tabs and adoption also runs at every page load.
+
+### Simulation (2026-11-26)
+
+`files\sqltest\sim.mjs` (session folder): deterministic, seeded discrete-event simulation. Server = this
+section's SQL in PGlite with a virtual clock (`now()` replaced by `sim_now()`). Clients = 2 PCs x 2
+browsers x up to 6 tabs following D43, with Tampermonkey storage modelled per tab with delivery delay
+(R15), `GM_getTabs` lag, lost responses (3 %), offline periods, minimize, reload, close tab, close and
+reopen browser, `pagehide` sends (50 %), throttled hidden-tab timers. Checks: during the run, every
+page load shows what its browser saw (I5); after a quiet phase, no outbox left (Q1), no encounter lost
+on the server (Q2), every browser equals the server (Q3), marks follow cause and effect (Q4: if every
+click on an item is in the causal chain of the last click, the last click wins).
+Not modelled: purge over days, snapshots and restore, file import, clock skew, sign-in and token
+refresh, truly concurrent server transactions (PGlite has one connection).
+
+Findings:
+- F1 **high** (plan SQL bug): `set_mark` drops a click when the item's `changed` is above `base`, but
+  `push_seen` also raises `changed`; scrolling past an item, then clicking it, loses the click silently.
+  About 25 lost clicks per simulated 2 hours. Candidate fix (sim policy `origin`): separate
+  `mark_changed` and `mark_origin` columns; drop only if another browser changed the mark after `base`;
+  send only the last mark per item from one outbox. With it: 1 lost sequential mark in 5 seeds without
+  F2's fix, none with it.
+- F2 **medium**: an offline page load shows an older seen time (never a missing item so far) because a
+  tab's own confirmed sends leave its outbox but only pulls write the cache. Candidate fix (`cacheOwn`):
+  also merge confirmed sends into the cache. Reduced from 69 to 12 cases in 5 seeds; the remaining
+  cases are not yet explained.
+- F3 (simulator bug, fixed): a reload left the tab id marked open when the browser closed within 500 ms,
+  so its outbox was never adopted. Real `GM_getTabs` drops closed tabs (check C3).
+- F4 (simulator bug, fixed): after a reload the driver could act on the dead old tab instance and reload
+  it again, creating two live instances of one tab id; both wrote its outbox and one erased the other's
+  entry (found by tracing `/k186`, seed 2).
+- F5 **noted, not analysed**: same browser, tab A marks hide, tab B (whose view showed A's mark) marks
+  show; final hide (seed 1, policy `origin`). Likely A's outbox was adopted and sent after B's click, and
+  the same-origin exemption lets the older click win. Rare.
+- F6 **noted, not analysed**: a load 7 s after an encounter in the same browser, pull succeeded, item
+  missing from the view (seed 9, `cacheOwn` off). Rerun after the F4 fix before analysing.
+- Longer simulation runs are done separately from implementation (user, 2026-11-26).
+- Next (user, 2026-11-26): unblock implementation: Chrome checks, then the test harness, then the sync code.
+- 2026-11-26: Chrome checks C1-C9 run by the user (results above; D46, D47). Harness step 1: SQL moved
+  unchanged to `supabase/schema.sql` (D44; F1 not yet fixed), `package.json` with PGlite 0.5.16 and
+  `npm test` (D45), `tests/sql.test.mjs` (18 tests, reads the repo file). Full suite: 126 tests, 119
+  pass, 7 pre-existing item-links failures. Next: client harness (fake GM storage with delay, tabs,
+  network on PGlite) and scenario tests, then the sync module.
+
+Next: explain F2 remainder and F3; then move the sync logic into a module of the userscript that the
+simulator drives directly (fake GM functions and network), so the simulation tests the real code.
+
+### Scenario tests (proposed 2026-11-26; primary suite, the random simulation is additional)
+
+Same harness as the simulation (real SQL in PGlite, virtual clock, fake GM storage, tabs, network),
+but each scenario is a scripted timeline with exact expected state of the server and of every browser
+at named checkpoints. Small scenarios also run in "all orders" mode: every ordering of their few
+concurrent events (request arrivals, responses, storage deliveries, tab close) is enumerated, which
+covers races exhaustively for that scenario.
+
+| Tier | Scenarios (each with expected server and browser state) |
+| --- | --- |
+| S1 one tab | encounter, send after 3 s, reload shows it; steady scrolling sends by 15 s; mark, unmark, re-mark; lost response then retry; offline encounters then offline reload still hides them; reload during a send |
+| S2 tabs, one browser | encounter in A, B loads and shows it; mark in A, B (loaded earlier) marks the same item; close A within 3 s with `pagehide` failing, B adopts; close all tabs with unsent entries, reopen browser sends them; storage delay between tabs; two tabs adopt the same orphan |
+| S3 two browsers, one PC | A marks, B loads and shows it; both mark the same item concurrently (either result, both browsers agree after reload) |
+| S4 two PCs | PC1 closes with unsent entries, PC2 does not see them, status on PC1 says "not sent"; PC1 offline for 2 days then sends; mark on PC1, unmark on PC2, re-mark on PC1 in sequence; a stale orphan sent days later does not undo a newer change |
+| S5 server | server reset (cursor goes backwards) stops and asks; project paused for a day; purge at 7 and 180 days with pending outbox entries (P11) |
+
+How the random simulation finds bugs: it has no expected output per run. It checks properties that
+must hold after any history (I5, Q1-Q4). A broken property is a bug, reported with seed, time, and
+details; the seed replays the identical run with a trace; the failing history is then reduced by hand
+to a minimal scripted scenario and added to the table above. The checker itself is verified by
+mutation: deliberate bugs injected into the client logic must each be reported (as done for the SQL).
+
+### Problem list (frozen 2026-11-24) checked against the per-record design
+
+Status: SQL = covered by `perrecord.test.mjs`; client = needs a client test in the listed task; design =
+removed by the design itself; open = not solved.
+
+| # | Problem | Per-record answer | Status |
+| --- | --- | --- | --- |
+| P1 | Whole list moved every sync; 15 GB a month at 1/min (R14) | Pull returns only changes; idle pull is bytes | SQL (pull since cursor, idle pull) |
+| P2 | Client-side merge on storage without transactions | Server applies each change atomically; local keys single-writer | SQL + client (task 7: two tabs) |
+| P3 | Removals do not sync | Unmark = `set_mark(null)`, pulled like any change | SQL (unmark seen by a later pull) |
+| P4 | Removal machinery (per-mark times, `unhidden`, queues) | Not needed | design |
+| P5 | Batch in flight lost on retry (R1) | No batches; outbox entries leave only after confirmation | client (task 7: failure then retry) |
+| P6 | Tabs overwrite each other's batch (R2) | One outbox per tab, single writer | client (task 7) |
+| P7 | First sync discards marks (D36, R5) | No first-sync rule; outbox entries are sent like any other | design + client (new browser) |
+| P8 | Server data loss spreads to all browsers | Server cursor lower than local cursor: stop and ask | SQL (reset detection) + client |
+| P9 | False alarm on a new empty project, undefined recovery (R8, R10) | New project: cursor 0 equals local 0, no alarm. Recovery: "Upload everything again" = full `push_seen` and `set_mark` without `base`; "Start from server" = clear cache, `pull(0)` | client (task 7) |
+| P10 | Mark precedence on restores undefined (R9) | Restore = `set_mark` per changed key; cloud restore merges with snapshot marks | SQL (restore) + client (task 8) |
+| P11 | Pending revives expired marks (R6) | Outbox entries obey the same purge windows (7 days, 180 for `hide`): older entries are dropped before sending | client (task 7: old outbox entry dropped) |
+| P12 | Clash retries | No row-wide revision; no clashes | design |
+| P13 | New fields enlarge every sync | New columns, changes only | design |
+| P14 | Encounter newer time overwritten by older (R4) | Larger time wins on the server; outbox single-writer | SQL (push keeps larger) |
+| P15 | Token refresh race between tabs (R11) | Refresh only in the loop; on failure reread the session before asking for the password | client (task 7) |
+| P16 | Per-tab caching of Tampermonkey storage (R15) | Correctness does not depend on it | verify in Chrome (task 10) |
+| P17 | Late resend undoes a newer change (closed or restored tab) | `base` on `set_mark` | SQL (resend with old base, base boundary) |
+| P18 | Same item changed in two browsers between syncs | Server order wins (later call) | design, documented |
+| P19 | Browser offline more than 6 days or new | `pull(0)`; local purge drops what the server purged | client (task 7) |
+| P20 | Save verification compares nested maps by reference (R3) | `cache` and outboxes need structural verification | client (task 2) |
+| P21 | Helpers assume the flat registry (R7) | Migrate them | client (task 2) |
+| P22 | Real-project transport unverified (R12) | Real-project check through the userscript | task 6 |
+| P23 | Two writers at exactly the same moment | Per-user row lock in `sync_next_change` | real project only (task 6); PGlite has one connection |
+### Server
+
+```sql
+create table public.sync_user (
+  user_id     uuid primary key references auth.users on delete cascade,
+  last_change bigint not null default 0
+);
+create table public.sync_item (
+  user_id uuid    not null references auth.users on delete cascade,
+  key     text    not null check (key ~ '^[a-z0-9]{0,20}/[a-zA-Z0-9_:-]{1,100}$'),
+  seen_at integer not null,                                  -- minutes since epoch (D6)
+  mark    text    check (mark ~ '^[a-z]{1,20}$'),            -- 'hide', 'show', null = unmarked
+  changed bigint  not null,                                  -- change number of the last change
+  primary key (user_id, key)
+);
+create index sync_item_changed on public.sync_item (user_id, changed);
+alter table public.sync_user enable row level security;      -- no policies: direct access denied
+alter table public.sync_item enable row level security;
+revoke all on public.sync_user, public.sync_item from anon, authenticated;
+
+-- Next change number for the caller. Updating the caller's sync_user row locks it until the calling
+-- transaction commits, so one user's writes run one after another and their change numbers become
+-- visible in increasing order. A pull therefore never skips a number that commits later.
+create function public.sync_next_change() returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare n bigint;
+begin
+  if auth.uid() is null then raise exception 'not signed in'; end if;
+  insert into public.sync_user (user_id) values (auth.uid()) on conflict (user_id) do nothing;
+  update public.sync_user set last_change = last_change + 1 where user_id = auth.uid()
+  returning last_change into n;
+  return n;
+end $$;
+
+-- Same rule as the client purge (D2, D7, D8): 7 days, 180 for hide-marked items.
+create function public.sync_purge() returns void
+language sql security definer set search_path = '' as $$
+  delete from public.sync_item i
+  where i.user_id = auth.uid()
+    and i.seen_at < floor(extract(epoch from now()) / 60)::integer
+                    - (case when i.mark = 'hide' then 180 else 7 end) * 1440;
+$$;
+
+-- Encounters: { "<key>": <minutes>, ... }. Keeps the larger time; unchanged rows keep their number,
+-- so resending is harmless. Returns the change number used.
+create function public.push_seen(entries jsonb) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  n       bigint;
+  now_min bigint := floor(extract(epoch from now()) / 60);
+  bad     text;
+begin
+  if jsonb_typeof(entries) is distinct from 'object' then raise exception 'entries must be an object'; end if;
+  select e.key into bad from jsonb_each(entries) e
+  where jsonb_typeof(e.value) <> 'number' or (e.value #>> '{}') !~ '^[0-9]{1,12}$'
+     or (e.value #>> '{}')::bigint not between 26297280 and now_min + 10
+  limit 1;
+  if bad is not null then raise exception 'invalid seen time for %', bad; end if;
+  n := public.sync_next_change();
+  insert into public.sync_item as i (user_id, key, seen_at, changed)
+  select auth.uid(), e.key, (e.value #>> '{}')::integer, n from jsonb_each(entries) e
+  on conflict (user_id, key) do update set seen_at = excluded.seen_at, changed = excluded.changed
+  where excluded.seen_at > i.seen_at;
+  perform public.sync_purge();
+  return n;
+end $$;
+
+-- One click: sets or clears a mark. Also counts as an encounter (seen_at = now), so an unmarked row
+-- lives at least 7 more days and other browsers can still pull the unmark. base (optional) is the
+-- cursor the clicking tab had pulled; a resend is dropped if the item changed after it, so a late
+-- resend never undoes a newer change. Returns null if dropped or the item already had that mark.
+create function public.set_mark(item_key text, new_mark text, base bigint default null) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  n       bigint;
+  now_min integer := floor(extract(epoch from now()) / 60);
+begin
+  if new_mark is not null and new_mark !~ '^[a-z]{1,20}$' then raise exception 'invalid mark'; end if;
+  n := public.sync_next_change();
+  if exists (select 1 from public.sync_item i
+             where i.user_id = auth.uid() and i.key = item_key
+               and (i.mark is not distinct from new_mark or i.changed > base)) then
+    return null;
+  end if;
+  insert into public.sync_item as i (user_id, key, seen_at, mark, changed)
+  values (auth.uid(), item_key, now_min, new_mark, n)
+  on conflict (user_id, key) do update
+    set mark = excluded.mark, seen_at = greatest(i.seen_at, excluded.seen_at), changed = excluded.changed;
+  return n;
+end $$;
+
+-- Changes since a change number: { "cursor": N, "items": { "<key>": { "s": minutes, "m": mark } },
+-- "db_bytes": size }. One statement, so cursor and items come from the same snapshot.
+create function public.pull(since bigint) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare result jsonb;
+begin
+  if auth.uid() is null then raise exception 'not signed in'; end if;
+  perform public.sync_take_snapshot();
+  select jsonb_build_object(
+           'cursor', coalesce((select u.last_change from public.sync_user u where u.user_id = auth.uid()), 0),
+           'items', coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark)), '{}'::jsonb),
+           'db_bytes', pg_database_size(current_database()))
+    into result
+  from public.sync_item i
+  where i.user_id = auth.uid() and i.changed > since;
+  return result;
+end $$;
+
+revoke execute on function public.sync_next_change(), public.sync_purge() from public, anon, authenticated;
+revoke execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) from public, anon;
+grant execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) to authenticated;
+```
+
+Backups (decided 2026-11-24, D41): both server snapshots and backup files.
+
+```sql
+-- Daily server snapshot of the caller's items, the last 2 days kept (same idea as D18).
+create table public.sync_snapshot (
+  user_id uuid  not null references auth.users on delete cascade,
+  day     date  not null,
+  items   jsonb not null,                                    -- { "<key>": { "s": minutes, "m": mark } }
+  primary key (user_id, day)
+);
+alter table public.sync_snapshot enable row level security;
+revoke all on public.sync_snapshot from anon, authenticated;
+
+-- Called by pull. The first pull of a day copies the state before that day's changes. Only the newest
+-- 2 snapshots are kept, so a long pause does not delete the last good copy.
+create function public.sync_take_snapshot() returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if exists (select 1 from public.sync_snapshot s where s.user_id = auth.uid() and s.day = current_date) then
+    return;
+  end if;
+  insert into public.sync_snapshot (user_id, day, items)
+  select auth.uid(), current_date,
+         coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark)), '{}'::jsonb)
+  from public.sync_item i where i.user_id = auth.uid()
+  on conflict (user_id, day) do nothing;
+  delete from public.sync_snapshot s
+  where s.user_id = auth.uid()
+    and s.day not in (select s2.day from public.sync_snapshot s2
+                      where s2.user_id = auth.uid() order by s2.day desc limit 2);
+end $$;
+
+-- Lists the caller's snapshots; items only when asked (for "Download cloud backup").
+create function public.snapshots(with_items boolean default false)
+returns table (day date, item_count integer, items jsonb)
+language plpgsql security definer set search_path = '' as $$
+begin
+  if auth.uid() is null then raise exception 'not signed in'; end if;
+  return query
+    select s.day, (select count(*)::integer from jsonb_object_keys(s.items)),
+           case when with_items then s.items end
+    from public.sync_snapshot s where s.user_id = auth.uid() order by s.day desc;
+end $$;
+
+-- Restores a snapshot by merging: seen times keep the larger value, marks are set to the
+-- snapshot's. Items added after the snapshot stay. Changed rows get a new change number, so every
+-- browser pulls the result. Returns that number.
+create function public.restore_snapshot(snapshot_day date) returns bigint
+language plpgsql security definer set search_path = '' as $$
+declare
+  n    bigint;
+  snap jsonb;
+begin
+  if auth.uid() is null then raise exception 'not signed in'; end if;
+  select s.items into snap from public.sync_snapshot s where s.user_id = auth.uid() and s.day = snapshot_day;
+  if snap is null then raise exception 'no snapshot for %', snapshot_day; end if;
+  n := public.sync_next_change();
+  insert into public.sync_item as i (user_id, key, seen_at, mark, changed)
+  select auth.uid(), e.key, (e.value ->> 's')::integer, e.value ->> 'm', n from jsonb_each(snap) e
+  on conflict (user_id, key) do update
+    set seen_at = greatest(i.seen_at, excluded.seen_at), mark = excluded.mark, changed = excluded.changed
+  where excluded.seen_at > i.seen_at or i.mark is distinct from excluded.mark;
+  return n;
+end $$;
+
+revoke execute on function public.sync_take_snapshot() from public, anon, authenticated;
+revoke execute on function public.snapshots(boolean), public.restore_snapshot(date) from public, anon;
+grant execute on function public.snapshots(boolean), public.restore_snapshot(date) to authenticated;
+```
+
+`pull` calls `perform public.sync_take_snapshot();` before its select (see pull above).
+
+Backup files (existing Back up / Restore / Merge buttons, format version 2 = the local cache value):
+- Back up data: downloads the local cache. Panel Sync group adds "Download cloud backup" (a snapshot
+  from `snapshots(true)` saved in the same file format).
+- Merge data from a file: `push_seen` with the file's times; `set_mark` only for file marks on keys
+  that are unmarked locally.
+- Restore data from a file: local cache replaced; `push_seen` with the file's times; `set_mark` for
+  every key whose mark differs from the file (including `null` for local marks missing from the file).
+  Server items missing from the file are not deleted (deleted `seen` IDs do not sync, accepted).
+- Restore from cloud backup: `restore_snapshot(day)`, then a normal pull.
+
+`keep_alive` and `heartbeat` (D22) stay as in Supabase Design.
+
+### Client
+
+One stored value, written in one piece:
+`{ "items": { "<key>": { "s": minutes, "m": mark, "u": 1 } }, "cursor": N, "pushedUpTo": minutes, "pulledAt": ms }`.
+`u` marks a mark change not yet confirmed by the server.
+
+Loop (Sync now, later every minute in the visible tab):
+1. Push encounters: every item with `s >= pushedUpTo`, in chunks of at most 5,000; then
+   `pushedUpTo = start time of this push minus 10 minutes` (overlap is harmless, D17 tolerance).
+2. Retry marks: `set_mark` for every item with `u`; clear `u` on success.
+3. Pull: `pull(cursor)`; for each row: `s` = max, `m` = server value unless the local item has `u`;
+   store the new `cursor` and `pulledAt`.
+4. Purge locally with the same rule as `sync_purge`.
+
+Eye click: update the local item (card hides at once), call `set_mark` at once; on failure set `u` and
+show a panel warning.
+
+Special cases:
+- Server cursor lower than the local cursor: server data was reset or restored. Stop and ask: "Upload
+  everything again or start from the server?" (replaces D37).
+- Last pull more than 6 days ago, or no cursor (new browser): `pull(0)` and replace local `m` values
+  with the server's, except items with `u`. Rows the server purged meanwhile are dropped locally by
+  the same purge rule. `pushedUpTo` starts at 0, so a new browser uploads its existing `seen` once.
+
+Why tab races stop mattering: all server calls are repeatable (max time, same mark, same purge rule).
+Data, `cursor`, and `pushedUpTo` are one value, so a stale overwrite by another tab also winds both
+markers back and the next loop repeats that window. Remaining risk: a failed click whose `u` flag is
+overwritten by another tab's stale write within the same minute; costs one mark to redo.
+
+Example:
+
+| Time | Browser A | Browser B | Server |
+| --- | --- | --- | --- |
+| 10:00 | sees `/x1`, pushes | | `/x1`, change 101 |
+| 10:01 | | pulls since 100, gets `/x1` | |
+| 10:02 | eye click, `set_mark('/x1','hide')` | | `/x1` = hide, change 102 |
+| 10:03 | | pulls since 101, gets the mark | |
+| 10:04 | | unmarks, `set_mark('/x1',null)` | change 103 |
+| 10:05 | pulls since 102, gets the unmark | | |
+
+### Compared with the snapshot design
+
+| Replaced | Kept |
+| --- | --- |
+| Whole-registry upload, revision check, retries (D11 snapshot, D14) | Data format, keys, purge rules (D2-D8, D32) |
+| Pending and sending slots, first-sync rule (D35, D36), R1, R2 | UI (D33, D34), limits, keep-alive (D22) |
+| Revision-regression and mark-drop checks (D37), R8, R10 | Sign-in (D20), single user (D39), PGlite tests (D40) |
+| In-database backup rotation (D18, D25), R9 for cloud slots | Backup files and reminder (D19) |
+| Download traffic problem (R14): an idle pull is a few hundred bytes | Local multi-tab fix for `seen` saves (D15, R4) |
+
+Open with this design: whether R15 (Tampermonkey cross-tab read freshness) still matters (only for
+the `u` flag case).
+
+Tests: `files\sqltest\perrecord.test.mjs` in the session folder (D40 setup): 11 tests pass (push max
+and resend, pull since cursor and idle pull, increasing change numbers, set_mark set/no-op/clear/create,
+unmark seen by a later pull, validation, purge 7/180 days and per user, isolation, reset detection,
+access denied, signed-in check). Mutation check: 13 deliberate SQL breakages each fail at least one
+test. Not covered locally: genuinely concurrent writers (PGlite has one connection); check on the real
+project (task 6). Snapshots (D41): 5 more tests (one snapshot per day, newest 2 kept per user, restore
+merge visible to later pulls and leaving unchanged rows alone, missing day, access denied); 16 tests
+pass; 8 deliberate snapshot breakages each fail a test. First upload of about 35,000 IDs in chunks of
+5,000 accepted by the user (2026-11-24).
+
+## Panel and Card UI (decided 2026-11-18, D33, D34)
+
+Existing panel style (210 px shadow-DOM panel, `createButton`, `details`/`summary` groups) is reused.
+
+```
+Stored items: 6,812 (hide forever: 42)
+Hidden on this page: 17 (forever: 2)
+Next reload: 03:12                        <- existing; eBay: "Auto refresh: off"
+Not yet saved: 3                          <- red, only while pending (existing)
+<red warning lines, only while true:
+  Last backup: N days ago / Sync failed: <reason>. Data here is safe. /
+  Cloud data is invalid. Open Sync. / Clock is off by N minutes. Sync paused. /
+  Hide-forever list over 20,000 IDs / Database over 400 MB of 500 MB>
+[Show hidden items]
+[Enable auto refresh]                     <- eBay search only (existing; always on elsewhere)
+> Sync - last 14:05                       <- collapsed; title: "last HH:MM", "not set up", or red "failed"
+    [Sync now]
+    Signed in as x@y
+    [Restore from cloud backup]
+    [Download server data]                <- only when cloud data is invalid
+    [Overwrite server with local data]    <- only after that download, with confirm
+    > Setup                               <- collapsed
+        Project URL / Publishable key / Email / Password
+        [Sign in]  or  [Sign out]
+> Locally                                 <- collapsed; manual operations only (was Manage data)
+    [Back up data] [Restore data] [Merge data] [Fix invalid IDs]
+[Move panel right]
+```
+
+Before setup the Sync group contains only Setup. The password field is cleared after sign-in (D20).
+
+Card button: a crossed-eye icon as inline SVG (ASCII source), 22x22 px, top-right corner of every
+listing card, tooltip "Hide forever". Click sets `marks[key] = "hide"` and refreshes `seen`, records the
+pending change, and hides the card at once; it must not open the item (`preventDefault` and
+`stopPropagation`; ZenMarket cards are links). Show hidden items shows seen cards in the existing red
+dashed style and hide-marked cards in brown with the icon active; clicking the icon on a brown card
+removes the mark and records a pending `none` (D10). No button on item detail pages.
 
 ## Limits (reviewed 2026-11-18)
 
@@ -396,7 +995,7 @@ docs during planning.
 | # | Layer | Limit | Reachable? | Handling |
 | --- | --- | --- | --- | --- |
 | 1 | ID length | None today (`ID_PATTERN` has no length) | Yes, through a bad page parse | Script refuses IDs over 100 characters (D28) |
-| 2 | `hide` list | Never purged, outside `MAX_TRACKED_ITEMS` | Over years or by a bug | Panel warning above 20,000 IDs (D29) |
+| 2 | `hide` marks | Kept 180 days without an encounter (D7) | Only by a bug or very heavy marking | Panel warning above 20,000 `hide` marks (D29) |
 | 3 | Tampermonkey storage | Chrome extension storage is 10 MB unless the extension has unlimited storage; Tampermonkey normally does (unverified) | No: at most about 1.5 MB, and 35,000 IDs work today | None |
 | 4 | Request timeout | `GM_xmlhttpRequest` has no default timeout | Yes, a hung connection | 30 s timeout, counted as a sync failure (D30) |
 | 5 | Supabase request and response size | Not documented | Unlikely: largest is about 0.9 MB, once | Confirm with the first upload during setup |
@@ -415,13 +1014,20 @@ ID policy fit (2026-11-18): keys are `<market>/<id>` (D32) with an empty market 
 stays as today: raw marketplace IDs, plus `ebay_<number>` for eBay.
 Yahoo (about 10-11 characters), Mercari (12-22), PayPay Flea Market (about 10-25), ZenMarket `itemCode`
 (may contain `:`), and eBay (about 17) all match `ID_PATTERN` and stay far below the 100-character cap
-(D28). `hide` and `show` use the same strings. Cross-marketplace collisions remain out of scope
+(D28). `marks` use the same key strings. Cross-marketplace collisions remain out of scope
 ([PLAN_UserscriptsIdentity.md](PLAN_UserscriptsIdentity.md)). Future path for that plan, not part of this
 work: write `yahoo/...`, `mercari/...`, `ebay/...`; look up the qualified key first, then the
 empty-market key; on a match write the qualified key. Unrefreshed empty-market `seen` entries purge
-themselves within 7 days; matched `hide` entries move to the qualified key.
+themselves within 7 days; matched marks move to the qualified key (as pending changes, D35).
 
 ## Test-First Rule
+
+SQL (D40): a Node test runs every `sql` block of Supabase Design in PGlite with a Supabase emulation and
+checks: empty row on first read, revision check (stale write returns `null`), shape and mark-value
+checks (unknown lowercase values accepted), backup rotation (due, not due, `rotate = false`, shift to
+`backup2`), backups returned only on request, per-user isolation, direct table access denied for
+`anon` and `authenticated`, anonymous sync calls denied, no user refused, `keep_alive` with the
+anonymous role. Prototype: session folder `files\sqltest\schema.test.mjs`; location in the repo is open.
 
 Each implementation task starts by adding failing tests to `tests\userscripts.test.cjs`, then the code
 that makes them pass. The highlighter harness already runs the script in `vm` with fake GM storage and
@@ -431,38 +1037,71 @@ token, and network-error cases.
 
 ## Tasks
 
+0. [TODO] **high** Resolve rubber-duck review findings (2026-11-18) in the design before task 2:
+   - R1 D35: retries must reapply `sending`, then `pending`; capture `sending` once per sync.
+   - R2 D35: tabs racing on the shared pending map and `sending` slot. Proposed: browser-wide sync lock
+     key (one sync at a time) and per-tab pending keys collected by sync. Needs user decision.
+   - R3 task 2: `saveVerified`/`writeVerified` compare top-level values with `!==`; nested `seen`/`marks`
+     always fail verification. Verify maps entry by entry; first step of task 2.
+   - R4 D15: unconfirmed writes must also requeue when stored time is lower, not only when missing.
+   - R5 D36: marks made before the first sync are discarded. Proposed: eye button disabled until the
+     browser's first sync. Needs user decision.
+   - R6 D7, D35: purge must also drop pending and `sending` entries of purged keys.
+   - R7 task 2: also migrate `sanitizeRegistry`, invalid-entry counting, Fix invalid IDs, and the
+     detail-page "already present, return" path; test them.
+   - R8 D37: drop the empty-row check (false alarm after first download of a new project); keep the
+     revision-regression check and the mark-drop warning.
+   - R9 D18, D35: define mark precedence: Restore takes the file's marks; Merge keeps local marks and
+     adds file marks only for unmarked keys; cloud-backup restore takes the newer slot. Compute pending
+     changes from the final result.
+   - R10 D37: define Push local (all local mark differences become pending; next upload uses the
+     server's current revision) and Accept server (clear pending and `sending`, adopt server, store its
+     revision).
+   - R11 D31: covered by the R2 lock; on refresh failure reread storage before asking for the password.
+   - R12 D40, task 6: run the real-project check through the userscript transport with genuinely
+     overlapping requests; check scalar revision, `null` conflict, `sync_read` array shape, `Date`
+     header, headers, `@connect`.
+   - R13: fix stale text (task 11 says removed hide marks do not sync; "Sync now" says the first sync
+     uploads about 35,000 IDs; Restore described as max-merge).
 1. [DONE] Confirm decisions with the user. Outcome (2026-11-17): option B (Supabase); purge after 7
    days; migration with today's timestamp approved, including the day-7 mass purge; add a manual
    hide-forever mark. Supabase project not yet created.
-2. [TODO] **high** New registry shape (test first): `seen` with minute timestamps, `hide` and `show`
-   lists, validation that turns legacy `"hide"` values and a flat legacy registry into `seen` with now,
-   "key present" membership, encounter refresh once per page visit, merge (max per ID, list unions,
-   ID in both lists removed from both) in flush/Merge/Restore, 7-day purge of `seen` (also drops
-   purged IDs from `show`; never touches `hide`), `MAX_TRACKED_ITEMS` pruning oldest first. Tests:
-   legacy conversion persisted, exact 7-day boundary, future and pre-2020 values, `hide` survives purge,
-   `show` entry dropped with its purged ID, both-lists conflict, one refresh per visit, ID over 100
-   characters refused (D28), `<market>/<id>` keys with empty market and legacy `x123` -> `/x123`
-   (D32), panel warning above 20,000 `hide` IDs (D29). Update tests that assert
-   `'hide'` values.
-3. [TODO] **high** Hide-forever button (test first): a crossed button on each card adds the ID to `hide`
-   (decided 2026-11-18). Removing an ID from `hide` does not sync; accepted 2026-11-18. `show` has no
-   UI for now. Items that keep appearing already stay hidden because every encounter refreshes them;
-   `hide` helps items absent for over a week that return with the same ID.4. [TODO] **high** Local multi-tab fix (test first): `unconfirmedWrites` set, recheck on the next flush,
+2. [TODO] **high** New registry shape (test first): `seen` with minute timestamps and a `marks` map
+   (D5), validation that turns legacy `"hide"` values and a flat legacy registry into `seen` with now,
+   gives marks without `seen` an entry, and keeps unknown mark values (D38); "key present" membership;
+   encounter refresh once per page visit; `seen` max merge in flush/Merge/Restore; purge (7 days, 180
+   for `hide`, marks dropped with their keys); `MAX_TRACKED_ITEMS` pruning oldest first. Tests: legacy
+   conversion persisted, exact 7-day and 180-day boundaries, future and pre-2020 values, `show` mark
+   dropped at 7 days, unknown mark value kept, one refresh per visit, ID over 100 characters refused
+   (D28), `<market>/<id>` keys and legacy `x123` -> `/x123` (D32), warning above 20,000 `hide` marks
+   (D29). Update tests that assert `'hide'` values.
+3. [TODO] **high** Crossed-eye card button, pending changes, and panel layout (test first, D10, D33-D35,
+   Panel and Card UI): click sets `marks[key] = "hide"`, hides the card at once, and overwrites the
+   pending entry; Show hidden items shows marked cards in brown; clicking a brown card records pending
+   `none`. Pending writes reread and merge first. Panel regrouped into Sync and Locally groups. `show`
+   has no UI. Tests: click does not navigate, repeated clicks keep only the last state, brown style,
+   unmark, two tabs clicking do not lose a change.
+4. [TODO] **high** Local multi-tab fix (test first): `unconfirmedWrites` set, recheck on the next flush,
    requeue missing IDs. Test: another tab overwrites the registry after a verified save.
-5. [TODO] **high** Backup file version 2 with timestamps; version 1 import assigns now (falls out of
-   validation). Backup reminder: panel line and "Back up now" button when the last download is over 1
+5. [TODO] **high** Backup file version 2 with the new shape; version 1 import assigns now (falls out of
+   validation). Restore and Merge turn mark differences into pending changes (D35). Backup reminder: panel line and "Back up now" button when the last download is over 1
    day old. Tests first.
 6. [TODO] **medium** Supabase setup by the user following "One-time setup" (including the heartbeat SQL
-   and the daily keep-alive task on Windows or Ubuntu; verify `heartbeat.at` updates), then the security
-   check from Supabase Design with a second test user. Needs the user; no script changes.
+   and the daily keep-alive task on Windows or Ubuntu; verify `heartbeat.at` updates). The SQL test
+   (D40) must pass first. Then a short real-project check: direct table GET denied with the publishable
+   key, sync calls without a token denied, `keep_alive` works, first upload of about 1 MB accepted. No
+   second test user (D39). Needs the user; no script changes.
 7. [TODO] **medium** Client sync (test first, with the `options.http` fake): setup form, sign-in and
-   refresh with single-use refresh tokens, "Sync now" flow steps 1-6, null `sync_write` result treated as
+   refresh with single-use refresh tokens, "Sync now" flow steps 1-7, null `sync_write` result treated as
    conflict, at most 3 retries with jitter, clock check, status line, failure warning, 30 s request
-   timeout (D30), session reread before refresh (D31), database size warning above 400 MB (D27). Add
-   `@grant GM_xmlhttpRequest` and `@connect supabase.co`.
-8. [TODO] **medium** Invalid cloud data and backups (test first): stop with persistent error, Download
+   timeout (D30), session reread before refresh (D31), database size warning above 400 MB (D27). Marks:
+   server state plus pending (D9, D10), sending slot (D35), first sync download only (D36), revision
+   regression and mark-drop checks (D37). Tests: many clicks then sync, browser offline for months adopts
+   server, third browser, click during sync kept, lost response resent harmlessly, first sync discards
+   local marks, lower server revision stops. Add `@grant GM_xmlhttpRequest` and `@connect supabase.co`.8. [TODO] **medium** Invalid cloud data and backups (test first): stop with persistent error, Download
    server data, explicit Overwrite server (`rotate = false`), Restore from cloud backup
-   (`sync_read(with_backups)` merged into local, then a normal sync).
+   (`sync_read(with_backups)`: `seen` merged into local, marks become pending changes, D35, then a normal
+   sync).
 9. [TODO] **medium** Full suite: all highlighter tests pass; the 7 item-links failures are
    pre-existing.
 10. [TODO] **medium** Verify in Chrome on both browsers: migration, purge, merge or sync convergence,
@@ -482,7 +1121,7 @@ token, and network-error cases.
     3. Look up the qualified key first, then the empty-market key (eBay: `/ebay_<number>`). On an
        empty-market match, write the qualified key. Do not touch the old `seen` entry; the 7-day purge
        retires it.
-    4. `hide` and `show`: on an empty-market match, move the entry to the qualified key.
+    4. `marks`: on an empty-market match, move the mark to the qualified key as pending changes (D35).
     5. Buyee recommendation cards are classified one by one; a list can mix markets.
     6. Mixed versions: an older client looks up only `/<id>`, so it treats an item stored only as
        `mercari/<id>` as new and adds `/<id>`. That is harmless (a duplicate that is purged after 7 days),
@@ -543,3 +1182,57 @@ Dated history; later entries may supersede earlier ones. The Decisions table is 
   and the session reread before refresh. Added them to tasks 2 and 7.
 - 2026-11-18: User proposed market prefixes on every key, empty for now (D32): `<market>/<id>`, `/`
   separator. Lets the identity plan add markets later; the weekly purge retires empty-market entries.
+- 2026-11-18: Panel and card UI decided (D33, D34): Sync and Locally groups, crossed-eye card button,
+  brown hide-marked cards. The user wanted unmarking to sync but rejected per-mark timestamps. Chosen:
+  hide marks expire after 180 days without an encounter (D7) and unmarking is an explicit operation
+  recorded by the server in `unhidden` with server time (D10). Marks are sent too so a re-mark clears
+  the record. `sync_write` now locks the row with `select ... for update` and takes `marks` and
+  `unmarks`. Committed the plan before this round as `bdd010f`; a rubber-duck review of that
+  commit is running.
+- 2026-11-18: Replaced the server-recorded unmarks with a state map (user's idea). `hide`/`show` sets
+  became `marks: { key: "hide" or "show" }`; the server's copy wins and each browser sends only its
+  pending changes (D5, D9, D10). Challenged the design: added the sending slot (D35), first-sync
+  download only (D36), revision regression and mark-drop checks (D37), unknown values kept (D38).
+  SQL back to one statement; `unhidden`, `marks`/`unmarks` parameters, and the row lock removed;
+  the shape check now validates mark values. Root cause of the detour: marks had been given the
+  add-only union rule meant for observations.
+- 2026-11-18: D36 kept, and the eye button ships with sync, so no marks exist before a first sync.
+  Single user (D39): no account switching, no second test user. SQL test prototype with PGlite (D40): 9
+  tests pass; a mutation check (8 deliberate SQL breakages) first missed a broken rotation copy, which
+  led to computing `due` once in `sync_write` and checking `backup2`; now all 8 breakages fail a test.
+  The rubber-duck review started at 14:45 was lost with the session restart; no findings were received.
+- 2026-11-18: Rubber-duck review of the current plan: 13 findings, recorded as task 0 (R1-R13). Three
+  blocking: retries lose `sending` (R1), tabs racing on pending/sending (R2), and `saveVerified`
+  reference comparison failing on nested maps (R3, existing code).
+- 2026-11-20: The snapshot design kept needing workarounds (R2 tab races, R14 traffic with automatic
+  sync). Drafted the common per-record pattern as an alternative (open item O4): one row per item,
+  change numbers serialized by a per-user row lock, `push_seen`/`set_mark`/`pull`, local storage as
+  a cache. Unmarking counts as an encounter so the row outlives other browsers' pull interval. PGlite
+  tests: 11 pass; the mutation check first missed a purge without the user filter, fixed by a
+  cross-user purge assertion; now 13 of 13 breakages fail a test.
+- 2026-11-24: Backups for the per-record design: both (D41). Added `sync_snapshot`, `snapshots`, and
+  `restore_snapshot`; the snapshot is taken by the first pull of a day. Mutation check first missed a
+  restore that renumbered unchanged rows (a full re-download for every browser); added an unchanged
+  item to the restore test.
+- 2026-11-24: User dropped the snapshot sync design (D42); its 12 problems listed in the plan. User asked
+  for a multi-tab design without races, accepting that tabs only see new data after a reload: drafted
+  one-writer-per-key rules with per-tab outboxes, a rebuildable cache, and conditional `set_mark` for
+  resends from closed tabs (O5). SQL change for `base` not made yet.
+- 2026-11-24: Froze the problem list (P1-P23) and checked each against the per-record design. Added
+  `base` to `set_mark` test-first (failing test, then SQL); mutation check found the `>`/`>=` boundary
+  untested, added an exact-boundary case. 17 tests pass. Generalized outbox entries to any operation.
+- 2026-11-26: User simplified multi-tab: pull only at page load, each tab sends its own outbox 10 s after
+  changes stop (cap 60 s), no leader, no notices, no extra reloads, `beforeunload` prompt while unsent,
+  browser-wide status line. O5 rewritten as rev 2. Found the one non-repeat-safe step: deleting an
+  adopted outbox; guarded by `GM_getTabs` plus 2-minute age.
+- 2026-11-26: Planned Chrome checks C1-C9 (test userscript plus local Node server, no cloud). Proposed:
+  3 s / 15 s send delay, cumulative "Send now" without deleting other outboxes, optional poll in the
+  visible tab with a "new data" time in the status line.
+- 2026-11-26: User: the visible tab polling is a leader. Rev 3: only the visible tab sends (all outboxes
+  in one request) and polls; owners prune their own entries from an `acks` key, so other tabs never
+  resend; closed tabs' outboxes go out with the leader's next send and are deleted once acked and absent
+  from `GM_getTabs`. Hidden tabs send only as a 60 s fallback.
+- 2026-11-26: User asked about a backgrounded or minimized browser and closing the leader tab. Rev 4:
+  each tab sends its own outbox 3 s after its own last change (changes only come from a tab in use),
+  so sending needs no leader, sequence numbers, or `acks`. Closed tabs' outboxes are adopted by any
+  tab (`GM_getTabs` plus 30 s age). Visible tab only polls.
