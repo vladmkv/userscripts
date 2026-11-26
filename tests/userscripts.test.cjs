@@ -437,19 +437,170 @@ test('a script instance gets the browser and the server from the harness', async
     assert.equal(Object.keys(tabs).length, 1);
 });
 
-test('S1 one tab: an encountered item is sent after 3 s and still hidden after a reload', { todo: 'sync client, task 7' }, async t => {
+test('S1 one tab: an encountered item is sent after 3 s and still hidden after a reload', { todo: 'cache after send, slice B' }, async t => {
     const server = await newServer(t);
     const browser = fakeBrowser();
-    const storage = migrated({ sync_url: server.url, sync_publishable_key: server.key, sync_session: server.session() });
+    const storage = syncStorage(server);
     const tab = scan(EBAY_SEARCH, EBAY_ITEM, false, true, storage, false, { browser, server });
     assert.ok(stored(storage, tab.id));
-    const send = tab.timers.findLast(timer => timer && timer.ms === 3000);
-    assert.ok(send, 'a 3 s send timer is armed');
-    send.callback();
-    await server.idle();
+    await sendNow(tab, server);
     assert.deepEqual(await serverKeys(server), [`/${tab.id}`]);
     const reloaded = scan(EBAY_SEARCH, EBAY_ITEM, false, false, storage, false, { browser, server, tab: tab.tab() });
     assert.equal(reloaded.card.style.display, 'none');
+});
+
+const SEND_DELAY_MS = 3000;
+const syncStorage = (server, extra) =>
+    migrated({ sync_url: server.url, sync_publishable_key: server.key, sync_session: server.session(), ...extra });
+const sendTimers = result => pendingTimers(result, 'runScheduledSend');
+async function sendNow(result, server) {
+    sendTimers(result).at(-1).callback();
+    await server.idle();
+}
+const syncScan = (server, storage, options = {}) =>
+    scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server, ...options });
+
+test('sending: the own outbox goes to the server 3 s after the change and is then removed', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = syncScan(server, storage);
+    assert.ok(stored(storage, 'm42470092884'));
+    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
+    assert.equal(server.requests.length, 0, 'nothing is sent before the timer fires');
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+    const [push] = server.requests;
+    assert.equal(push.name, 'push_seen');
+    assert.ok(push.args.entries['/m42470092884'] >= minuteNow() - 1);
+    assert.equal(storage[ownOutboxKey(tab)], undefined, 'a confirmed outbox is deleted');
+    assert.ok(storage.sync_last_ok_at > 0);
+    assert.equal(storage.sync_last_error, undefined);
+});
+
+test('sending: every change restarts the 3 s timer, but the first unsent change is sent within 15 s', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const tab = syncScan(server, syncStorage(server), { now: () => clock.ms });
+    assert.equal(sendTimers(tab).at(-1).ms, 3000);
+    clock.ms += 10000;
+    clickEye(tab);
+    assert.equal(sendTimers(tab).at(-1).ms, 3000, '10 s after the first change a full 3 s still fits');
+    clock.ms += 4000;
+    clickEye(tab);
+    assert.equal(sendTimers(tab).at(-1).ms, 1000, '14 s after the first change only 1 s is left');
+    assert.equal(sendTimers(tab).length, 1, 'earlier send timers were cleared');
+});
+
+test('sending: a hide click goes out as set_mark without base, an unmark as a null mark', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = syncScan(server, storage);
+    clickEye(tab);
+    await sendNow(tab, server);
+    clickEye(tab);
+    await sendNow(tab, server);
+    const marks = server.requests.filter(request => request.name === 'set_mark');
+    assert.deepEqual(marks.map(request => request.args), [
+        { item_key: '/m42470092884', new_mark: 'hide' },
+        { item_key: '/m42470092884', new_mark: null }
+    ]);
+    assert.equal((await server.db.query(`select mark from public.sync_item where key = '/m42470092884'`)).rows[0].mark, null);
+    assert.equal(storage[ownOutboxKey(tab)], undefined);
+});
+
+test('sending: an entry that changes while the request is in flight is kept and sent next', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = syncScan(server, storage);
+    sendTimers(tab).at(-1).callback();
+    clickEye(tab);
+    await server.idle();
+    assert.equal(ownOutbox(tab).items['/m42470092884'].m, 'hide', 'the click is not lost');
+    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
+    await sendNow(tab, server);
+    assert.equal(storage[ownOutboxKey(tab)], undefined);
+    assert.equal((await server.db.query(`select mark from public.sync_item`)).rows[0].mark, 'hide');
+});
+
+test('sending: a failed send keeps the entries, records the error, and retries after 60 s', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = syncScan(server, storage);
+    server.offline = true;
+    await sendNow(tab, server);
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.match(storage.sync_last_error, /network/i);
+    assert.equal(sendTimers(tab).at(-1).ms, 60000);
+    server.offline = false;
+    await sendNow(tab, server);
+    assert.equal(storage[ownOutboxKey(tab)], undefined);
+    assert.equal(storage.sync_last_error, undefined);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
+test('sending: requests have a 30 s timeout and a timeout counts as a failed send', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = syncScan(server, storage);
+    server.timeoutResponses = true;
+    await sendNow(tab, server);
+    assert.equal(server.requests[0].timeout, 30000);
+    assert.match(storage.sync_last_error, /timed out/i);
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+});
+
+test('sending: without setup nothing is sent and the outbox keeps its entries', async t => {
+    const server = await newServer(t);
+    const tab = syncScan(server, migrated());
+    assert.equal(sendTimers(tab).length, 0);
+    assert.equal(server.requests.length, 0);
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+});
+
+test('sending: an expired session is refreshed once and the new session is shared by other tabs', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { sync_session: { ...server.session(), expires_at: 1 } });
+    const browser = fakeBrowser();
+    const first = syncScan(server, storage, { browser });
+    const second = scan(neokyoUrl, neokyoItem('m99999999999'), false, true, storage, false, { browser, server });
+    await sendNow(first, server);
+    assert.ok(storage.sync_session.expires_at > Math.floor(Date.now() / 1000));
+    await sendNow(second, server);
+    assert.equal(server.requests.filter(request => request.name === 'auth:refresh_token').length, 1);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/m99999999999']);
+});
+
+test('sending: a token the server rejects is refreshed and the request is repeated once', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { sync_session: { ...server.session(), access_token: 'revoked' } });
+    const tab = syncScan(server, storage);
+    await sendNow(tab, server);
+    assert.deepEqual(server.requests.map(request => request.name), ['push_seen', 'auth:refresh_token', 'push_seen']);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
+test('sending: a session that cannot be refreshed stops sending and asks to sign in again', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { sync_session: { access_token: 'a', refresh_token: 'unknown', expires_at: 1 } });
+    const tab = syncScan(server, storage);
+    await sendNow(tab, server);
+    assert.match(storage.sync_last_error, /sign in/i);
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.equal(sendTimers(tab).length, 1, 'no retry is scheduled');
+});
+
+test('sending: a leftover outbox of a reloaded tab is sent at load, in chunks of 5,000 entries', async t => {
+    const server = await newServer(t);
+    const now = minuteNow();
+    const items = Object.fromEntries(Array.from({ length: 5001 }, (value, index) => [`/bulk${index}`, { s: now }]));
+    const storage = syncStorage(server, { outbox_mine: outbox(items) });
+    const tab = syncScan(server, storage, { tab: { seenOutboxId: 'mine' } });
+    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
+    await sendNow(tab, server);
+    const pushes = server.requests.filter(request => request.name === 'push_seen');
+    assert.deepEqual(pushes.map(request => Object.keys(request.args.entries).length), [5000, 2], '5,001 stored plus this page\'s own item');
+    assert.equal((await serverKeys(server)).length, 5002);
+    assert.equal(storage.outbox_mine, undefined);
 });
 
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {

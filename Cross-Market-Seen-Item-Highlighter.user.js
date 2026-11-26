@@ -24,7 +24,9 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_getTab
 // @grant        GM_saveTab
+// @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
+// @connect      supabase.co
 // ==/UserScript==
 
 (function() {
@@ -69,6 +71,17 @@
     const BLINK_MIN_MS = 300;
     const BLINK_MAX_MS = 1000;
     const ALARM_EMOJIS = ['\u{1F534}', '\u{1F535}'];
+    const SYNC_URL_KEY = 'sync_url';
+    const SYNC_PUBLISHABLE_KEY_KEY = 'sync_publishable_key';
+    const SYNC_SESSION_KEY = 'sync_session';
+    const SYNC_LAST_OK_KEY = 'sync_last_ok_at';
+    const SYNC_LAST_ERROR_KEY = 'sync_last_error';
+    const SEND_DELAY_MS = 3000;
+    const SEND_MAX_DELAY_MS = 15000;
+    const SEND_RETRY_MS = 60000;
+    const REQUEST_TIMEOUT_MS = 30000;
+    const SESSION_MARGIN_SECONDS = 60;
+    const PUSH_CHUNK_SIZE = 5000;
 
     function isBuyeeSite() {
         return location.hostname === 'buyee.jp' || location.hostname.endsWith('.buyee.jp');
@@ -299,6 +312,11 @@
     let reloadTimeoutHandle = null;
     let reloadCountdownInterval = null;
     let ebayAutoReload = isEbaySearch() && GM_getValue(EBAY_AUTO_RELOAD_KEY, false) === true;
+    let sendTimerHandle = null;
+    let firstUnsentAt = 0;
+    let sendInFlight = false;
+    let sendAgain = false;
+    let lastSyncWarning = '';
     loadedStoreKeys.forEach(key => subscribe(key, false));
     startOwnOutbox();
 
@@ -347,6 +365,7 @@
             ownItems = readItems(GM_getValue(ownOutboxKey, null), nowMinute());
             subscribe(ownOutboxKey, false);
             flushPendingWrites();
+            scheduleSendAfterChange();
         });
     }
     function formatReloadCountdown(msRemaining) {
@@ -505,6 +524,7 @@
             writeRetryAt = 0;
             writeRetryDelay = 5000;
             lastWriteError = '';
+            scheduleSendAfterChange();
         } catch (error) {
             writeRetryAt = Date.now() + writeRetryDelay;
             writeRetryDelay = Math.min(writeRetryDelay * 2, 60000);
@@ -513,6 +533,178 @@
                 console.error(`[Cross-Market Seen Item Highlighter] Saving ${entries.length} seen items failed; will retry.`, error);
                 lastWriteError = errorKey;
             }
+        }
+    }
+
+    class SyncError extends Error {
+        constructor(message, retry = true) {
+            super(message);
+            this.retry = retry;
+        }
+    }
+
+    // Sync needs the project URL, the publishable key, and a session from signing in.
+    function syncSettings() {
+        const url = GM_getValue(SYNC_URL_KEY, '');
+        const key = GM_getValue(SYNC_PUBLISHABLE_KEY_KEY, '');
+        if (typeof url !== 'string' || !url || typeof key !== 'string' || !key) return null;
+        if (!isPlainObject(GM_getValue(SYNC_SESSION_KEY, null))) return null;
+        return { url: url.replace(/\/+$/, ''), key };
+    }
+
+    function supabaseRequest(settings, path, body, token) {
+        return new Promise((resolve, reject) => {
+            const headers = { 'Content-Type': 'application/json', apikey: settings.key };
+            if (token) headers.Authorization = `Bearer ${token}`;
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: settings.url + path,
+                headers,
+                data: JSON.stringify(body),
+                timeout: REQUEST_TIMEOUT_MS,
+                onload: response => {
+                    let parsed = null;
+                    try {
+                        parsed = response.responseText ? JSON.parse(response.responseText) : null;
+                    } catch (error) {
+                        parsed = null;
+                    }
+                    resolve({ status: response.status, body: parsed });
+                },
+                onerror: () => reject(new SyncError('Network error')),
+                ontimeout: () => reject(new SyncError('Request timed out'))
+            });
+        });
+    }
+
+    function isFreshSession(session) {
+        return isPlainObject(session) && typeof session.access_token === 'string'
+            && Number.isFinite(session.expires_at) && session.expires_at - SESSION_MARGIN_SECONDS > Date.now() / 1000;
+    }
+
+    // rejectedToken is a token the server just refused; the stored session is then refreshed even if it looks fresh.
+    async function accessToken(settings, rejectedToken) {
+        const stored = GM_getValue(SYNC_SESSION_KEY, null);
+        if (!isPlainObject(stored) || typeof stored.refresh_token !== 'string') throw new SyncError('Sign in again', false);
+        if (stored.access_token !== rejectedToken && isFreshSession(stored)) return stored.access_token;
+        const response = await supabaseRequest(settings, '/auth/v1/token?grant_type=refresh_token', { refresh_token: stored.refresh_token });
+        const session = response.body;
+        if (response.status === 200 && typeof session?.access_token === 'string' && typeof session.refresh_token === 'string') {
+            GM_setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
+            return session.access_token;
+        }
+        // Refresh tokens work once; another tab may have refreshed first.
+        const current = GM_getValue(SYNC_SESSION_KEY, null);
+        if (isPlainObject(current) && current.refresh_token !== stored.refresh_token && isFreshSession(current)) return current.access_token;
+        if (response.status === 400 || response.status === 401) throw new SyncError('Sign in again: the session could not be refreshed', false);
+        throw new SyncError(`Session refresh failed (HTTP ${response.status})`);
+    }
+
+    async function callRpc(settings, name, args) {
+        let token = await accessToken(settings, null);
+        let response = await supabaseRequest(settings, `/rest/v1/rpc/${name}`, args, token);
+        if (response.status === 401) {
+            token = await accessToken(settings, token);
+            response = await supabaseRequest(settings, `/rest/v1/rpc/${name}`, args, token);
+        }
+        if (response.status < 200 || response.status >= 300) {
+            const detail = typeof response.body?.message === 'string' ? `: ${response.body.message.slice(0, 100)}` : '';
+            throw new SyncError(`Server error (HTTP ${response.status})${detail}`, response.status >= 500 || response.status === 429);
+        }
+        return response.body;
+    }
+
+    // Encounters go in batches; marks go one by one without base, because this tab's click is its newest intent.
+    async function pushEntries(settings, entries, confirm) {
+        const encounters = entries.filter(([, entry]) => entry.m === undefined);
+        const marks = entries.filter(([, entry]) => entry.m !== undefined);
+        for (let start = 0; start < encounters.length; start += PUSH_CHUNK_SIZE) {
+            const chunk = encounters.slice(start, start + PUSH_CHUNK_SIZE);
+            await callRpc(settings, 'push_seen', { entries: Object.fromEntries(chunk.map(([key, entry]) => [key, entry.s])) });
+            confirm(chunk);
+        }
+        for (const [key, entry] of marks) {
+            await callRpc(settings, 'set_mark', { item_key: key, new_mark: markOf(entry) });
+            confirm([[key, entry]]);
+        }
+    }
+
+    // Entries changed since they were sent stay for the next send.
+    function removeConfirmedEntries(confirmed) {
+        const items = { ...ownItems };
+        let removed = false;
+        confirmed.forEach(([key, sent]) => {
+            const current = items[key];
+            if (current && current.s === sent.s && current.m === sent.m && current.mt === sent.mt) {
+                delete items[key];
+                removed = true;
+            }
+        });
+        if (!removed) return;
+        try {
+            if (Object.keys(items).length === 0) GM_deleteValue(ownOutboxKey);
+            else writeOutbox(ownOutboxKey, items);
+            ownItems = items;
+        } catch (error) {
+            console.error('[Cross-Market Seen Item Highlighter] Removing sent items from the outbox failed; they will be sent again.', error);
+        }
+    }
+
+    function armSendTimer(delay) {
+        if (sendTimerHandle) clearTimeout(sendTimerHandle);
+        sendTimerHandle = setTimeout(runScheduledSend, delay);
+    }
+
+    // Debounced: 3 s after the last change, but at most 15 s after the first unsent one.
+    function scheduleSendAfterChange() {
+        if (!syncSettings() || Object.keys(ownItems).length === 0) return;
+        const now = Date.now();
+        if (!firstUnsentAt) firstUnsentAt = now;
+        armSendTimer(Math.max(0, Math.min(SEND_DELAY_MS, firstUnsentAt + SEND_MAX_DELAY_MS - now)));
+    }
+
+    function runScheduledSend() {
+        sendTimerHandle = null;
+        sendOwnOutbox();
+    }
+
+    function recordSendFailure(error) {
+        const message = error instanceof SyncError ? error.message : `Unexpected error: ${error?.message || error}`;
+        GM_setValue(SYNC_LAST_ERROR_KEY, message);
+        if (message !== lastSyncWarning) {
+            console.warn(`[Cross-Market Seen Item Highlighter] Sending to the server failed: ${message}. The items stay in this tab's outbox.`);
+            lastSyncWarning = message;
+        }
+        if (error?.retry !== false && !sendTimerHandle) armSendTimer(SEND_RETRY_MS);
+    }
+
+    async function sendOwnOutbox() {
+        if (sendInFlight) {
+            sendAgain = true;
+            return;
+        }
+        const settings = syncSettings();
+        if (!settings || !ownOutboxKey) return;
+        flushPendingWrites();
+        const entries = Object.entries(ownItems);
+        if (entries.length === 0) return;
+        sendInFlight = true;
+        firstUnsentAt = 0;
+        let succeeded = false;
+        try {
+            await pushEntries(settings, entries, removeConfirmedEntries);
+            GM_setValue(SYNC_LAST_OK_KEY, Date.now());
+            if (GM_getValue(SYNC_LAST_ERROR_KEY, null) !== null) GM_deleteValue(SYNC_LAST_ERROR_KEY);
+            lastSyncWarning = '';
+            succeeded = true;
+        } catch (error) {
+            recordSendFailure(error);
+        } finally {
+            sendInFlight = false;
+        }
+        if (sendAgain) {
+            sendAgain = false;
+            if (succeeded) armSendTimer(0);
         }
     }
 
@@ -668,6 +860,7 @@
             ownItems = items;
             pendingWrites.clear();
             Object.keys(items).forEach(key => knownKeys.add(key));
+            scheduleSendAfterChange();
             return true;
         } catch (error) {
             console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);

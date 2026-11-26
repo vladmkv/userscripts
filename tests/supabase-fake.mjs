@@ -48,6 +48,7 @@ export async function createFakeSupabase({ now = Date.now } = {}) {
         db,
         offline: false,
         loseResponses: false,
+        timeoutResponses: false,
         requests: [],
         errors: []
     };
@@ -121,7 +122,7 @@ export async function createFakeSupabase({ now = Date.now } = {}) {
         const rpcName = /^\/rest\/v1\/rpc\/(\w+)$/.exec(url.pathname)?.[1];
         const grant = url.pathname === '/auth/v1/token' ? url.searchParams.get('grant_type') : undefined;
         if (!rpcName && !grant) return respond(404, { message: 'not found' });
-        const log = { name: rpcName || `auth:${grant}`, args: body, status: 200 };
+        const log = { name: rpcName || `auth:${grant}`, args: body, status: 200, timeout: details.timeout };
         server.requests.push(log);
         if (headers.apikey !== server.key) {
             log.status = 401;
@@ -136,6 +137,7 @@ export async function createFakeSupabase({ now = Date.now } = {}) {
             if (server.offline) return details.onerror?.({ error: 'offline' });
             const response = await handle(details);
             if (server.loseResponses) return details.onerror?.({ error: 'response lost' });
+            if (server.timeoutResponses) return details.ontimeout?.({});
             return details.onload?.(response);
         })().catch(error => { server.errors.push(error); });
         inflight.add(pending);
