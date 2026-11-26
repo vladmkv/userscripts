@@ -107,7 +107,9 @@ export async function createFakeSupabase({ now = Date.now } = {}) {
                 await tx.query(`select set_config('request.jwt.claim.sub', $1, true)`, [caller.sub]);
                 return tx.query(call, params);
             });
-            return respond(200, result.rows[0].result);
+            const row = result.rows[0].result;
+            if (name === 'pull' && server.dbBytes !== undefined) row.db_bytes = server.dbBytes;
+            return respond(200, row);
         } catch (error) {
             const code = error.code === '42501' ? (caller.role === 'anon' ? 401 : 403) : error.code === '42883' ? 404 : 400;
             log.status = code;

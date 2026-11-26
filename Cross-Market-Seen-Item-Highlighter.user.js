@@ -87,6 +87,10 @@
     const ORPHAN_CHECK_MS = 60000;
     const SEND_REQUEST_KEY = 'send_request';
     const UNSENT_COUNT_MAX_AGE_MS = 5000;
+    const SYNC_EMAIL_KEY = 'sync_email';
+    const SYNC_PAUSED_KEY = 'sync_paused';
+    const SYNC_URL_PATTERN = /^https:\/\/[a-z0-9-]+\.supabase\.co$/;
+    const DATABASE_WARNING_BYTES = 400 * 1024 * 1024;
 
     function isBuyeeSite() {
         return location.hostname === 'buyee.jp' || location.hostname.endsWith('.buyee.jp');
@@ -334,6 +338,7 @@
     let leavingByScript = false;
     let unsentCount = 0;
     let unsentCountAt = 0;
+    let databaseBytes = 0;
     loadedStoreKeys.forEach(key => subscribe(key, false));
     startOwnOutbox();
 
@@ -589,7 +594,7 @@
                     } catch (error) {
                         parsed = null;
                     }
-                    resolve({ status: response.status, body: parsed });
+                    resolve({ status: response.status, body: parsed, headers: response.responseHeaders || '' });
                 },
                 onerror: () => reject(new SyncError('Network error')),
                 ontimeout: () => reject(new SyncError('Request timed out'))
@@ -620,9 +625,21 @@
         throw new SyncError(`Session refresh failed (HTTP ${response.status})`);
     }
 
+    // A server clock more than 10 minutes away from this one pauses sending until a pull at load is within tolerance again.
+    function checkServerClock(headers) {
+        const serverTime = Date.parse(/^date:\s*(.+?)\s*$/im.exec(headers)?.[1] ?? '');
+        if (!Number.isFinite(serverTime)) return;
+        const offsetMinutes = Math.round((Date.now() - serverTime) / MINUTE_MS);
+        if (Math.abs(offsetMinutes) <= CLOCK_TOLERANCE_MINUTES) return;
+        const message = `Clock is off by ${Math.abs(offsetMinutes)} minutes. Sync paused`;
+        GM_setValue(SYNC_PAUSED_KEY, message);
+        throw new SyncError(message, false);
+    }
+
     async function callRpc(settings, name, args) {
         let token = await accessToken(settings, null);
         let response = await supabaseRequest(settings, `/rest/v1/rpc/${name}`, args, token);
+        checkServerClock(response.headers);
         if (response.status === 401) {
             token = await accessToken(settings, token);
             response = await supabaseRequest(settings, `/rest/v1/rpc/${name}`, args, token);
@@ -769,7 +786,9 @@
                 items[key] = normalizeEntry(row, now);
             });
             writeCache(items, result.cursor);
+            databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
             applyPulledRows(result.items);
+            GM_deleteValue(SYNC_PAUSED_KEY);
             if (String(GM_getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) GM_deleteValue(SYNC_LAST_ERROR_KEY);
         } catch (error) {
             recordSyncError(`Pull failed: ${describeSyncError(error)}`);
@@ -782,7 +801,7 @@
             return;
         }
         const settings = syncSettings();
-        if (!settings || !ownOutboxKey) return;
+        if (!settings || !ownOutboxKey || GM_getValue(SYNC_PAUSED_KEY, '')) return;
         flushPendingWrites();
         const entries = Object.entries(ownItems);
         if (entries.length === 0) return;
@@ -822,7 +841,7 @@
     // A closed tab's outbox is sent by whichever tab finds it, then deleted unless its owner wrote it again meanwhile.
     async function sendClosedOutbox(storeKey) {
         const settings = syncSettings();
-        if (!settings || adoptingKeys.has(storeKey)) return;
+        if (!settings || adoptingKeys.has(storeKey) || GM_getValue(SYNC_PAUSED_KEY, '')) return;
         const stored = GM_getValue(storeKey, null);
         const entries = Object.entries(readItems(stored, nowMinute()));
         if (entries.length === 0) {
@@ -1150,6 +1169,78 @@
         return button;
     }
 
+    function createSetupInput(name, placeholder, type, value) {
+        const input = document.createElement('input');
+        input.type = type;
+        input.value = value;
+        input.setAttribute('data-action', `setup-${name}`);
+        input.setAttribute('placeholder', placeholder);
+        input.setAttribute('autocomplete', 'off');
+        return input;
+    }
+
+    function showSetupMessage(text) {
+        if (panelElements) panelElements.setupMessage.textContent = text;
+    }
+
+    function startSyncAfterSetup() {
+        pullAtLoad();
+        scheduleSendAfterChange();
+        adoptClosedOutboxes(false);
+    }
+
+    // The password is used once for the sign-in request and then forgotten; only the session is stored.
+    async function signIn() {
+        const inputs = panelElements.setupInputs;
+        const url = inputs.url.value.trim().replace(/\/+$/, '');
+        const key = inputs.key.value.trim();
+        const email = inputs.email.value.trim();
+        const password = inputs.password.value;
+        if (!SYNC_URL_PATTERN.test(url) || !key || !email || !password) {
+            showSetupMessage('Enter the project URL (https://<project>.supabase.co), the publishable key, the email and the password.');
+            return;
+        }
+        showSetupMessage('Signing in...');
+        try {
+            const response = await supabaseRequest({ url, key }, '/auth/v1/token?grant_type=password', { email, password });
+            const session = response.body;
+            if (response.status !== 200 || typeof session?.access_token !== 'string' || typeof session.refresh_token !== 'string') {
+                throw new SyncError(session?.error_description || session?.msg || `HTTP ${response.status}`, false);
+            }
+            GM_setValue(SYNC_URL_KEY, url);
+            GM_setValue(SYNC_PUBLISHABLE_KEY_KEY, key);
+            GM_setValue(SYNC_EMAIL_KEY, email);
+            GM_setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
+            GM_deleteValue(SYNC_LAST_ERROR_KEY);
+            GM_deleteValue(SYNC_PAUSED_KEY);
+            inputs.password.value = '';
+            showSetupMessage('Signed in.');
+            startSyncAfterSetup();
+        } catch (error) {
+            showSetupMessage(`Sign-in failed: ${describeSyncError(error)}`);
+        }
+        updatePanel();
+    }
+
+    function signOut() {
+        GM_deleteValue(SYNC_SESSION_KEY);
+        GM_deleteValue(SYNC_LAST_ERROR_KEY);
+        GM_deleteValue(SYNC_PAUSED_KEY);
+        if (sendTimerHandle) clearTimeout(sendTimerHandle);
+        sendTimerHandle = null;
+        showSetupMessage('Signed out.');
+        updatePanel();
+    }
+
+    function syncSummaryText() {
+        if (!syncSettings()) return { text: 'Sync - not set up', className: '' };
+        if (GM_getValue(SYNC_LAST_ERROR_KEY, '')) return { text: 'Sync - failed', className: 'pending' };
+        const lastOk = GM_getValue(SYNC_LAST_OK_KEY, 0);
+        if (!lastOk) return { text: 'Sync - ready', className: '' };
+        const time = new Date(lastOk);
+        return { text: `Sync - last ${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`, className: '' };
+    }
+
     function ensurePanel() {
         if (panelElements || !document.body) return;
         const host = document.createElement('div');
@@ -1170,6 +1261,7 @@
             summary:hover { background: #e5f3e8; }
             summary:focus-visible { outline: 2px solid #14652c; outline-offset: 2px; }
             .data-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+            input { box-sizing: border-box; width: 100%; min-height: 28px; padding: 4px 6px; border: 1px solid #777; border-radius: 3px; font: inherit; }
         `;
         const panel = document.createElement('section');
         panel.setAttribute('aria-label', 'Seen item registry');
@@ -1191,18 +1283,49 @@
         const move = createButton('Move panel right', 'move-panel', movePanel);
         const dataMenu = document.createElement('details');
         const dataSummary = document.createElement('summary');
-        dataSummary.textContent = 'Manage data';
+        dataSummary.textContent = 'Locally';
         const dataActions = document.createElement('div');
         dataActions.className = 'data-actions';
         dataActions.append(backup, restore, merge);
         dataMenu.append(dataSummary, dataActions);
-        panel.append(total, hidden, pending, countdown, hideWarning, syncStatus, sendAllButton, toggle);
+        const dbWarning = document.createElement('p');
+        dbWarning.className = 'pending';
+        dbWarning.hidden = true;
+        const syncMenu = document.createElement('details');
+        const syncSummary = document.createElement('summary');
+        syncSummary.textContent = 'Sync - not set up';
+        const signedIn = document.createElement('p');
+        const setupMenu = document.createElement('details');
+        const setupSummary = document.createElement('summary');
+        setupSummary.textContent = 'Setup';
+        const setupInputs = {
+            url: createSetupInput('url', 'Project URL', 'text', GM_getValue(SYNC_URL_KEY, '')),
+            key: createSetupInput('key', 'Publishable key', 'text', GM_getValue(SYNC_PUBLISHABLE_KEY_KEY, '')),
+            email: createSetupInput('email', 'Email', 'text', GM_getValue(SYNC_EMAIL_KEY, '')),
+            password: createSetupInput('password', 'Password', 'password', '')
+        };
+        const signInButton = createButton('Sign in', 'sign-in', signIn);
+        const signOutButton = createButton('Sign out', 'sign-out', signOut);
+        const setupMessage = document.createElement('p');
+        setupMessage.setAttribute('data-action', 'setup-message');
+        const setupActions = document.createElement('div');
+        setupActions.className = 'data-actions';
+        setupActions.append(...Object.values(setupInputs), signInButton, signOutButton, setupMessage);
+        setupMenu.append(setupSummary, setupActions);
+        const syncActions = document.createElement('div');
+        syncActions.className = 'data-actions';
+        syncActions.append(signedIn, setupMenu);
+        syncMenu.append(syncSummary, syncActions);
+        panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
-        panel.append(dataMenu, move);
+        panel.append(syncMenu, dataMenu, move);
         root.append(style, panel);
         document.body.append(host);
-        panelElements = { host, total, hidden, pending, countdown, hideWarning, syncStatus, sendAllButton, toggle, reloadToggle, move };
+        panelElements = {
+            host, total, hidden, pending, countdown, hideWarning, dbWarning, syncStatus, sendAllButton, toggle, reloadToggle, move,
+            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage
+        };
         applyPanelSide();
         updateReloadCountdown();
     }
@@ -1223,6 +1346,15 @@
             panelElements.syncStatus.textContent = status.text;
             panelElements.syncStatus.className = status.className;
         }
+        panelElements.dbWarning.hidden = databaseBytes <= DATABASE_WARNING_BYTES;
+        panelElements.dbWarning.textContent = 'Database over 400 MB of 500 MB';
+        const summary = syncSummaryText();
+        panelElements.syncSummary.textContent = summary.text;
+        panelElements.syncSummary.className = summary.className;
+        panelElements.signedIn.hidden = !status;
+        panelElements.signedIn.textContent = `Signed in as ${GM_getValue(SYNC_EMAIL_KEY, '')}`;
+        panelElements.signInButton.hidden = Boolean(status);
+        panelElements.signOutButton.hidden = !status;
         panelElements.toggle.textContent = showHidden ? 'Hide seen items' : 'Show hidden items';
         panelElements.toggle.setAttribute('aria-pressed', String(showHidden));
         if (panelElements.reloadToggle) {

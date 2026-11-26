@@ -961,6 +961,120 @@ test('send all: while the server is unreachable nothing is lost and the status s
     assert.match(syncStatus(tab), /^Sync: 2 not sent - /);
 });
 
+const setupField = (tab, name) => findByAction(tab.body, `setup-${name}`);
+function fillSetup(tab, server, values = {}) {
+    const all = { url: server.url, key: server.key, email: server.email, password: server.password, ...values };
+    Object.entries(all).forEach(([name, value]) => { setupField(tab, name).value = value; });
+}
+const syncSummary = tab => {
+    const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
+    return section.children.find(node => node.tag === 'details' && node.children[0].textContent.startsWith('Sync -')).children[0];
+};
+const setupMessage = tab => findByAction(tab.body, 'setup-message').textContent;
+
+test('setup: signing in stores the settings and session, clears the password, and starts syncing', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/other': minuteNow() - 60 });
+    const storage = migrated();
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server });
+    assert.equal(syncSummary(tab).textContent, 'Sync - not set up');
+    assert.equal(syncStatus(tab), undefined);
+    fillSetup(tab, server, { url: `${server.url}/` });
+    await findByAction(tab.body, 'sign-in').listeners.click();
+    await server.idle();
+    assert.equal(storage.sync_url, server.url);
+    assert.equal(storage.sync_publishable_key, server.key);
+    assert.equal(storage.sync_email, server.email);
+    assert.ok(storage.sync_session.access_token && storage.sync_session.refresh_token);
+    assert.equal(setupField(tab, 'password').value, '', 'the password is not kept');
+    assert.deepEqual(Object.values(storage).filter(value => value === server.password), []);
+    assert.deepEqual(Object.keys(storage.cache.items), ['/other'], 'the first pull ran');
+    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS, 'entries waiting in the outbox are scheduled');
+    tab.tick();
+    assert.match(syncSummary(tab).textContent, /^Sync - /);
+    assert.equal(findByAction(tab.body, 'sign-out').hidden, false);
+    assert.equal(findByAction(tab.body, 'sign-in').hidden, true);
+});
+
+test('setup: a wrong password or an incomplete form shows the reason and stores nothing', async t => {
+    const server = await newServer(t);
+    const storage = migrated();
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    fillSetup(tab, server, { password: 'wrong' });
+    await findByAction(tab.body, 'sign-in').listeners.click();
+    assert.match(setupMessage(tab), /Invalid login credentials/);
+    assert.equal(storage.sync_session, undefined);
+    assert.equal(storage.sync_url, undefined);
+    fillSetup(tab, server, { url: 'http://example.com', password: server.password });
+    await findByAction(tab.body, 'sign-in').listeners.click();
+    assert.match(setupMessage(tab), /project URL/);
+    assert.equal(server.requests.filter(request => request.name === 'auth:password').length, 1, 'a bad URL sends nothing');
+});
+
+test('setup: the form is prefilled after a reload and signing out keeps URL, key and email but drops the session', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { sync_email: server.email });
+    const tab = await syncScan(server, storage);
+    assert.equal(setupField(tab, 'url').value, server.url);
+    assert.equal(setupField(tab, 'key').value, server.key);
+    assert.equal(setupField(tab, 'email').value, server.email);
+    assert.equal(setupField(tab, 'password').value, '');
+    findByAction(tab.body, 'sign-out').listeners.click();
+    assert.equal(storage.sync_session, undefined);
+    assert.equal(storage.sync_url, server.url);
+    assert.equal(storage.sync_email, server.email);
+    assert.ok(ownOutbox(tab).items['/m42470092884'], 'unsent entries stay');
+    tab.tick();
+    assert.equal(syncStatus(tab), undefined);
+    assert.equal(syncSummary(tab).textContent, 'Sync - not set up');
+});
+
+test('panel: the Sync group title shows the last send time or a failure, and Manage data is now Locally', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage);
+    await sendNow(tab, server);
+    assert.match(syncSummary(tab).textContent, /^Sync - last \d\d:\d\d$/);
+    server.offline = true;
+    clickEye(tab);
+    await sendNow(tab, server);
+    assert.equal(syncSummary(tab).textContent, 'Sync - failed');
+    const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
+    const titles = section.children.filter(node => node.tag === 'details').map(node => node.children[0].textContent);
+    assert.deepEqual(titles, ['Sync - failed', 'Locally']);
+});
+
+test('clock check: a server clock more than 10 minutes off stops sending until a pull at load succeeds again', async t => {
+    const clock = { offsetMs: 20 * 60000 };
+    const server = await newServer(t, { now: () => Date.now() + clock.offsetMs });
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage);
+    assert.match(storage.sync_last_error, /^Pull failed: Clock is off by 20 minutes/);
+    await sendNow(tab, server);
+    assert.equal(server.requests.length, 0, 'sending is paused without a request');
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.equal(sendTimers(tab).length, 1, 'no retry is scheduled');
+    clock.offsetMs = 5 * 60000;
+    const reloaded = await syncScan(server, storage, { tab: tab.tab() });
+    assert.equal(storage.sync_last_error, undefined, 'a pull within 10 minutes clears the pause');
+    await sendNow(reloaded, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
+test('database size: the panel warns above 400 MB', async t => {
+    const server = await newServer(t);
+    server.dbBytes = 450 * 1024 * 1024;
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, syncStorage(server), false, { browser: fakeBrowser(), server });
+    await server.idle();
+    tab.tick();
+    assert.ok(panelText(tab.body).includes('Database over 400 MB of 500 MB'));
+    server.dbBytes = 50 * 1024 * 1024;
+    const small = scan(neokyoUrl, neokyoItem('m1'), false, false, tab.storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    small.tick();
+    assert.ok(!panelText(small.body).includes('Database over 400 MB of 500 MB'));
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
@@ -1609,10 +1723,10 @@ test('a failed put-back offers the previous data as a download', async () => {
 test('data management buttons are grouped in a collapsed submenu', () => {
     const { result } = restoreFrom({}, []);
     const section = result.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
-    const menu = section.children.find(node => node.tag === 'details');
+    const menu = section.children.find(node => node.tag === 'details' && node.children[0].textContent === 'Locally');
     assert.equal(menu.open, undefined);
     assert.equal(menu.children[0].tag, 'summary');
-    assert.equal(menu.children[0].textContent, 'Manage data');
+    assert.equal(menu.children[0].textContent, 'Locally');
     assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge']);
     assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['send-all', 'toggle-hidden', 'move-panel']);
 });
