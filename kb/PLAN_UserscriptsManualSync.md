@@ -74,6 +74,11 @@ in the sections named in the last column.
 | D45 | 11-26 | Repo gets a `package.json` with PGlite as a development dependency; tests run with `npm test`. | Database and simulation tests live with the code. | Test-First Rule |
 | D46 | 11-26 | Keep the leave prompt while unsent entries exist: Chrome showed it on tab close, window close, reload, and navigation (C4). | Checked by the user. | Multi-tab rules |
 | D47 | 11-26 | Send on hide: a tab sends its own outbox immediately when it becomes hidden (`visibilitychange`), plus 3 s after its last change (at most 15 s), plus a second try in `beforeunload`; no `pagehide` send. | C5: `pagehide` requests never arrived, hide and `beforeunload` requests did; C6: hidden timers slow to once a minute. | Multi-tab rules |
+| D48 | 11-26 | "Send all" button and browser-wide sync status. The status line is highlighted while any outbox in this browser has entries ("N not sent", amber; red when offline or failing) and shows "All sent HH:MM" (green) when every outbox is empty and the last send succeeded. "Send all": this tab sends its own outbox, adopts closed tabs' outboxes at once (no age wait), and writes a `send_request` key; every open tab, hidden ones included, gets it through `GM_addValueChangeListener` (C1: within milliseconds) and sends its own outbox. Each tab still writes only its own outbox. | User wants to push everything before closing the browser; a full browser close does not reliably send (C5). | Panel and Card UI |
+| D49 | 11-26 | Assume nothing is sent when a whole window or the browser closes. Close-time sends (`beforeunload`) stay as a best effort only; correctness and the user's safety rely on the outbox kept in storage, the leave prompt (D46), and "Send all" (D48). | User decision; C5 did not distinguish tab close from window close. | Multi-tab rules |
+| D50 | 11-26 | F1 fix: `sync_item.mark_changed` (raised only by mark changes) is what `base` is compared with; a tab's own mark sends carry no `base`, only resends of adopted (closed-tab) outboxes do. | Scrolling must not block clicks; a tab's own click is the newest intent. | Per-record Sync Design |
+| D51 | 11-26 | Sync code lives inside the highlighter script; the client harness runs one script instance per simulated tab (vm, shared fake GM storage, fake `GM_getTabs`, fake `GM_xmlhttpRequest` answered by PGlite). | Existing precedent: tests run the whole script in vm; one published file. | Test-First Rule |
+| D52 | 11-26 | O6: local storage is only `cache` plus one outbox per tab; no reachable server (not set up, offline, paused) is the same offline path: entries stay in outboxes until confirmed or purged. The legacy registry is copied once into `outbox_migrated` (all IDs at the migration time, D3) and sent like any closed-tab outbox; `buyee_item_registry` is kept untouched for downgrade. Without a server, a tab moves closed tabs' outbox entries into its own outbox and deletes their key. | One code path; no shared multi-writer registry. | Multi-tab rules |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
@@ -81,6 +86,10 @@ Open:
 - None. O1 (rotation in `sync_write`) and O2 (database review) decided 2026-11-18: D25, D26.
 - None. O3 (limits) decided 2026-11-18: D27-D31.
 - None. O4 (sync design) decided 2026-11-24: per-record (D42).
+- Decided: O6 (D52). Was: O6 (found 2026-11-26 before starting task 2): task 2 still describes one shared local registry
+  `{seen, marks}` saved by every tab, but D43/D47 replaced it with `cache` plus per-tab outboxes. Open: where
+  data lives without a reachable server (not set up, offline, paused), and how the 35,000 legacy IDs move
+  over. Task 2 is to be rewritten once decided.
 - O5: Multi-tab design without races (Per-record Sync Design, "Multi-tab rules", proposed 2026-11-24).
 
 ## Verified State (2026-11-17)
@@ -650,7 +659,8 @@ covers races exhaustively for that scenario.
 | S2 tabs, one browser | encounter in A, B loads and shows it; mark in A, B (loaded earlier) marks the same item; close A within 3 s with `pagehide` failing, B adopts; close all tabs with unsent entries, reopen browser sends them; storage delay between tabs; two tabs adopt the same orphan |
 | S3 two browsers, one PC | A marks, B loads and shows it; both mark the same item concurrently (either result, both browsers agree after reload) |
 | S4 two PCs | PC1 closes with unsent entries, PC2 does not see them, status on PC1 says "not sent"; PC1 offline for 2 days then sends; mark on PC1, unmark on PC2, re-mark on PC1 in sequence; a stale orphan sent days later does not undo a newer change |
-| S5 server | server reset (cursor goes backwards) stops and asks; project paused for a day; purge at 7 and 180 days with pending outbox entries (P11) |
+| S5 server | server reset (cursor goes backwards) stops and asks; project paused for a day; purge at 7 and 180 days with pending outbox entries (P11); server errors (5xx) as opposed to network loss; a batch where the push succeeds and a mark fails; an outage of several days during which items reach their purge age; session token expiring during an outage |
+| S6 send all | "Send all" with entries in several open tabs (hidden ones included) and in a closed tab's outbox: all reach the server, every outbox empties, status turns "All sent"; same while offline: status stays "not sent", nothing lost |
 
 How the random simulation finds bugs: it has no expected output per run. It checks properties that
 must hold after any history (I5, Q1-Q4). A broken property is a bug, reported with seed, time, and
@@ -1066,16 +1076,18 @@ token, and network-error cases.
 1. [DONE] Confirm decisions with the user. Outcome (2026-11-17): option B (Supabase); purge after 7
    days; migration with today's timestamp approved, including the day-7 mass purge; add a manual
    hide-forever mark. Supabase project not yet created.
-2. [TODO] **high** New registry shape (test first): `seen` with minute timestamps and a `marks` map
-   (D5), validation that turns legacy `"hide"` values and a flat legacy registry into `seen` with now,
-   gives marks without `seen` an entry, and keeps unknown mark values (D38); "key present" membership;
-   encounter refresh once per page visit; `seen` max merge in flush/Merge/Restore; purge (7 days, 180
-   for `hide`, marks dropped with their keys); `MAX_TRACKED_ITEMS` pruning oldest first. Tests: legacy
-   conversion persisted, exact 7-day and 180-day boundaries, future and pre-2020 values, `show` mark
-   dropped at 7 days, unknown mark value kept, one refresh per visit, ID over 100 characters refused
-   (D28), `<market>/<id>` keys and legacy `x123` -> `/x123` (D32), warning above 20,000 `hide` marks
-   (D29). Update tests that assert `'hide'` values.
-3. [TODO] **high** Crossed-eye card button, pending changes, and panel layout (test first, D10, D33-D35,
+2. [TODO] **high** Local storage model (D52), test first, one commit per step:
+   2.1 [DONE 2026-11-26] ID length cap (D28): IDs over 100 characters are refused when recorded,
+       treated as invalid on import and in the stored-ID check (Fix invalid IDs), including legacy IDs
+       whose fixed form is too long. Tests: 2 new. Key helpers moved to 2.2, where they are first used.
+   2.2 Key format `<market>/<id>` (empty market for now, D32) and outbox per tab (`GM_getTab` id): every encounter written at once as `{ key, s }` (minutes, D6);
+       view at load = `cache` plus all outboxes; purge entries older than 7 days (180 for `hide`).
+       Includes the structural save check (R3) and migrating helpers that assume the flat registry (R7).
+   2.3 Migration: legacy `buyee_item_registry` copied once into `outbox_migrated` at migration time
+       (D3); old key kept; done-flag key.
+   2.4 Without a server: closed tabs' outbox entries moved into the own outbox, their key deleted.
+   2.5 Existing highlighter tests moved to the new keys; page behaviour unchanged (hide at load,
+       frame this visit, title alarm, auto-reload waits for unsaved items).3. [TODO] **high** Crossed-eye card button, pending changes, and panel layout (test first, D10, D33-D35,
    Panel and Card UI): click sets `marks[key] = "hide"`, hides the card at once, and overwrites the
    pending entry; Show hidden items shows marked cards in brown; clicking a brown card records pending
    `none`. Pending writes reread and merge first. Panel regrouped into Sync and Locally groups. `show`
