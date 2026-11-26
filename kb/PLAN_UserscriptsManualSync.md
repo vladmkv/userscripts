@@ -45,10 +45,9 @@ line), D49 (nothing is sent on window close), D46 (leave prompt), D50 (own sends
 resends of adopted closed-tab outboxes do), D51 (sync code inside the highlighter, harness runs one
 script instance per simulated tab), D52/D53 (local storage model). User does not want publishing yet.
 
-Open questions: none blocking. O7 decided as D54 (purge by active days, derived from stored seen times); implementation is task 12a, not started. Known simulation notes F5, F6 (plan "Simulation") are unanalysed.
+Open questions: none blocking. O7 decided as D54 (purge by active days, derived from stored seen times); implementation is task 12a, postponed on 2026-11-26 (the calendar purge of 7/180 days stays until then). Known simulation notes F5, F6 (plan "Simulation") are unanalysed.
 
 Next steps, each test first, one local commit each:
-0. Task 12a (D54): purge by active days, test first, in the script and in `supabase/schema.sql`.
 1. Client harness: extend `fakeGm` in `tests/userscripts.test.cjs` with `GM_getTabs`, an async fake
    `GM_xmlhttpRequest` answered by `supabase/schema.sql` in PGlite (reuse the emulation in
    `tests/sql.test.mjs`), and several script instances sharing one storage. Check: a smoke scenario
@@ -71,8 +70,8 @@ only; PowerShell: `R` is an alias (do not name helper functions `R`), .NET file 
 paths; `npm test` output contains the "i" info symbol, filter with `'^\S+ (tests|pass|fail) \d+'`.
 
 First message for the new chat: "Continue the seen-item sync: read the Handoff in
-.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then start step 0 (task 12a, purge by active
-days, D54), test first, local commits only."
+.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then start step 1 (client harness), test
+first, local commits only. Task 12a (purge by active days, D54) is postponed."
 ## Decisions
 
 Current decisions only; the Devlog keeps the dated history, including superseded choices. Details are
@@ -1178,11 +1177,12 @@ token, and network-error cases.
 11. [TODO] **low** Update README (Supabase setup steps: sign-up, project, SQL, user, script setup;
     day-7 mass purge; deletions and removed hide-forever marks do not sync; report bad data quickly)
     and bump the highlighter version; then ask about commit and push.
-12a. [TODO] **high** Purge by active days (D54), test first: script `isExpired`/`readAllItems`/
+12a. [TODO] **future** (postponed 2026-11-26 by the user; no longer a prerequisite of task 7; the
+    calendar purge of 7/180 days stays in the script and in `sync_purge` until this is done) Purge by
+    active days (D54), test first: script `isExpired`/`readAllItems`/
     `limitItems`/import (cutoff from all stored entries), and `sync_purge` in `supabase/schema.sql`
     (7th / 180th most recent distinct seen day per user). Tests: a 3-week pause keeps items; 7 active
-    days without the item forget it; hide marks after 180 active days. Do before task 7 (first step of
-    the next chat, before the client harness).
+    days without the item forget it; hide marks after 180 active days.
 12. [TODO] **future** Automatic sync: page load, every 5 minutes on search pages, after new saves (at
     most once a minute), with the shared `sync_last_at` key so tabs do not sync within 1 minute of each
     other.
