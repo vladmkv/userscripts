@@ -1075,6 +1075,42 @@ test('database size: the panel warns above 400 MB', async t => {
     assert.ok(!panelText(small.body).includes('Database over 400 MB of 500 MB'));
 });
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const backupReminder = tab => panelText(tab.body).find(text => text.startsWith('Last backup:'));
+
+test('backup reminder: nothing within a day, then the age and a Back up now button until a download is made', async () => {
+    const clock = { ms: Date.now() };
+    const storage = migrated({ last_backup_download_at: clock.ms - DAY_MS / 2, outbox_old: outbox({ '/m1': { s: minuteNow() } }) });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, storage, false, { now: () => clock.ms });
+    assert.equal(backupReminder(tab), undefined);
+    assert.equal(findByAction(tab.body, 'backup-now').hidden, true);
+    clock.ms += DAY_MS * 2;
+    tab.tick();
+    assert.equal(backupReminder(tab), 'Last backup: 2 days ago');
+    assert.equal(findByAction(tab.body, 'backup-now').hidden, false);
+    findByAction(tab.body, 'backup-now').listeners.click();
+    assert.equal(tab.blobs.length, 1);
+    assert.equal(storage.last_backup_download_at, clock.ms);
+    assert.equal(backupReminder(tab), undefined);
+    assert.equal(findByAction(tab.body, 'backup-now').hidden, true);
+});
+
+test('backup reminder: never backed up shows "never" only when items are stored', () => {
+    const withItems = scan(neokyoUrl, neokyoItem('m1'), false, false, migrated({ outbox_old: outbox({ '/m2': { s: minuteNow() } }) }));
+    assert.equal(backupReminder(withItems), 'Last backup: never');
+    const empty = scan(neokyoUrl, neokyoItem('m1'), false, false, migrated());
+    assert.equal(backupReminder(empty), undefined);
+});
+
+test('backup reminder: a backup made from the Locally group counts too', () => {
+    const storage = migrated({ outbox_old: outbox({ '/m2': { s: minuteNow() } }) });
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage);
+    findByAction(tab.body, 'backup').listeners.click();
+    tab.tick();
+    assert.equal(backupReminder(tab), undefined);
+    assert.ok(storage.last_backup_download_at > 0);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
@@ -1728,7 +1764,7 @@ test('data management buttons are grouped in a collapsed submenu', () => {
     assert.equal(menu.children[0].tag, 'summary');
     assert.equal(menu.children[0].textContent, 'Locally');
     assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge']);
-    assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['send-all', 'toggle-hidden', 'move-panel']);
+    assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['backup-now', 'send-all', 'toggle-hidden', 'move-panel']);
 });
 
 test('invalid item IDs are not recorded', () => {

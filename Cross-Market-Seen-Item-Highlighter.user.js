@@ -91,6 +91,8 @@
     const SYNC_PAUSED_KEY = 'sync_paused';
     const SYNC_URL_PATTERN = /^https:\/\/[a-z0-9-]+\.supabase\.co$/;
     const DATABASE_WARNING_BYTES = 400 * 1024 * 1024;
+    const LAST_BACKUP_KEY = 'last_backup_download_at';
+    const BACKUP_REMINDER_MS = 24 * 60 * 60 * 1000;
 
     function isBuyeeSite() {
         return location.hostname === 'buyee.jp' || location.hostname.endsWith('.buyee.jp');
@@ -968,6 +970,18 @@
         anchor.click();
         anchor.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+        GM_setValue(LAST_BACKUP_KEY, Date.now());
+        updatePanel();
+    }
+
+    // Empty when the last download is under a day old or nothing is stored yet.
+    function backupReminderText() {
+        if (knownKeys.size === 0) return '';
+        const lastBackup = GM_getValue(LAST_BACKUP_KEY, 0);
+        if (!lastBackup) return 'Last backup: never';
+        const days = Math.floor((Date.now() - lastBackup) / BACKUP_REMINDER_MS);
+        if (days < 1) return '';
+        return `Last backup: ${days} ${days === 1 ? 'day' : 'days'} ago`;
     }
 
     function describeInvalidEntry(id, value) {
@@ -1291,6 +1305,11 @@
         const dbWarning = document.createElement('p');
         dbWarning.className = 'pending';
         dbWarning.hidden = true;
+        const backupReminder = document.createElement('p');
+        backupReminder.className = 'pending';
+        backupReminder.hidden = true;
+        const backupNow = createButton('Back up now', 'backup-now', downloadBackup);
+        backupNow.hidden = true;
         const syncMenu = document.createElement('details');
         const syncSummary = document.createElement('summary');
         syncSummary.textContent = 'Sync - not set up';
@@ -1316,14 +1335,14 @@
         syncActions.className = 'data-actions';
         syncActions.append(signedIn, setupMenu);
         syncMenu.append(syncSummary, syncActions);
-        panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, syncStatus, sendAllButton, toggle);
+        panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
         panel.append(syncMenu, dataMenu, move);
         root.append(style, panel);
         document.body.append(host);
         panelElements = {
-            host, total, hidden, pending, countdown, hideWarning, dbWarning, syncStatus, sendAllButton, toggle, reloadToggle, move,
+            host, total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle, reloadToggle, move,
             syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage
         };
         applyPanelSide();
@@ -1348,6 +1367,10 @@
         }
         panelElements.dbWarning.hidden = databaseBytes <= DATABASE_WARNING_BYTES;
         panelElements.dbWarning.textContent = 'Database over 400 MB of 500 MB';
+        const reminder = backupReminderText();
+        panelElements.backupReminder.hidden = !reminder;
+        panelElements.backupReminder.textContent = reminder;
+        panelElements.backupNow.hidden = !reminder;
         const summary = syncSummaryText();
         panelElements.syncSummary.textContent = summary.text;
         panelElements.syncSummary.className = summary.className;
