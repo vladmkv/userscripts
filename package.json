@@ -1,0 +1,11 @@
+{
+  "name": "userscripts",
+  "private": true,
+  "description": "Tampermonkey userscripts and their offline tests",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.16"
+  }
+}

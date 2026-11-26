@@ -309,16 +309,21 @@ retain the console snapshots for comparison.
 
 ## Local Checks
 
-Use a current Node.js release; no package installation is needed:
+Use a current Node.js release. Install the test dependency once
+(PGlite, an in-process Postgres used by the database tests), then run all suites:
 
 ```powershell
-node --test tests/*.test.cjs
+npm install
+npm test
 ```
 
 Tests exercise URL handling, metadata, and a simulated userscript DOM/storage
 environment. They do not replace a Chrome/Tampermonkey end-to-end check.
+`tests/sql.test.mjs` runs `supabase/schema.sql` (the planned seen-item sync
+schema) in PGlite with a small emulation of Supabase roles and `auth.uid()`;
+it does not cover truly concurrent database writers.
 
-For PowerShell, the full suite can also be run explicitly without relying on glob expansion:
+The userscript suites alone need no installation:
 
 ```powershell
 node --test --test-reporter=dot tests/userscripts.test.cjs tests/google-ai-mode.test.cjs
