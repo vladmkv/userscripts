@@ -437,11 +437,12 @@ test('a script instance gets the browser and the server from the harness', async
     assert.equal(Object.keys(tabs).length, 1);
 });
 
-test('S1 one tab: an encountered item is sent after 3 s and still hidden after a reload', { todo: 'cache after send, slice B' }, async t => {
+test('S1 one tab: an encountered item is sent after 3 s and still hidden after a reload', async t => {
     const server = await newServer(t);
     const browser = fakeBrowser();
     const storage = syncStorage(server);
     const tab = scan(EBAY_SEARCH, EBAY_ITEM, false, true, storage, false, { browser, server });
+    await server.idle();
     assert.ok(stored(storage, tab.id));
     await sendNow(tab, server);
     assert.deepEqual(await serverKeys(server), [`/${tab.id}`]);
@@ -457,13 +458,18 @@ async function sendNow(result, server) {
     sendTimers(result).at(-1).callback();
     await server.idle();
 }
-const syncScan = (server, storage, options = {}) =>
-    scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server, ...options });
+// Opens a tab, waits for its load-time pull, and clears the request log so tests see only what they trigger.
+async function syncScan(server, storage, options = {}) {
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server, ...options });
+    await server.idle();
+    server.requests.length = 0;
+    return tab;
+}
 
 test('sending: the own outbox goes to the server 3 s after the change and is then removed', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = syncScan(server, storage);
+    const tab = await syncScan(server, storage);
     assert.ok(stored(storage, 'm42470092884'));
     assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
     assert.equal(server.requests.length, 0, 'nothing is sent before the timer fires');
@@ -480,7 +486,7 @@ test('sending: the own outbox goes to the server 3 s after the change and is the
 test('sending: every change restarts the 3 s timer, but the first unsent change is sent within 15 s', async t => {
     const server = await newServer(t);
     const clock = { ms: Date.now() };
-    const tab = syncScan(server, syncStorage(server), { now: () => clock.ms });
+    const tab = await syncScan(server, syncStorage(server), { now: () => clock.ms });
     assert.equal(sendTimers(tab).at(-1).ms, 3000);
     clock.ms += 10000;
     clickEye(tab);
@@ -494,7 +500,7 @@ test('sending: every change restarts the 3 s timer, but the first unsent change 
 test('sending: a hide click goes out as set_mark without base, an unmark as a null mark', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = syncScan(server, storage);
+    const tab = await syncScan(server, storage);
     clickEye(tab);
     await sendNow(tab, server);
     clickEye(tab);
@@ -511,7 +517,7 @@ test('sending: a hide click goes out as set_mark without base, an unmark as a nu
 test('sending: an entry that changes while the request is in flight is kept and sent next', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = syncScan(server, storage);
+    const tab = await syncScan(server, storage);
     sendTimers(tab).at(-1).callback();
     clickEye(tab);
     await server.idle();
@@ -525,7 +531,7 @@ test('sending: an entry that changes while the request is in flight is kept and 
 test('sending: a failed send keeps the entries, records the error, and retries after 60 s', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = syncScan(server, storage);
+    const tab = await syncScan(server, storage);
     server.offline = true;
     await sendNow(tab, server);
     assert.ok(ownOutbox(tab).items['/m42470092884']);
@@ -541,7 +547,7 @@ test('sending: a failed send keeps the entries, records the error, and retries a
 test('sending: requests have a 30 s timeout and a timeout counts as a failed send', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = syncScan(server, storage);
+    const tab = await syncScan(server, storage);
     server.timeoutResponses = true;
     await sendNow(tab, server);
     assert.equal(server.requests[0].timeout, 30000);
@@ -551,7 +557,7 @@ test('sending: requests have a 30 s timeout and a timeout counts as a failed sen
 
 test('sending: without setup nothing is sent and the outbox keeps its entries', async t => {
     const server = await newServer(t);
-    const tab = syncScan(server, migrated());
+    const tab = await syncScan(server, migrated());
     assert.equal(sendTimers(tab).length, 0);
     assert.equal(server.requests.length, 0);
     assert.ok(ownOutbox(tab).items['/m42470092884']);
@@ -559,21 +565,23 @@ test('sending: without setup nothing is sent and the outbox keeps its entries', 
 
 test('sending: an expired session is refreshed once and the new session is shared by other tabs', async t => {
     const server = await newServer(t);
-    const storage = syncStorage(server, { sync_session: { ...server.session(), expires_at: 1 } });
+    const storage = syncStorage(server);
     const browser = fakeBrowser();
-    const first = syncScan(server, storage, { browser });
-    const second = scan(neokyoUrl, neokyoItem('m99999999999'), false, true, storage, false, { browser, server });
+    const first = await syncScan(server, storage, { browser });
+    const second = await syncScan(server, storage, { browser });
+    storage.sync_session = { ...storage.sync_session, expires_at: 1 };
     await sendNow(first, server);
     assert.ok(storage.sync_session.expires_at > Math.floor(Date.now() / 1000));
     await sendNow(second, server);
     assert.equal(server.requests.filter(request => request.name === 'auth:refresh_token').length, 1);
-    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/m99999999999']);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
 test('sending: a token the server rejects is refreshed and the request is repeated once', async t => {
     const server = await newServer(t);
-    const storage = syncStorage(server, { sync_session: { ...server.session(), access_token: 'revoked' } });
-    const tab = syncScan(server, storage);
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage);
+    storage.sync_session = { ...storage.sync_session, access_token: 'revoked' };
     await sendNow(tab, server);
     assert.deepEqual(server.requests.map(request => request.name), ['push_seen', 'auth:refresh_token', 'push_seen']);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
@@ -581,8 +589,9 @@ test('sending: a token the server rejects is refreshed and the request is repeat
 
 test('sending: a session that cannot be refreshed stops sending and asks to sign in again', async t => {
     const server = await newServer(t);
-    const storage = syncStorage(server, { sync_session: { access_token: 'a', refresh_token: 'unknown', expires_at: 1 } });
-    const tab = syncScan(server, storage);
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage);
+    storage.sync_session = { access_token: 'a', refresh_token: 'unknown', expires_at: 1 };
     await sendNow(tab, server);
     assert.match(storage.sync_last_error, /sign in/i);
     assert.ok(ownOutbox(tab).items['/m42470092884']);
@@ -594,13 +603,135 @@ test('sending: a leftover outbox of a reloaded tab is sent at load, in chunks of
     const now = minuteNow();
     const items = Object.fromEntries(Array.from({ length: 5001 }, (value, index) => [`/bulk${index}`, { s: now }]));
     const storage = syncStorage(server, { outbox_mine: outbox(items) });
-    const tab = syncScan(server, storage, { tab: { seenOutboxId: 'mine' } });
+    const tab = await syncScan(server, storage, { tab: { seenOutboxId: 'mine' } });
     assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
     await sendNow(tab, server);
     const pushes = server.requests.filter(request => request.name === 'push_seen');
     assert.deepEqual(pushes.map(request => Object.keys(request.args.entries).length), [5000, 2], '5,001 stored plus this page\'s own item');
     assert.equal((await serverKeys(server)).length, 5002);
     assert.equal(storage.outbox_mine, undefined);
+});
+
+const MARKED_ITEM = 'm42470092884';
+async function seedServer(server, entries, marks = {}) {
+    const gm = fakeGm({}, [], { server }).api;
+    const token = server.session().access_token;
+    await rpc(gm, server, token, 'push_seen', { entries });
+    for (const [key, mark] of Object.entries(marks)) await rpc(gm, server, token, 'set_mark', { item_key: key, new_mark: mark });
+    server.requests.length = 0;
+}
+const pullRequests = server => server.requests.filter(request => request.name === 'pull');
+
+test('pull at load: server items go to the cache with the cursor and hide the card without a reload', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60, '/other': minuteNow() - 60 });
+    const storage = syncStorage(server);
+    const tab = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, false, storage, false, { browser: fakeBrowser(), server });
+    assert.equal(tab.wrapper.style.display, undefined, 'the card is shown until the answer arrives');
+    await server.idle();
+    assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: 0 }]);
+    assert.deepEqual(Object.keys(storage.cache.items).sort(), [`/${MARKED_ITEM}`, '/other']);
+    assert.ok(storage.cache.cursor > 0);
+    tab.tick();
+    assert.equal(tab.wrapper.style.display, 'none');
+    assert.equal(panelText(tab.body)[0], 'Stored items: 2');
+});
+
+test('pull at load: the next load asks only for changes since the cached cursor', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/first': minuteNow() - 60 });
+    const storage = syncStorage(server);
+    const browser = fakeBrowser();
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
+    await server.idle();
+    const cursor = storage.cache.cursor;
+    await seedServer(server, { '/second': minuteNow() - 30 });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
+    await server.idle();
+    assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: cursor }]);
+    assert.deepEqual(Object.keys(storage.cache.items).sort(), ['/first', '/second']);
+    assert.ok(storage.cache.cursor > cursor);
+});
+
+test('pull at load: a mark removed on another PC is removed from the cache and the page', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60 }, { [`/${MARKED_ITEM}`]: 'hide' });
+    const storage = syncStorage(server);
+    const browser = fakeBrowser();
+    const first = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, false, storage, false, { browser, server });
+    await server.idle();
+    assert.equal(storage.cache.items[`/${MARKED_ITEM}`].m, 'hide');
+    assert.equal(first.card.style.border, undefined);
+    const gm = fakeGm({}, [], { server }).api;
+    await rpc(gm, server, server.session().access_token, 'set_mark', { item_key: `/${MARKED_ITEM}`, new_mark: null });
+    const second = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, false, storage, false, { browser, server });
+    findByAction(second.body, 'toggle-hidden').listeners.click();
+    assert.equal(second.card.style.border, MARKED_BORDER, 'marked until the answer arrives');
+    await server.idle();
+    second.tick();
+    assert.equal(storage.cache.items[`/${MARKED_ITEM}`].m, undefined);
+    assert.equal(second.card.style.border, SEEN_BORDER);
+});
+
+test('pull at load: an item this tab already met during the visit stays visible', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60 });
+    const tab = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, true, syncStorage(server), false, { browser: fakeBrowser(), server });
+    await server.idle();
+    tab.tick();
+    assert.equal(tab.wrapper.style.display, undefined);
+    assert.equal(tab.card.style.border, SEEN_BORDER);
+});
+
+test('pull at load: a cursor that went backwards means the server was reset; the cache is left alone', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/only': minuteNow() - 60 });
+    const cache = { last: 1, cursor: 999, items: { '/kept': { s: minuteNow() } } };
+    const storage = syncStorage(server, { cache: structuredClone(cache) });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
+    await server.idle();
+    assert.deepEqual(storage.cache, cache);
+    assert.match(storage.sync_last_error, /reset/i);
+});
+
+test('pull at load: a failed pull keeps the cache, records the error, and a later successful pull clears it', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/only': minuteNow() - 60 });
+    const storage = syncStorage(server, { cache: { last: 1, cursor: 0, items: { '/kept': { s: minuteNow() } } } });
+    const browser = fakeBrowser();
+    server.offline = true;
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
+    await server.idle();
+    assert.deepEqual(Object.keys(storage.cache.items), ['/kept']);
+    assert.match(storage.sync_last_error, /pull failed.*network/i);
+    server.offline = false;
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
+    await server.idle();
+    assert.equal(storage.sync_last_error, undefined);
+    assert.deepEqual(Object.keys(storage.cache.items).sort(), ['/kept', '/only']);
+});
+
+test('pull at load: nothing is requested without setup', async t => {
+    const server = await newServer(t);
+    scan(neokyoUrl, neokyoItem('m1'), false, false, migrated(), false, { browser: fakeBrowser(), server });
+    await server.idle();
+    assert.equal(server.requests.length, 0);
+});
+
+test('sending: confirmed entries are merged into the cache without moving its cursor', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/seeded': minuteNow() - 60 });
+    const storage = syncStorage(server, { cache: { last: 1, cursor: 1, items: {} } });
+    const tab = await syncScan(server, storage);
+    clickEye(tab);
+    await sendNow(tab, server);
+    assert.equal(storage.cache.cursor, 1);
+    assert.equal(storage.cache.items['/m42470092884'].m, 'hide');
+    assert.ok(storage.cache.items['/m42470092884'].s >= minuteNow() - 1);
+    clickEye(tab);
+    await sendNow(tab, server);
+    assert.equal(storage.cache.items['/m42470092884'].m, undefined, 'a confirmed unmark clears the cached mark');
+    assert.equal(storage.cache.cursor, 1);
 });
 
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {

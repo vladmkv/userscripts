@@ -249,8 +249,8 @@
     }
 
     // GM_setValue returns nothing, so success is confirmed by reading every entry back.
-    function writeOutbox(storeKey, items) {
-        GM_setValue(storeKey, { last: Date.now(), items });
+    function writeOutbox(storeKey, items, extra = {}) {
+        GM_setValue(storeKey, { last: Date.now(), ...extra, items });
         const saved = GM_getValue(storeKey, null)?.items;
         const keys = Object.keys(items);
         if (!isPlainObject(saved) || Object.keys(saved).length !== keys.length
@@ -668,14 +668,88 @@
         sendOwnOutbox();
     }
 
-    function recordSendFailure(error) {
-        const message = error instanceof SyncError ? error.message : `Unexpected error: ${error?.message || error}`;
+    function recordSyncError(message) {
         GM_setValue(SYNC_LAST_ERROR_KEY, message);
         if (message !== lastSyncWarning) {
-            console.warn(`[Cross-Market Seen Item Highlighter] Sending to the server failed: ${message}. The items stay in this tab's outbox.`);
+            console.warn(`[Cross-Market Seen Item Highlighter] Sync problem: ${message}. Items not yet sent stay in the outboxes.`);
             lastSyncWarning = message;
         }
+    }
+
+    function describeSyncError(error) {
+        return error instanceof SyncError ? error.message : `Unexpected error: ${error?.message || error}`;
+    }
+
+    function recordSendFailure(error) {
+        recordSyncError(describeSyncError(error));
         if (error?.retry !== false && !sendTimerHandle) armSendTimer(SEND_RETRY_MS);
+    }
+
+    function cacheCursor(cache) {
+        return Number.isInteger(cache?.cursor) && cache.cursor >= 0 ? cache.cursor : 0;
+    }
+
+    // The cache holds server data only; its cursor is the last change number it is complete up to.
+    function writeCache(items, cursor) {
+        limitItems(items, nowMinute());
+        writeOutbox(CACHE_KEY, items, { cursor });
+    }
+
+    // Entries the server confirmed are server data now; the cursor stays, so a later pull still returns them.
+    function mergeConfirmedIntoCache(confirmed) {
+        const stored = GM_getValue(CACHE_KEY, null);
+        const items = readItems(stored, nowMinute());
+        confirmed.forEach(([key, entry]) => {
+            const current = items[key];
+            const merged = { s: Math.max(current?.s ?? 0, entry.s) };
+            const mark = entry.m !== undefined ? markOf(entry) : current?.m;
+            if (mark) merged.m = mark;
+            items[key] = merged;
+        });
+        writeCache(items, cacheCursor(stored));
+    }
+
+    // Applies server rows to this page: stored now, and hidden or unmarked by the next scan.
+    function applyPulledRows(rows) {
+        const now = nowMinute();
+        Object.entries(rows).forEach(([key, row]) => {
+            if (!isValidKey(key)) return;
+            const entry = normalizeEntry(row, now);
+            if (isExpired(entry, now)) return;
+            if (!encounteredThisVisit.has(key)) seenAtPageLoad.add(key);
+            knownKeys.add(key);
+            if (entry.m !== undefined) noteMark(key, entry);
+            else if (currentMarks.get(key)?.mt === 0) currentMarks.delete(key);
+        });
+        updatePanel();
+    }
+
+    // Once per page load: changes since the cached cursor.
+    async function pullAtLoad() {
+        const settings = syncSettings();
+        if (!settings) return;
+        try {
+            const stored = GM_getValue(CACHE_KEY, null);
+            const cursor = cacheCursor(stored);
+            const result = await callRpc(settings, 'pull', { since: cursor });
+            if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
+                throw new SyncError('The server answered with an unexpected pull result', false);
+            }
+            if (result.cursor < cursor) {
+                throw new SyncError('The server was reset or restored: its change number is lower than this browser\'s', false);
+            }
+            const now = nowMinute();
+            const items = readItems(GM_getValue(CACHE_KEY, null), now);
+            Object.entries(result.items).forEach(([key, row]) => {
+                if (!isValidKey(key)) return;
+                items[key] = normalizeEntry(row, now);
+            });
+            writeCache(items, result.cursor);
+            applyPulledRows(result.items);
+            if (String(GM_getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) GM_deleteValue(SYNC_LAST_ERROR_KEY);
+        } catch (error) {
+            recordSyncError(`Pull failed: ${describeSyncError(error)}`);
+        }
     }
 
     async function sendOwnOutbox() {
@@ -690,9 +764,13 @@
         if (entries.length === 0) return;
         sendInFlight = true;
         firstUnsentAt = 0;
+        const confirmedEntries = [];
         let succeeded = false;
         try {
-            await pushEntries(settings, entries, removeConfirmedEntries);
+            await pushEntries(settings, entries, confirmed => {
+                removeConfirmedEntries(confirmed);
+                confirmedEntries.push(...confirmed);
+            });
             GM_setValue(SYNC_LAST_OK_KEY, Date.now());
             if (GM_getValue(SYNC_LAST_ERROR_KEY, null) !== null) GM_deleteValue(SYNC_LAST_ERROR_KEY);
             lastSyncWarning = '';
@@ -701,6 +779,13 @@
             recordSendFailure(error);
         } finally {
             sendInFlight = false;
+        }
+        if (confirmedEntries.length > 0) {
+            try {
+                mergeConfirmedIntoCache(confirmedEntries);
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Updating the cache after sending failed; the next pull restores it.', error);
+            }
         }
         if (sendAgain) {
             sendAgain = false;
@@ -1306,5 +1391,6 @@
     window.addEventListener('scroll', () => { lastScrollAt = Date.now(); });
     window.addEventListener('scroll', runStateEngineSafely);
     setInterval(runStateEngineSafely, 1500);
+    pullAtLoad();
     if (isSearchPage() && (!isEbaySearch() || ebayAutoReload)) scheduleAutoReload(randomBetween(RELOAD_MIN_MS, RELOAD_MAX_MS));
 })();
