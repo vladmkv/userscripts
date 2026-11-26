@@ -27,50 +27,57 @@ ASCII only, minimal changes, reuse existing helpers and the existing test harnes
 Goal: sync the highlighter's seen items and hide marks between the user's browsers (2 PCs, several
 tabs) through Supabase, with a weekly purge; single user.
 
-Where things stand (repo `.agent-tmp/userscripts`, branch `main`, 13 local commits ahead of origin,
+Where things stand (repo `.agent-tmp/userscripts`, branch `main`, 24 local commits ahead of origin,
 not pushed, script version still 7.33):
-- Done and tested (`npm test`: 145 tests, 138 pass; the 7 failures are pre-existing Cross-Platform
+- Done and tested (`npm test`: 196 tests, 189 pass; the 7 failures are pre-existing Cross-Platform
   Item Links auction tests): task 2 (per-tab outboxes, minute timestamps, 7/180-day purge, migration to
   `outbox_migrated`, backup v2, merge/restore on the new storage), task 3 (hide-forever button, marks
-  `{ s, m, mt }`), task 4 obsolete, F1 fixed in `supabase/schema.sql` (D50).
-- Chrome checks C1-C9 done (results in "Chrome checks"); decisions D44-D53 recorded.
-- Not done: task 5 rest (backup reminder D19), task 7 sync client, task 8 invalid cloud data and cloud
-  backups UI, panel regrouping D33 (moved into task 7), task 6 user setup, task 10 Chrome verification,
-  task 11 README setup steps and version bump.
-- Not verified in Chrome: hide-forever button look and click on all 4 sites (ZenMarket cards are links).
+  `{ s, m, mt }`), task 4 obsolete, F1 fixed in `supabase/schema.sql` (D50), the client harness (D55a),
+  task 5 rest (backup reminder), and task 7 sync client in slices A-D (D55, D56): sending, pull at load
+  into `cache`, adoption of closed tabs' outboxes, send on hide, leave prompt, status line, Send all,
+  setup and sign-in form, Sync and Locally groups, clock check, database size warning.
+- Chrome checks C1-C9 done (results in "Chrome checks"); decisions D44-D56 recorded.
+- Not done: task 8 (see open questions), task 6 user setup, task 10 Chrome verification, task 11 README
+  setup steps and version bump, task 12a (postponed), tasks 12-13 (future).
+- Not verified in Chrome: the whole sync client (only tested against a fake Supabase in Node), hide-forever
+  button look and click on all 4 sites (ZenMarket cards are links), the new panel groups and setup form.
 
 Decisions that shape the next phase: per-record sync (D42; SQL in `supabase/schema.sql`, the plan
 section's SQL is older); multi-tab rules D43, D47 (send on hide, 3 s / 15 s), D48 (Send all, status
 line), D49 (nothing is sent on window close), D46 (leave prompt), D50 (own sends carry no `base`; only
 resends of adopted closed-tab outboxes do), D51 (sync code inside the highlighter, harness runs one
-script instance per simulated tab), D52/D53 (local storage model). User does not want publishing yet.
+script instance per simulated tab), D52/D53 (local storage model), D55/D56 (client behavior). User does
+not want publishing yet.
 
-Open questions: none blocking. O7 decided as D54 (purge by active days, derived from stored seen times); implementation is task 12a, postponed on 2026-11-26 (the calendar purge of 7/180 days stays until then). Known simulation notes F5, F6 (plan "Simulation") are unanalysed.
+Open questions (need the user; the reason work stopped before task 8):
+- Task 8 was written for the snapshot design. Per record: pulled rows with an invalid key are skipped
+  silently today; a server reset (cursor lower than the cache's) stops the pull with an error and no
+  recovery action ("Upload everything again" or "Start from the server", P9); cloud snapshots exist in
+  SQL (`snapshots`, `restore_snapshot`, D41) but have no UI. Which of these to build, and where in the panel.
+- Version number for the release (7.34 or 8.0).
+- Known simulation notes F5, F6 (plan "Simulation") are unanalysed. O7 is D54; its implementation, task 12a,
+  is postponed (the calendar purge of 7/180 days stays until then).
 
 Next steps, each test first, one local commit each:
-1. Client harness: extend `fakeGm` in `tests/userscripts.test.cjs` with `GM_getTabs`, an async fake
-   `GM_xmlhttpRequest` answered by `supabase/schema.sql` in PGlite (reuse the emulation in
-   `tests/sql.test.mjs`), and several script instances sharing one storage. Check: a smoke scenario
-   (S1: encounter, send, reload) passes.
-2. Sync client in the highlighter (task 7): setup form and sign-in (D20, D31), push own outbox
-   (`push_seen` batch, `set_mark` without base) on 3 s / 15 s and on hide (D47), pull at load and every
-   60 s in a visible tab into `cache` (D43), adopt closed-tab outboxes (`GM_getTabs` + age; marks with
-   base), remove confirmed entries, status line and Send all (D48), leave prompt (D46), clock check
-   (D17), 30 s timeout (D30), database size warning (D27), panel groups (D33). Check: scenarios S1-S6.
-3. Task 8 and the backup reminder; then README setup steps (task 11).
-4. User: Supabase setup and real-project check (task 6); Chrome verification (task 10); then bump
+1. Decide task 8 with the user (see open questions), then build it.
+2. README setup steps (task 11: sign-up, project, `supabase/schema.sql`, user, keep-alive, script setup),
+   without the version bump or push.
+3. User: Supabase setup and real-project check (task 6); Chrome verification of the whole client (task 10),
+   including the 30 s timeout, the `@connect` header, `GM_getTabs` adoption and the leave prompt; then bump
    version and push.
 
 Key files: `Cross-Market-Seen-Item-Highlighter.user.js`, `tests/userscripts.test.cjs`,
-`supabase/schema.sql`, `tests/sql.test.mjs`, `tools/chrome-checks/`, this plan. Simulation prototype:
-Copilot session folder `files\sqltest\sim.mjs` (not in the repo).
+`tests/supabase-fake.mjs`, `supabase/schema.sql`, `tests/sql.test.mjs`, `tools/chrome-checks/`, this plan.
+Simulation prototype: Copilot session folder `files\sqltest\sim.mjs` (not in the repo).
 
 Constraints and pitfalls: test first; local commits only, no push or publish without approval; ASCII
 only; PowerShell: `R` is an alias (do not name helper functions `R`), .NET file APIs need absolute
-paths; `npm test` output contains the "i" info symbol, filter with `'^\S+ (tests|pass|fail) \d+'`.
+paths; `npm test` output contains the "i" info symbol, filter with `'^\S+ (tests|pass|fail|todo) \d+'`;
+never run a mutation, its test run and its revert in one parallel tool batch (they race); in tests,
+`await syncScan(...)` waits for the load-time pull, plain `scan(...)` does not (call `await server.idle()`).
 
 First message for the new chat: "Continue the seen-item sync: read the Handoff in
-.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then start step 1 (client harness), test
+.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then ask me the open task 8 questions, test
 first, local commits only. Task 12a (purge by active days, D54) is postponed."
 ## Decisions
 
@@ -132,7 +139,8 @@ in the sections named in the last column.
 | D53 | 11-26 | Amends D52 and R7: without a server, closed tabs' outboxes are not moved into the own outbox; they stay and are deleted at page load once no entry is left unexpired. "Fix invalid IDs" is removed: the migration fixes legacy IDs and writes refuse invalid ones. | Moving orphans would make one outbox hold up to a week of items and be rewritten on every save (C9: about 60 ms at 35,000 items); nothing can create invalid stored IDs any more. | Multi-tab rules |
 | D54 | 11-26 | Purge counts active days, not calendar days (O7): active days are the distinct UTC days among stored seen times; an item is forgotten once 7 newer active days exist (hide marks: 180 newer active days, which may err on the long side when older days lose all their items). Same rule in `sync_purge`. Replaces the calendar windows of D2, D7, D8. | A week without browsing must not wipe the list. | Task 12a (postponed 11-26) |
 | D55 | 11-26 | Sending (task 7, slice A): storage keys `sync_url`, `sync_publishable_key`, `sync_session` (`{ access_token, refresh_token, expires_at }` in seconds), `sync_last_ok_at` (ms), `sync_last_error` (text, deleted on success). Sync is "set up" only with URL, key and session; otherwise nothing is sent and no timer runs. Send timer: 3 s after a change, at most 15 s after the first unsent one. Requests: 30 s timeout; `push_seen` in chunks of 5,000, `set_mark` one by one without `base`; a confirmed entry is removed only if it is unchanged since it was sent; an empty outbox is deleted. Session: reread storage first, refresh once when expired (60 s margin) or after a 401, then repeat the request once; a refresh that fails while another tab stored a newer session uses that one. Retry after 60 s only for network errors, timeouts, 5xx and 429; sign-in problems and other 4xx wait for the next change, "Send all" or reload. | Keeps every outbox safe and repeat-safe (D43, D47, D50); permanent errors must not loop. | Client |
-| D55a | 11-26 | Tests drive the client with a fake Supabase (`tests/supabase-fake.mjs`: `schema.sql` in PGlite behind sign-in, refresh with single-use tokens, expiry, RPC, `Date` header; flags `offline`, `loseResponses`, `timeoutResponses`; request log; `idle()`), `fakeBrowser()` (several script instances, remote change notifications, `GM_getTabs`) and `scan(..., { browser, server })`. | D51. | Test-First Rule |
+| D55a | 11-26 | Tests drive the client with a fake Supabase (`tests/supabase-fake.mjs`: `schema.sql` in PGlite behind sign-in, refresh with single-use tokens, expiry, RPC, `Date` header; flags `offline`, `loseResponses`, `timeoutResponses`, `dbBytes`; request log; `idle()`), `fakeBrowser()` (several script instances, remote change notifications, `GM_getTabs`) and `scan(..., { browser, server })`. | D51. | Test-First Rule |
+| D56 | 11-26 | Client slices B-D. Cache: server rows replace cache entries, `cursor` = last pulled change number; pull once per page load; confirmed sends are merged into the cache after a send with the cursor unchanged (F2), so an offline reload still shows them. Pulled rows reach the page at once (hidden by the next scan; an item this tab met this visit stays visible; a pulled unmark clears a mark that came from the cache). A cursor below the cache's means a server reset: the pull stops with an error and writes nothing; no recovery action yet. Outbox `base` = the cache cursor when the outbox was created, kept while it has entries; a closed tab's marks are resent with it. Adoption: tab not in `GM_getTabs`, last write over 30 s ago, at load and every 60 s; Send all skips the age; the outbox is deleted only if its owner did not write it again meanwhile. Send when the tab becomes hidden; `beforeunload` tries one more send and asks to confirm only when sync is set up and something is unsent, never for the script's own reload. Status line and Send all stay at the top level of the panel (D48 over D33), counted from all outboxes (recomputed at most every 5 s); the `Sync - ...` group holds the setup form (URL must be `https://<project>.supabase.co`; the password is used once); `Locally` replaces `Manage data`. Clock: a server `Date` more than 10 minutes away pauses sending (`sync_paused`) until a pull at load is within tolerance. Panel warns above 400 MB database. Backup reminder: line and `Back up now` button when the last download is over 1 day old, or `never` when items exist. | Each slice was needed for the S1-S6 scenarios and the Chrome-check findings. | Client |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
@@ -1155,25 +1163,19 @@ token, and network-error cases.
 4. [DONE 2026-11-26, obsolete] Local multi-tab fix (D15, R4): each tab writes only its own outbox (D52),
    so there is no shared key to overwrite.5. [TODO] **high** (Backup version 2, version 1 import, merge, restore done in 2.2.) Backup file version 2 with the new shape; version 1 import assigns now (falls out of
    validation). Restore and Merge turn mark differences into pending changes (D35). Backup reminder: panel line and "Back up now" button when the last download is over 1
-   day old. Tests first.
+   day old. Tests first. [Backup reminder DONE 2026-11-26, commit `2f01131`; the rest of task 5 was done in 2.2.]
 6. [TODO] **medium** Supabase setup by the user following "One-time setup" (including the heartbeat SQL
    and the daily keep-alive task on Windows or Ubuntu; verify `heartbeat.at` updates). The SQL test
    (D40) must pass first. Then a short real-project check: direct table GET denied with the publishable
    key, sync calls without a token denied, `keep_alive` works, first upload of about 1 MB accepted. No
    second test user (D39). Needs the user; no script changes.
-7. [TODO] **medium** Client sync (test first, with the `options.http` fake): setup form, sign-in and
-   refresh with single-use refresh tokens, "Sync now" flow steps 1-7, null `sync_write` result treated as
-   conflict, at most 3 retries with jitter, clock check, status line, failure warning, 30 s request
-   timeout (D30), session reread before refresh (D31), database size warning above 400 MB (D27). Marks:
-   server state plus pending (D9, D10), sending slot (D35), first sync download only (D36), revision
-   regression and mark-drop checks (D37). Tests: many clicks then sync, browser offline for months adopts
-   server, third browser, click during sync kept, lost response resent harmlessly, first sync discards
-   local marks, lower server revision stops. Add `@grant GM_xmlhttpRequest` and `@connect supabase.co`.
-   Slices (test first, one commit each): A [DONE 2026-11-26] send the own outbox (D55); B pull at load
-   into `cache`, merge confirmed entries into `cache`, apply pulled rows to the page (turns the S1 todo
-   green); C adopt closed tabs' outboxes (marks with `base`), send on hide and `beforeunload`, status
-   line, "Send all", leave prompt; D setup form and sign-in, panel groups, clock check (D17), database
-   size warning (D27), failure warning, "Send all" when offline.
+7. [DONE 2026-11-26, per-record design, D55-D56] Client sync in slices A-D, each test first with a mutation
+   check, one commit each (`0e3cbe1`, `b955fe5`, `5a51e84`, `ccc828f`, `e6078b8`, `60a99af`): A sends the own
+   outbox; B pull at load into `cache` and merge of confirmed sends; C1 adoption of closed tabs' outboxes
+   with `base`, C2 send on hide and leave prompt, C3 status line and Send all; D setup and sign-in, Sync and
+   Locally groups, clock check, database size warning. The snapshot-era items in the old text (Sync now
+   flow, `sync_write` conflicts, sending slot, first-sync rule, revision checks) are obsolete (D42). Tests:
+   about 50 new. Not verified in Chrome (task 10). The failure warning is the red status line.
 8. [TODO] **medium** Invalid cloud data and backups (test first): stop with persistent error, Download
    server data, explicit Overwrite server (`rotate = false`), Restore from cloud backup
    (`sync_read(with_backups)`: `seen` merged into local, marks become pending changes, D35, then a normal
