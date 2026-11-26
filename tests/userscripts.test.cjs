@@ -899,6 +899,68 @@ test('leaving: the script\'s own auto reload does not prompt but still tries to 
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
+const syncStatus = tab => panelText(tab.body).find(text => text.startsWith('Sync:'));
+
+test('status line: counts unsent entries of every outbox in the browser and shows when all are sent', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server, { outbox_other: closedOutbox({ '/o1': { s: minuteNow() }, '/o2': { s: minuteNow() } }, { last: clock.ms }) });
+    const tab = await syncScan(server, storage, { now: () => clock.ms });
+    tab.tick();
+    assert.equal(syncStatus(tab), 'Sync: 3 not sent');
+    await sendNow(tab, server);
+    assert.equal(syncStatus(tab), 'Sync: 2 not sent');
+    clock.ms += 31000;
+    orphanChecks(tab).at(-1).callback();
+    await server.idle();
+    assert.match(syncStatus(tab), /^Sync: all sent \d\d:\d\d$/);
+});
+
+test('status line: an error is shown with the number of unsent entries; no sync line without setup', async t => {
+    const server = await newServer(t);
+    const tab = await syncScan(server, syncStorage(server));
+    server.offline = true;
+    await sendNow(tab, server);
+    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error');
+    const unset = await syncScan(server, migrated());
+    unset.tick();
+    assert.equal(syncStatus(unset), undefined);
+    assert.equal(findByAction(unset.body, 'send-all').hidden, true);
+});
+
+test('send all: sends this tab, adopts closed tabs at once, and asks the other open tabs to send theirs', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/gone': { s: minuteNow() } }, { last: clock.ms }) });
+    const first = await syncScan(server, storage, { browser, now: () => clock.ms });
+    const second = scan(neokyoUrl, neokyoItem('m2'), false, true, storage, false, { browser, server });
+    await server.idle();
+    server.requests.length = 0;
+    assert.equal(findByAction(first.body, 'send-all').hidden, false);
+    findByAction(first.body, 'send-all').listeners.click();
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/gone', '/m2', '/m42470092884']);
+    assert.equal(storage.outbox_gone, undefined);
+    assert.equal(storage[ownOutboxKey(second)], undefined, 'the other tab sent its own outbox');
+    assert.equal(storage[ownOutboxKey(first)], undefined);
+    clock.ms += 6000;
+    first.tick();
+    assert.match(syncStatus(first), /^Sync: all sent/);
+});
+
+test('send all: while the server is unreachable nothing is lost and the status stays red', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/gone': { s: minuteNow() } }, { last: Date.now() }) });
+    const tab = await syncScan(server, storage);
+    server.offline = true;
+    findByAction(tab.body, 'send-all').listeners.click();
+    await server.idle();
+    assert.ok(storage.outbox_gone);
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.match(syncStatus(tab), /^Sync: 2 not sent - /);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
@@ -1552,7 +1614,7 @@ test('data management buttons are grouped in a collapsed submenu', () => {
     assert.equal(menu.children[0].tag, 'summary');
     assert.equal(menu.children[0].textContent, 'Manage data');
     assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge']);
-    assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['toggle-hidden', 'move-panel']);
+    assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['send-all', 'toggle-hidden', 'move-panel']);
 });
 
 test('invalid item IDs are not recorded', () => {

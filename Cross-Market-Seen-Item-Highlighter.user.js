@@ -85,6 +85,8 @@
     const PUSH_CHUNK_SIZE = 5000;
     const ORPHAN_MIN_AGE_MS = 30000;
     const ORPHAN_CHECK_MS = 60000;
+    const SEND_REQUEST_KEY = 'send_request';
+    const UNSENT_COUNT_MAX_AGE_MS = 5000;
 
     function isBuyeeSite() {
         return location.hostname === 'buyee.jp' || location.hostname.endsWith('.buyee.jp');
@@ -330,6 +332,8 @@
     let lastSyncWarning = '';
     const adoptingKeys = new Set();
     let leavingByScript = false;
+    let unsentCount = 0;
+    let unsentCountAt = 0;
     loadedStoreKeys.forEach(key => subscribe(key, false));
     startOwnOutbox();
 
@@ -539,6 +543,7 @@
             writeRetryAt = 0;
             writeRetryDelay = 5000;
             lastWriteError = '';
+            invalidateUnsentCount();
             scheduleSendAfterChange();
         } catch (error) {
             writeRetryAt = Date.now() + writeRetryDelay;
@@ -659,6 +664,7 @@
             }
         });
         if (!removed) return;
+        invalidateUnsentCount();
         try {
             if (Object.keys(items).length === 0) GM_deleteValue(ownOutboxKey);
             else writeOwnOutbox(items);
@@ -798,6 +804,8 @@
         } finally {
             sendInFlight = false;
         }
+        invalidateUnsentCount();
+        updatePanel();
         if (confirmedEntries.length > 0) {
             try {
                 mergeConfirmedIntoCache(confirmedEntries);
@@ -835,6 +843,8 @@
         } finally {
             adoptingKeys.delete(storeKey);
         }
+        invalidateUnsentCount();
+        updatePanel();
         if (confirmedEntries.length > 0) {
             try {
                 mergeConfirmedIntoCache(confirmedEntries);
@@ -864,6 +874,42 @@
 
     function hasUnsentEntries() {
         return pendingWrites.size > 0 || Object.keys(ownItems).length > 0;
+    }
+
+    function invalidateUnsentCount() {
+        unsentCountAt = 0;
+    }
+
+    // Entries in every outbox of this browser, recomputed at most every few seconds.
+    function countUnsentEntries() {
+        if (Date.now() - unsentCountAt > UNSENT_COUNT_MAX_AGE_MS) {
+            const now = nowMinute();
+            unsentCount = GM_listValues().filter(key => key.startsWith(OUTBOX_PREFIX))
+                .reduce((sum, key) => sum + Object.keys(readItems(GM_getValue(key, null), now)).length, 0);
+            unsentCountAt = Date.now();
+        }
+        return unsentCount;
+    }
+
+    function syncStatusLine() {
+        if (!syncSettings()) return null;
+        const count = countUnsentEntries();
+        const error = GM_getValue(SYNC_LAST_ERROR_KEY, '');
+        if (error) return { text: count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`, className: 'pending' };
+        if (count > 0) return { text: `Sync: ${count} not sent`, className: 'sync-warn' };
+        const lastOk = GM_getValue(SYNC_LAST_OK_KEY, 0);
+        if (!lastOk) return { text: 'Sync: up to date', className: 'sync-ok' };
+        const time = new Date(lastOk);
+        const clock = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+        return { text: `Sync: all sent ${clock}`, className: 'sync-ok' };
+    }
+
+    // Sends this tab's outbox and the closed tabs' at once, and asks every other open tab to send its own.
+    function sendAll() {
+        flushPendingWrites();
+        sendOwnOutbox();
+        adoptClosedOutboxes(true);
+        GM_setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
     }
 
     // Chrome delivers requests started when the tab becomes hidden or just before it unloads, but not from pagehide.
@@ -1115,6 +1161,8 @@
             section { box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; width: 210px; padding: 10px; border: 1px solid #777; border-radius: 4px; background: #fff; color: #202020; box-shadow: 0 2px 8px #0003; font: 13px/1.4 Verdana, sans-serif; }
             p { margin: 0; }
             .pending { color: #b00020; }
+            .sync-warn { color: #8a5a00; }
+            .sync-ok { color: #14652c; }
             button { min-height: 32px; padding: 5px 8px; border: 1px solid #777; border-radius: 3px; background: #f5f5f5; color: #202020; font: inherit; cursor: pointer; }
             button:hover { background: #e5f3e8; }
             button:focus-visible { outline: 2px solid #14652c; outline-offset: 2px; }
@@ -1132,6 +1180,10 @@
         const hideWarning = document.createElement('p');
         hideWarning.className = 'pending';
         const countdown = document.createElement('p');
+        const syncStatus = document.createElement('p');
+        syncStatus.hidden = true;
+        const sendAllButton = createButton('Send all', 'send-all', sendAll);
+        sendAllButton.hidden = true;
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
         const backup = createButton('Back up data', 'backup', downloadBackup);
         const restore = createButton('Restore data', 'restore', () => chooseBackupFile('replace'));
@@ -1144,13 +1196,13 @@
         dataActions.className = 'data-actions';
         dataActions.append(backup, restore, merge);
         dataMenu.append(dataSummary, dataActions);
-        panel.append(total, hidden, pending, countdown, hideWarning, toggle);
+        panel.append(total, hidden, pending, countdown, hideWarning, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
         panel.append(dataMenu, move);
         root.append(style, panel);
         document.body.append(host);
-        panelElements = { host, total, hidden, pending, countdown, hideWarning, toggle, reloadToggle, move };
+        panelElements = { host, total, hidden, pending, countdown, hideWarning, syncStatus, sendAllButton, toggle, reloadToggle, move };
         applyPanelSide();
         updateReloadCountdown();
     }
@@ -1164,6 +1216,13 @@
         const hideMarks = [...currentMarks.values()].filter(mark => mark.m === 'hide').length;
         panelElements.hideWarning.hidden = hideMarks <= HIDE_MARK_WARNING_COUNT;
         panelElements.hideWarning.textContent = 'Hide-forever list over 20,000 items';
+        const status = syncStatusLine();
+        panelElements.syncStatus.hidden = !status;
+        panelElements.sendAllButton.hidden = !status;
+        if (status) {
+            panelElements.syncStatus.textContent = status.text;
+            panelElements.syncStatus.className = status.className;
+        }
         panelElements.toggle.textContent = showHidden ? 'Hide seen items' : 'Show hidden items';
         panelElements.toggle.setAttribute('aria-pressed', String(showHidden));
         if (panelElements.reloadToggle) {
@@ -1474,6 +1533,9 @@
     window.addEventListener('scroll', () => { lastScrollAt = Date.now(); });
     window.addEventListener('scroll', runStateEngineSafely);
     window.addEventListener('beforeunload', sendBeforeLeaving);
+    GM_addValueChangeListener(SEND_REQUEST_KEY, (key, oldValue, newValue, remote) => {
+        if (remote) sendOwnOutbox();
+    });
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') sendOwnOutbox();
     });
