@@ -1090,15 +1090,14 @@ token, and network-error cases.
        existing tests moved to the new storage. Also done from task 5: backup version 2, version 1
        import at import time, merge into the own outbox, restore with snapshot `seen_items_previous`
        and removal of other outboxes, 60,000 cap per outbox (oldest first). Removed: Fix invalid IDs
-       (D53), staging key and its tests. Tests: 11 new; full suite 137, 130 pass, 7 pre-existing.3. [TODO] **high** Crossed-eye card button, pending changes, and panel layout (test first, D10, D33-D35,
-   Panel and Card UI): click sets `marks[key] = "hide"`, hides the card at once, and overwrites the
-   pending entry; Show hidden items shows marked cards in brown; clicking a brown card records pending
-   `none`. Pending writes reread and merge first. Panel regrouped into Sync and Locally groups. `show`
-   has no UI. Tests: click does not navigate, repeated clicks keep only the last state, brown style,
-   unmark, two tabs clicking do not lose a change.
-4. [TODO] **high** Local multi-tab fix (test first): `unconfirmedWrites` set, recheck on the next flush,
-   requeue missing IDs. Test: another tab overwrites the registry after a verified save.
-5. [TODO] **high** (Backup version 2, version 1 import, merge, restore done in 2.2.) Backup file version 2 with the new shape; version 1 import assigns now (falls out of
+       (D53), staging key and its tests. Tests: 11 new; full suite 137, 130 pass, 7 pre-existing.3. [DONE 2026-11-26] Crossed-eye "Hide forever" button on search cards (D34): click stores
+   `{ s, m: "hide", mt }` in the own outbox, hides the card at once, does not open the item; with Show
+   hidden items marked cards are brown and a click stores `m: "none"`; the latest click (`mt`) wins
+   across outboxes of one browser; only the last of several clicks is stored; warning above 20,000
+   marks (D29); no button on detail pages. Panel regrouping (D33) moves to task 7, where the Sync group
+   gets content. Tests: 7 new.
+4. [DONE 2026-11-26, obsolete] Local multi-tab fix (D15, R4): each tab writes only its own outbox (D52),
+   so there is no shared key to overwrite.5. [TODO] **high** (Backup version 2, version 1 import, merge, restore done in 2.2.) Backup file version 2 with the new shape; version 1 import assigns now (falls out of
    validation). Restore and Merge turn mark differences into pending changes (D35). Backup reminder: panel line and "Back up now" button when the last download is over 1
    day old. Tests first.
 6. [TODO] **medium** Supabase setup by the user following "One-time setup" (including the heartbeat SQL
