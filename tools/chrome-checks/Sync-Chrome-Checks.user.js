@@ -332,9 +332,10 @@
     // ---------- C11: does a hidden tab answer requests, and do its heartbeats keep time? ----------
     // For the highlighter's single cache writer (D60). The starting tab stays visible and writes a request every
     // 20 s; every other tab answers it after a real request to the log server (like a pull) by writing its own
-    // answer key. Every tab writes a heartbeat every 10 s. Runs 12 min, so hidden tabs pass Chrome's 5-minute
-    // mark for heavy timer throttling. At the end the starter also lists tabs that GM_getTabs still shows but
-    // that stopped answering (frozen or discarded).
+    // answer key. Every tab writes a heartbeat every 10 s, both to its own key and to its tab object, to compare
+    // how fast each reaches another tab (the cache writer rank lives in the tab object). Runs 12 min, so hidden
+    // tabs pass Chrome's 5-minute mark for heavy timer throttling. At the end the starter also lists tabs that
+    // GM_getTabs still shows but that stopped answering (frozen or discarded).
     const C11_RUN_MS = 12 * 60000, C11_ASK_MS = 20000, C11_BEAT_MS = 10000, C11_LONG_HIDDEN_MS = 5 * 60000;
     let c11 = null;
     let hiddenSince = document.visibilityState === 'hidden' ? Date.now() : null;
@@ -357,7 +358,9 @@
         setTimeout(() => {
             const beat = setInterval(() => {
                 if (Date.now() >= state.end) { clearInterval(beat); return; }
-                GM_setValue(`c11_hb_${tabId}`, { run: run.id, t: Date.now(), hiddenMs: hiddenMs() });
+                const t = Date.now();
+                GM_setValue(`c11_hb_${tabId}`, { run: run.id, t, hiddenMs: hiddenMs() });
+                GM_getTab(tab => { tab.c11Beat = { run: run.id, t }; GM_saveTab(tab); });
             }, C11_BEAT_MS);
             if (!isStarter) return;
             const ask = setInterval(() => {
@@ -372,10 +375,17 @@
     }
 
     function c11Tab(state, tab) {
-        return state.tabs[tab] ??= { answers: 0, lastN: 0, receive: [], receiveLongHidden: [], total: [], net: {}, maxHiddenMs: 0, lastBeat: 0, gaps: [], gapsLongHidden: [] };
+        return state.tabs[tab] ??= { answers: 0, lastN: 0, receive: [], receiveLongHidden: [], total: [], net: {}, maxHiddenMs: 0, lastBeat: 0, gaps: [], gapsLongHidden: [], keyDelay: [], lastObjBeat: 0, objDelay: [] };
     }
 
     function c11Watch(state) {
+        GM_getTabs(tabs => Object.values(tabs).forEach(tab => {
+            if (!tab.id || tab.c11Beat?.run !== state.run.id) return;
+            const t = c11Tab(state, tab.id);
+            if (tab.c11Beat.t === t.lastObjBeat) return;
+            t.lastObjBeat = tab.c11Beat.t;
+            t.objDelay.push(Date.now() - tab.c11Beat.t);
+        }));
         for (const key of GM_listValues()) {
             const value = GM_getValue(key);
             if (!value || value.run !== state.run.id) continue;
@@ -391,6 +401,7 @@
             } else if (key.startsWith('c11_hb_')) {
                 const t = c11Tab(state, key.slice('c11_hb_'.length));
                 if (value.t === t.lastBeat) continue;
+                t.keyDelay.push(Date.now() - value.t);
                 if (t.lastBeat) {
                     t.gaps.push(value.t - t.lastBeat);
                     if (value.hiddenMs >= C11_LONG_HIDDEN_MS) t.gapsLongHidden.push(value.t - t.lastBeat);
@@ -407,7 +418,8 @@
             const perTab = Object.fromEntries(Object.entries(state.tabs).map(([tab, t]) => [tab, {
                 answered: tab === tabId ? 'starter' : `${t.answers}/${state.asked}`, lastAnswered: t.lastN, maxHiddenMin: Math.round(t.maxHiddenMs / 6000) / 10,
                 receiveMs: stats(t.receive), receiveLongHiddenMs: stats(t.receiveLongHidden), totalMs: stats(t.total), net: t.net,
-                heartbeatGapMs: stats(t.gaps), heartbeatGapLongHiddenMs: stats(t.gapsLongHidden)
+                heartbeatGapMs: stats(t.gaps), heartbeatGapLongHiddenMs: stats(t.gapsLongHidden),
+                seenDelayKeyMs: stats(t.keyDelay), seenDelayTabObjectMs: stats(t.objDelay)
             }]));
             const silent = listed.filter(id => id !== tabId && (state.tabs[id]?.lastN ?? 0) < state.asked - 2);
             const summary = { run: state.run.id, asked: state.asked, listedTabs: listed, listedButSilent: silent, perTab };
