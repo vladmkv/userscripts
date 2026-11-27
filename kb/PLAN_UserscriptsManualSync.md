@@ -1218,6 +1218,18 @@ token, and network-error cases.
 18. [DONE 2026-11-26, commit `9604e66`] Storage group in the panel (user request): closed by default, read
     only, reads storage only while open, one line per key (cache with cursor; outboxes as this tab, open
     tab or closed tab with items, marks and age), plus unwritten changes; refreshed with the panel.
+19. [TODO] **high** The `cache` key has several writers (finding 2026-11-27): every tab writes it after a pull
+    (`applyServerRows`) and after its own confirmed sends (`mergeConfirmed`), as read-modify-write. Two tabs
+    merging at the same moment can drop one tab's merged items from the cache, while that tab has already
+    removed them from its outbox: the items are then in neither until the next pull (they are on the server,
+    with change numbers above the cache cursor, so the next pull repairs it; an offline page load in that
+    window shows them as unseen). Same class of race as the 7.33 registry, limited to a repairable copy.
+    Options to decide: (a) remove outbox entries only after the cache merge is read back; (b) per-tab caches
+    or a per-tab "confirmed" list merged into the view like outboxes; (c) accept (document the window).
+    Verify first with a Chrome stress check C10: two tabs write different keys rapidly for a minute (does any
+    write get lost?) and two tabs merge into one key (how often is an update lost?).
+20. [TODO] **medium** Periodic pull in the visible tab (D43 planned 60 s, not built): today other browsers'
+    changes arrive only on page load or sign-in.
 16. [DONE 2026-11-26, commit `df1e1bf`] Separate storage from page and sync code (D58 option A):
     `createStore(gm)` (cache, outboxes, view, record, flush, unsent entries, confirm, import and export,
     events `ready`, `ownChange`, `serverItems`) and `createSync(store, gm)` (session, send, pull, adopt,
