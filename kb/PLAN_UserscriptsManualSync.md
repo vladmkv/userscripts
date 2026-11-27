@@ -3,7 +3,7 @@
 Companions: [NOTE_Userscripts.md](NOTE_Userscripts.md) (implemented behavior, last full review at v7.24),
 [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md) (earlier sync design, superseded where it conflicts),
 [NOTE_ItemCollector.md](NOTE_ItemCollector.md) (future collector system, separate track).
-Date: 2026-11-17. Status: technical design drafted (2026-11-18), awaiting user review; nothing implemented.
+Date: 2026-11-17. Status (2026-11-27): sync client built and tested (7.39 local, 7.35 published); see Handoff.
 Repository: `.agent-tmp/userscripts` (https://github.com/vladmkv/userscripts).
 
 ## Scope
@@ -22,63 +22,137 @@ journals, change revisions, eviction cutoffs, or 100,000-item retention.
 Working rules: source edits, cloud setup, Git writes, and publishing each need explicit user approval.
 ASCII only, minimal changes, reuse existing helpers and the existing test harness.
 
-## Handoff (2026-11-26)
+## Glossary
 
-Goal: sync the highlighter's seen items and hide marks between the user's browsers (2 PCs, several
-tabs) through Supabase, with a weekly purge; single user.
+Use these terms in this plan, in code comments and in chat; define a new term here before using it.
 
-Where things stand (repo `.agent-tmp/userscripts`, branch `main`, 24 local commits ahead of origin,
-not pushed, script version still 7.33):
-- Done and tested (`npm test`: 196 tests, 189 pass; the 7 failures are pre-existing Cross-Platform
-  Item Links auction tests): task 2 (per-tab outboxes, minute timestamps, 7/180-day purge, migration to
-  `outbox_migrated`, backup v2, merge/restore on the new storage), task 3 (hide-forever button, marks
-  `{ s, m, mt }`), task 4 obsolete, F1 fixed in `supabase/schema.sql` (D50), the client harness (D55a),
-  task 5 rest (backup reminder), and task 7 sync client in slices A-D (D55, D56): sending, pull at load
-  into `cache`, adoption of closed tabs' outboxes, send on hide, leave prompt, status line, Send all,
-  setup and sign-in form, Sync and Locally groups, clock check, database size warning.
-- Chrome checks C1-C9 done (results in "Chrome checks"); decisions D44-D56 recorded.
-- Not done: task 8 (see open questions), task 6 user setup, task 10 Chrome verification, task 11 README
-  setup steps and version bump, task 12a (postponed), tasks 12-13 (future).
-- Not verified in Chrome: the whole sync client (only tested against a fake Supabase in Node), hide-forever
-  button look and click on all 4 sites (ZenMarket cards are links), the new panel groups and setup form.
+Data
+- **item**: one listing on a market site. **Item key**: the item's id as stored (`/` plus id), the key in
+  every item map.
+- **entry**: what is stored per item key: `{ s, m, mt }`. `s` = seen time (first time the item was met,
+  in minutes since 1970). `m` = mark (`hide`, or `none` for a removed mark); `mt` = mark time (minutes).
+- **storage**: Tampermonkey's per-script storage (`GM_getValue`/`GM_setValue`), shared by every tab of
+  the browser. **Storage key**: one named value in it. A write replaces the whole value of one key.
+- **read-modify-write**: read a key, change the value in memory, write it back. **Lost update**: two tabs
+  do read-modify-write on the same key at nearly the same time; the later write erases the earlier one.
+- **race window**: the time in which a lost update can happen: read time + write time + delivery delay
+  (C9: about 70 ms each way at 35,000 items; C1: delivery at most 75 ms; together about 0.2 s).
 
-Decisions that shape the next phase: per-record sync (D42; SQL in `supabase/schema.sql`, the plan
-section's SQL is older); multi-tab rules D43, D47 (send on hide, 3 s / 15 s), D48 (Send all, status
-line), D49 (nothing is sent on window close), D46 (leave prompt), D50 (own sends carry no `base`; only
-resends of adopted closed-tab outboxes do), D51 (sync code inside the highlighter, harness runs one
-script instance per simulated tab), D52/D53 (local storage model), D55/D56 (client behavior). User does
-not want publishing yet.
+Tabs
+- **tab**: one open page where the script runs. **Tab id**: random id kept in the tab object
+  (`seenOutboxId`); it survives a reload of that tab.
+- **tab object**: Tampermonkey's per-tab value (`GM_getTab`/`GM_saveTab`); every tab can read all open
+  tabs' objects with `GM_getTabs`. A closed tab drops out of that list.
+- **open tab / closed tab**: in / not in `GM_getTabs`.
+- **visible / hidden**: the page's `document.visibilityState`. **Throttled**: Chrome delays timers of
+  hidden tabs (aligned to whole seconds; after 5 min hidden, to whole minutes). **Frozen / discarded**:
+  Chrome stops a background tab's script entirely / unloads the tab to save memory.
+- **most recently used tab**: the open tab with the latest last-shown time (D60).
+- **single-writer rule**: every storage key has exactly one tab that writes it (D43). Exceptions:
+  adoption of closed tabs' queues, deletion of empty queues at load, Restore.
 
-Open questions (need the user; the reason work stopped before task 8):
-- Task 8 was written for the snapshot design. Per record: pulled rows with an invalid key are skipped
-  silently today; a server reset (cursor lower than the cache's) stops the pull with an error and no
-  recovery action ("Upload everything again" or "Start from the server", P9); cloud snapshots exist in
-  SQL (`snapshots`, `restore_snapshot`, D41) but have no UI. Which of these to build, and where in the panel.
-- Version number for the release (7.34 or 8.0).
-- Known simulation notes F5, F6 (plan "Simulation") are unanalysed. O7 is D54; its implementation, task 12a,
-  is postponed (the calendar purge of 7/180 days stays until then).
+Local store
+- **queue** (code: outbox): storage key `outbox_<tab id>`: `{ last, base, items }`, the tab's entries not
+  yet confirmed by the server. **Own queue**: the queue of this tab; only this tab writes it. **Closed
+  queue**: a queue whose tab is closed. **Migrated queue**: `outbox_migrated`, the items moved from the
+  pre-sync registry (7.33 and older).
+- **last**: time the owner last wrote its queue. **base**: the cache cursor when the queue was created;
+  sent with marks from closed queues so the server can refuse a mark older than its own (D50).
+- **cache**: storage key `cache`: entries received from the server (all browsers' items) plus the cursor;
+  today also this browser's own confirmed entries merged in after each send (`mergeConfirmed`, to be
+  removed by D60).
+- **cursor**: the highest change number the cache is complete up to.
+- **view**: what the page shows: cache plus all queues merged (larger `s`; later mark time wins).
+- **unsent**: entries in queues. The status line counts them.
 
-Next steps, each test first, one local commit each:
-1. Decide task 8 with the user (see open questions), then build it.
-2. README setup steps (task 11: sign-up, project, `supabase/schema.sql`, user, keep-alive, script setup),
-   without the version bump or push.
-3. User: Supabase setup and real-project check (task 6); Chrome verification of the whole client (task 10),
-   including the 30 s timeout, the `@connect` header, `GM_getTabs` adoption and the leave prompt; then bump
-   version and push.
+Server
+- **server**: the Supabase project, or the local stand-in. **Database**: the server's data; a database
+  id (task 15) will tell two databases apart.
+- **change number**: a number the server gives every change, rising by one per change for the user.
+- **send**: a tab posts its queue: `push_seen` (seen times, chunks of 5,000), then `set_mark` (one per
+  mark). **Confirmed**: the server answered OK for that entry; confirmed entries leave the queue.
+- **pull**: a tab asks the server for all changes after the cache cursor (`pull(since)`). **Pull answer**:
+  the rows plus the new cursor. **Unanswered pull**: the request is out but no answer has arrived (network
+  slow, tab or browser closed). Nothing is written until the answer arrives, so an unanswered pull changes
+  nothing; the next pull asks from the same cursor again.
+- **cache writer** (D60, not built): the one tab allowed to write the cache: the most recently used tab.
+  Others send it a **pull request** (written to their own key).
+- **adoption** (take over): a tab sends a closed queue for its dead owner and deletes it afterwards
+  (closed over 30 s; at load, every 60 s, Send all, sign-in).
+- **please-send signal**: storage key `send_request`; writing it asks every open tab to send its own
+  queue (Send all; since 7.38 also sign-in and the first success after a failure).
+- **retry**: a failed send is tried again after 60 s (network error, timeout, 5xx, 429 only); due time in
+  `sync_retry_at`. **Pause**: `sync_paused`, set when the server clock is more than 10 min off.
+- **set up**: URL, publishable key and session are stored; without them nothing is sent.
 
-Key files: `Cross-Market-Seen-Item-Highlighter.user.js`, `tests/userscripts.test.cjs`,
-`tests/supabase-fake.mjs`, `supabase/schema.sql`, `tests/sql.test.mjs`, `tools/chrome-checks/`, this plan.
-Simulation prototype: Copilot session folder `files\sqltest\sim.mjs` (not in the repo).
+Panel and tools
+- **status line**: `Sync: ...` at the top of the panel. **Send all**: button: adopt every closed queue
+  and send the please-send signal. **Storage group**: read-only list of storage keys (copy button).
+  **Verbose log**: per-tab trace in `debug_log_<tab id>` (newest 3,000 lines), downloadable.
+- **backup / restore**: download / load a JSON file of all entries (format v2; v1 old exports load too).
+- **local stand-in**: `tools/supabase-local/server.mjs`, the server on this PC (127.0.0.1:54321).
+  **Fake Supabase**: the same code used inside tests (`tests/supabase-fake.mjs`).
+- **Chrome check Cn**: a measurement in `tools/chrome-checks/Sync-Chrome-Checks.user.js`; results go to
+  the **log server** `tools/chrome-checks/server.mjs` (127.0.0.1:8787, file `results.jsonl`).
+- **mutation check**: break the new code on purpose, see the new test fail, revert.
+- **Dn** decision, **task n** plan task, **Fn** simulation finding, **Cn** Chrome check.
 
-Constraints and pitfalls: test first; local commits only, no push or publish without approval; ASCII
-only; PowerShell: `R` is an alias (do not name helper functions `R`), .NET file APIs need absolute
-paths; `npm test` output contains the "i" info symbol, filter with `'^\S+ (tests|pass|fail|todo) \d+'`;
-never run a mutation, its test run and its revert in one parallel tool batch (they race); in tests,
-`await syncScan(...)` waits for the load-time pull, plain `scan(...)` does not (call `await server.idle()`).
+## Handoff (2026-11-27)
 
-First message for the new chat: "Continue the seen-item sync: read the Handoff in
-.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md, then ask me the open task 8 questions, test
-first, local commits only. Task 12a (purge by active days, D54) is postponed."
+Goal: sync the highlighter's seen items and marks between the user's browsers (2 PCs, many tabs) through
+Supabase; local first (works without a server), nothing is ever deleted automatically (D57), backup and
+restore of everything including old v1 exports.
+
+Where things stand (repo `.agent-tmp/userscripts`, branch `main`):
+- Published: 7.35 (origin/main). Local and not pushed: 9 commits: 7.36 retry countdown, 7.37 click to
+  copy any panel line, 7.38 please-send signal on sign-in and recovery, 7.39 verbose log, auction test
+  fixes, a flaky-test fix, plan updates, Chrome checks 0.3 (C10, C11). The user declined to push 7.39 so
+  far; ask before pushing.
+- Tests: last full run 213 tests, 210 pass, 0 fail, 3 todo (2 database-switch scenarios and the SQL
+  database-id test, task 15).
+- Verified by the user in Chrome against the local stand-in: upgrade (42,536 items in the migrated
+  queue), sign-in, sending, retry countdown, Storage group. Not verified in Chrome: the real Supabase
+  project (task 6), C10, C11.
+- Running: the local stand-in (node, PID 6664, 127.0.0.1:54321, data in `tools/supabase-local/data`);
+  setup values URL `http://127.0.0.1:54321`, key `local-publishable-key`, email `me@example.com`,
+  password `local-password`. Stop it only when the user asks.
+
+Decisions (dates in the Decisions table): D55-D56 client; D57 no automatic deletion; D58 store/sync
+factories; D59 server wins for marks on a database switch, database id plus metadata; D60 (2026-11-27) one cache writer = most recently used tab, pull requests, confirmed
+entries stay tagged in their queue until the cursor covers them. Single-writer rule confirmed by the
+user 2026-11-27 (storage keys with one writer are safe; the cache is the one key with several writers).
+
+Open (need the user):
+- 7.40, asked for but details unconfirmed: status line shows this tab's count plus `(+N in other tabs)`;
+  retry after a random 10-20 s instead of 60 s for network and server errors; the `online` event sends at
+  once; the end of a pause sends the please-send signal.
+- Task 8 (invalid cloud data, server reset recovery, cloud snapshots UI) not decided.
+
+Next steps, each with its check:
+1. User runs C11, then C10 in Chrome (paste the check script into Tampermonkey, `node
+   tools/chrome-checks/server.mjs`, 3-5 matched tabs, press the button in one tab, keep it visible, others
+   hidden; C11 takes 12 min). Check: `C11-summary` and `C10-summary` lines in
+   `tools/chrome-checks/results.jsonl`; record them in "Chrome checks".
+2. 7.40 after the user confirms the details. Check: new tests fail before, pass after (mutation check).
+3. Tasks 19 and 20 (D60), test first, steps listed in task 19. Check: the multi-tab tests listed there.
+4. Task 15 fix (database id, cache hand-over, `baseDb`). Check: the 3 todo tests pass.
+5. Push and README (task 11) when the user approves.
+
+Key files: `Cross-Market-Seen-Item-Highlighter.user.js` (`createTrace`, `createStore`, `createSync`,
+page code), `tests/userscripts.test.cjs`, `tests/supabase-fake.mjs`, `supabase/schema.sql`,
+`tests/sql.test.mjs`, `tools/supabase-local/server.mjs`, `tools/chrome-checks/`, this plan (Tasks 14-20
+near the end, Decisions table near the top).
+
+Constraints and pitfalls: test first, one local commit per step, no push without approval; ASCII only;
+the user wants plain words and this glossary's terms; files are CRLF; `npm test` output has the "i" info
+symbol, filter with `'^\S+ (tests|pass|fail|todo) \d+'`; never run a mutation, its test and its revert in
+one parallel tool batch; `await syncScan(...)` waits for the load-time pull, plain `scan(...)` does not;
+tab ids are random, so sort expected key lists in tests.
+
+First message for the new chat: "Continue the seen-item sync: read the Glossary and Handoff in
+.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md. Use only glossary terms. Start with 7.40: confirm
+its details with me, then test first, local commits only."
+
 ## Decisions
 
 Current decisions only; the Devlog keeps the dated history, including superseded choices. Details are
@@ -143,6 +217,7 @@ in the sections named in the last column.
 | D58 | 11-26 | Order and structure (user): storage separated as option A (one file, `createStore(gm)` and `createSync(store, transport)` factories, page code uses only their interfaces); order 14, then the task 15 scenario tests, then the task 16 refactor under green tests, then the task 15 fix. | Keeps one install (D51); tests guard the refactor. | Tasks 14-16 |
 | D57 | 11-26 | No automatic deletion (user): nothing is purged by age, locally or on the server; no per-outbox cap; Restore and Merge keep every entry of a backup file. Forgetting old items becomes a user action later (not designed yet). Supersedes D2, D7, D8, D54 and the 60,000 cap. | User wants to keep everything and decide himself. | Task 14 |
 | D56 | 11-26 | Client slices B-D. Cache: server rows replace cache entries, `cursor` = last pulled change number; pull once per page load; confirmed sends are merged into the cache after a send with the cursor unchanged (F2), so an offline reload still shows them. Pulled rows reach the page at once (hidden by the next scan; an item this tab met this visit stays visible; a pulled unmark clears a mark that came from the cache). A cursor below the cache's means a server reset: the pull stops with an error and writes nothing; no recovery action yet. Outbox `base` = the cache cursor when the outbox was created, kept while it has entries; a closed tab's marks are resent with it. Adoption: tab not in `GM_getTabs`, last write over 30 s ago, at load and every 60 s; Send all skips the age; the outbox is deleted only if its owner did not write it again meanwhile. Send when the tab becomes hidden; `beforeunload` tries one more send and asks to confirm only when sync is set up and something is unsent, never for the script's own reload. Status line and Send all stay at the top level of the panel (D48 over D33), counted from all outboxes (recomputed at most every 5 s); the `Sync - ...` group holds the setup form (URL must be `https://<project>.supabase.co`; the password is used once); `Locally` replaces `Manage data`. Clock: a server `Date` more than 10 minutes away pauses sending (`sync_paused`) until a pull at load is within tolerance. Panel warns above 400 MB database. Backup reminder: line and `Back up now` button when the last download is over 1 day old, or `never` when items exist. | Each slice was needed for the S1-S6 scenarios and the Chrome-check findings. | Client |
+| D59 | 11-26 | Database switch (user, task 15): marks follow "server wins" (a carried-over mark is sent with base 0, so the server keeps its own); manual conflict resolution is a possible later option. Each database gets an id plus metadata (created at, schema version), returned by `pull`, so the cache knows which database it belongs to. | Going back and forth between databases must neither lose items nor reuse a cursor from another database. | Task 15 |
 | D60 | 11-27 | Cache with one writer (user, option 1 of 4): only the cache writer tab writes `cache`. The writer is the most recently used open tab (user, 2026-11-27; replaces "oldest tab"): each tab saves the time it was last shown (`visibilitychange` to visible, or visible at load) in its own tab object (`GM_saveTab`, one writer); rank = (last shown, then load time), so a tab opened in the background never outranks the tab in front. Before writing the cache the writer checks it still ranks first; otherwise it drops the result (the new writer pulls anyway). Reasons over "oldest": the tab in front is awake (not throttled, frozen or discarded) and is the tab that needs fresh data; the writer changes only at human speed (tab switches), and an overlap needs a pull answer within the tab-object delivery delay of a switch. Closing the whole browser loses at most an unanswered pull (cache and cursor unchanged). Other tabs ask for a pull by writing their own key (request counter); the writer serves requests one at a time and folds pending ones into one pull. Confirmed own entries stay in the owner's outbox tagged with the server change number and are not counted as unsent; the owner drops them once the cache cursor reaches that number; `mergeConfirmed` goes. Restore's cache deletion also becomes a request to the writer. A closed writer drops out of `GM_getTabs` and the next ranked tab takes over; a hidden writer (browser minimized, user in another app) must still answer requests from background tabs that auto-reload (C11). Only a hand-over moment can have two writers; the cursor rule repairs that. | Applies the single-writer rule (D43) to the cache; queued requests remove the broadcast and browser-start races (task 19 enumeration). Rejected writer rules: oldest tab (often hidden for hours), newest tab (often opened in the background; changes on every new tab, many times at browser start), lowest tab id (changes at random). Rejected: time slots per tab rank (ranks shift as tabs open or close; Chrome aligns background timers to whole seconds or minutes), a lock key (no atomic check-and-set; the lock itself has many writers), random delay only (collisions rarer, not gone), per-tab caches (N x 1.3 MB). | Tasks 19, 20 |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
