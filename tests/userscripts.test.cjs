@@ -2451,6 +2451,18 @@ test('Buyee closing countdown parses JST and follows changed or replaced closing
     assert.equal(countdown.hidden, true);
 });
 
+test('auction price comes from the Current Price block, not from other price blocks', () => {
+    const context = {};
+    vm.runInNewContext(itemLinksSource.replace('    renderPanel();', '    globalThis.api = { readAuctionDetails };'), context);
+    const block = (label, text) => ({
+        querySelector: selector => (selector === 'dt' ? { textContent: ` ${label} ` } : selector === '.price' ? { textContent: text } : null)
+    });
+    const pageWith = blocks => ({ querySelectorAll: selector => (selector === 'dl.current_price' ? blocks : []) });
+    const { readAuctionDetails } = context.api;
+    assert.equal(readAuctionDetails(pageWith([block('Buyout Price', '9,999 YEN'), block('Current Price', '1,234 YEN (Tax 0 yen)')])).price, '1,234 YEN');
+    assert.equal(readAuctionDetails(pageWith([block('Buyout Price', '9,999 YEN')])).price, null, 'no Current Price block, no price');
+});
+
 test('closing-time parsing rejects invalid dates and countdown handles days and partial seconds', () => {
     const context = {};
     vm.runInNewContext(itemLinksSource.replace('    renderPanel();',
