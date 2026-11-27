@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Sync Chrome Checks (throwaway)
 // @namespace    sync-chrome-checks
-// @version      0.2
+// @version      0.3
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/tools/chrome-checks/Sync-Chrome-Checks.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/tools/chrome-checks/Sync-Chrome-Checks.user.js
-// @description  Measures Tampermonkey storage, tab list, timers, page events, and requests for the sync design (checks C1-C10). Remove after use.
+// @description  Measures Tampermonkey storage, tab list, timers, page events, and requests for the sync design (checks C1-C11). Remove after use.
 // @match        *://*.buyee.jp/*
 // @match        *://zenmarket.jp/*
 // @match        *://neokyo.com/*
@@ -72,6 +72,7 @@
         add('C7 requests', c7Run);
         add('C9 storage size', c9Run);
         add('C10 writers 60s', c10Start);
+        add('C11 hidden reply 12min', c11Start);
         add('Clear test keys', clearKeys);
     }
 
@@ -231,7 +232,7 @@
     }
 
     function clearKeys() {
-        const keys = GM_listValues().filter(k => /^(c1|c2_|c5_last_|c9_|c10_)/.test(k));
+        const keys = GM_listValues().filter(k => /^(c1|c2_|c5_last_|c9_|c10_|c11_)/.test(k));
         keys.forEach(k => GM_deleteValue(k));
         log(`cleared ${keys.length} keys`);
     }
@@ -327,6 +328,106 @@
             log(`C10 summary: ${JSON.stringify(summary)}`);
         }, 5000);
     }
+
+    // ---------- C11: does a hidden tab answer requests, and do its heartbeats keep time? ----------
+    // For the highlighter's single cache writer (D60). The starting tab stays visible and writes a request every
+    // 20 s; every other tab answers it after a real request to the log server (like a pull) by writing its own
+    // answer key. Every tab writes a heartbeat every 10 s. Runs 12 min, so hidden tabs pass Chrome's 5-minute
+    // mark for heavy timer throttling. At the end the starter also lists tabs that GM_getTabs still shows but
+    // that stopped answering (frozen or discarded).
+    const C11_RUN_MS = 12 * 60000, C11_ASK_MS = 20000, C11_BEAT_MS = 10000, C11_LONG_HIDDEN_MS = 5 * 60000;
+    let c11 = null;
+    let hiddenSince = document.visibilityState === 'hidden' ? Date.now() : null;
+    document.addEventListener('visibilitychange', () => {
+        hiddenSince = document.visibilityState === 'hidden' ? (hiddenSince ?? Date.now()) : null;
+    });
+    const hiddenMs = () => (hiddenSince === null ? 0 : Date.now() - hiddenSince);
+
+    function c11Start() {
+        GM_listValues().filter(k => k.startsWith('c11_')).forEach(k => GM_deleteValue(k));
+        const run = { id: Math.random().toString(36).slice(2, 8), at: Date.now() + 2000, starter: tabId };
+        GM_setValue('c11_start', run);
+        c11Begin(run, true);
+    }
+
+    function c11Begin(run, isStarter) {
+        if (c11 && c11.run.id === run.id) return;
+        const state = c11 = { run, isStarter, end: run.at + C11_RUN_MS, asked: 0, tabs: {} };
+        log(`C11 ${run.id}: runs 12 min${isStarter ? '; keep this tab visible, leave the others hidden' : ''}`);
+        setTimeout(() => {
+            const beat = setInterval(() => {
+                if (Date.now() >= state.end) { clearInterval(beat); return; }
+                GM_setValue(`c11_hb_${tabId}`, { run: run.id, t: Date.now(), hiddenMs: hiddenMs() });
+            }, C11_BEAT_MS);
+            if (!isStarter) return;
+            const ask = setInterval(() => {
+                if (Date.now() >= state.end) { clearInterval(ask); return; }
+                GM_setValue('c11_req', { run: run.id, n: ++state.asked, t: Date.now() });
+            }, C11_ASK_MS);
+            const watch = setInterval(() => {
+                c11Watch(state);
+                if (Date.now() >= state.end + 15000) { clearInterval(watch); c11Finish(state); }
+            }, 500);
+        }, Math.max(0, run.at - Date.now()));
+    }
+
+    function c11Tab(state, tab) {
+        return state.tabs[tab] ??= { answers: 0, lastN: 0, receive: [], receiveLongHidden: [], total: [], net: {}, maxHiddenMs: 0, lastBeat: 0, gaps: [], gapsLongHidden: [] };
+    }
+
+    function c11Watch(state) {
+        for (const key of GM_listValues()) {
+            const value = GM_getValue(key);
+            if (!value || value.run !== state.run.id) continue;
+            if (key.startsWith('c11_ans_')) {
+                const t = c11Tab(state, key.slice('c11_ans_'.length));
+                if (value.n === t.lastN) continue;
+                t.lastN = value.n; t.answers++;
+                t.receive.push(value.gotAt - value.askedAt);
+                if (value.hiddenMs >= C11_LONG_HIDDEN_MS) t.receiveLongHidden.push(value.gotAt - value.askedAt);
+                t.total.push(value.doneAt - value.askedAt);
+                t.net[value.net] = (t.net[value.net] ?? 0) + 1;
+                t.maxHiddenMs = Math.max(t.maxHiddenMs, value.hiddenMs);
+            } else if (key.startsWith('c11_hb_')) {
+                const t = c11Tab(state, key.slice('c11_hb_'.length));
+                if (value.t === t.lastBeat) continue;
+                if (t.lastBeat) {
+                    t.gaps.push(value.t - t.lastBeat);
+                    if (value.hiddenMs >= C11_LONG_HIDDEN_MS) t.gapsLongHidden.push(value.t - t.lastBeat);
+                }
+                t.lastBeat = value.t;
+                t.maxHiddenMs = Math.max(t.maxHiddenMs, value.hiddenMs);
+            }
+        }
+    }
+
+    function c11Finish(state) {
+        GM_getTabs(tabs => {
+            const listed = Object.values(tabs).map(t => t.id).filter(Boolean);
+            const perTab = Object.fromEntries(Object.entries(state.tabs).map(([tab, t]) => [tab, {
+                answered: tab === tabId ? 'starter' : `${t.answers}/${state.asked}`, lastAnswered: t.lastN, maxHiddenMin: Math.round(t.maxHiddenMs / 6000) / 10,
+                receiveMs: stats(t.receive), receiveLongHiddenMs: stats(t.receiveLongHidden), totalMs: stats(t.total), net: t.net,
+                heartbeatGapMs: stats(t.gaps), heartbeatGapLongHiddenMs: stats(t.gapsLongHidden)
+            }]));
+            const silent = listed.filter(id => id !== tabId && (state.tabs[id]?.lastN ?? 0) < state.asked - 2);
+            const summary = { run: state.run.id, asked: state.asked, listedTabs: listed, listedButSilent: silent, perTab };
+            post('C11-summary', summary);
+            log(`C11 summary: ${JSON.stringify(summary)}`);
+        });
+    }
+
+    GM_addValueChangeListener('c11_start', (key, oldValue, run, remote) => { if (remote && run) c11Begin(run, false); });
+    GM_addValueChangeListener('c11_req', (key, oldValue, req, remote) => {
+        if (!remote || !req || !c11 || c11.run.id !== req.run) return;
+        const gotAt = Date.now(), hidden = hiddenMs();
+        const reply = net => GM_setValue(`c11_ans_${tabId}`, {
+            run: req.run, n: req.n, askedAt: req.t, gotAt, doneAt: Date.now(), net, hiddenMs: hidden, visibility: document.visibilityState
+        });
+        GM_xmlhttpRequest({
+            method: 'GET', url: `${SERVER}/date`, timeout: 10000,
+            onload: () => reply('ok'), onerror: () => reply('error'), ontimeout: () => reply('timeout')
+        });
+    });
 
     GM_addValueChangeListener('c10_start', (key, oldValue, run, remote) => { if (remote && run) c10Begin(run, false); });
     GM_addValueChangeListener('c10_ping', (key, oldValue, value, remote) => {
