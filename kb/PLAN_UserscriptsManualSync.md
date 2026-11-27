@@ -29,8 +29,9 @@ Use these terms in this plan, in code comments and in chat; define a new term he
 Data
 - **item**: one listing on a market site. **Item key**: the item's id as stored (`/` plus id), the key in
   every item map.
-- **entry**: what is stored per item key: `{ s, m, mt }`. `s` = seen time (first time the item was met,
+- **entry**: what is stored per item key: `{ s, m, mt }`. `s` = seen time (first encounter of the item,
   in minutes since 1970). `m` = mark (`hide`, or `none` for a removed mark); `mt` = mark time (minutes).
+- **encounter**: the script finds the item on a page; the first encounter sets `s`.
 - **storage**: Tampermonkey's per-script storage (`GM_getValue`/`GM_setValue`), shared by every tab of
   the browser. **Storage key**: one named value in it. A write replaces the whole value of one key.
 - **read-modify-write**: read a key, change the value in memory, write it back. **Lost update**: two tabs
@@ -42,12 +43,15 @@ Tabs
 - **tab**: one open page where the script runs. **Tab id**: random id kept in the tab object
   (`seenOutboxId`); it survives a reload of that tab.
 - **tab object**: Tampermonkey's per-tab value (`GM_getTab`/`GM_saveTab`); every tab can read all open
-  tabs' objects with `GM_getTabs`. A closed tab drops out of that list.
+  tabs' objects with `GM_getTabs`.
 - **open tab / closed tab**: in / not in `GM_getTabs`.
 - **visible / hidden**: the page's `document.visibilityState`. **Throttled**: Chrome delays timers of
   hidden tabs (aligned to whole seconds; after 5 min hidden, to whole minutes). **Frozen / discarded**:
-  Chrome stops a background tab's script entirely / unloads the tab to save memory.
-- **most recently used tab**: the open tab with the latest last-shown time (D60).
+  Chrome stops a background tab's script entirely / unloads the tab to save memory. **Minimized**: the
+  whole browser window is minimized; all its tabs are hidden and throttled harder (C6: a 60 s timer fired
+  after 47-73 s).
+- **most recently used tab**: the open tab with the latest last-shown time (D60). **Last-shown time**: when
+  the tab last became visible, saved in its tab object (D60, not built).
 - **single-writer rule**: every storage key has exactly one tab that writes it (D43). Exceptions:
   adoption of closed tabs' queues, deletion of empty queues at load, Restore.
 
@@ -56,8 +60,9 @@ Local store
   yet confirmed by the server. **Own queue**: the queue of this tab; only this tab writes it. **Closed
   queue**: a queue whose tab is closed. **Migrated queue**: `outbox_migrated`, the items moved from the
   pre-sync registry (7.33 and older).
-- **last**: time the owner last wrote its queue. **base**: the cache cursor when the queue was created;
-  sent with marks from closed queues so the server can refuse a mark older than its own (D50).
+- **last write time** (`last`): time the owner last wrote its queue. **base**: the cache cursor when the
+  queue was created; sent with marks from closed queues so the server can refuse a mark older than its own
+  (D50).
 - **cache**: storage key `cache`: entries received from the server (all browsers' items) plus the cursor;
   today also this browser's own confirmed entries merged in after each send (`mergeConfirmed`, to be
   removed by D60).
@@ -69,6 +74,11 @@ Server
 - **server**: the Supabase project, or the local stand-in. **Database**: the server's data; a database
   id (task 15) will tell two databases apart.
 - **change number**: a number the server gives every change, rising by one per change for the user.
+
+Sending and pulling (all done by the tabs)
+- **set up**: URL, publishable key and session are stored; without them nothing is sent. **Sign-in**:
+  entering URL, publishable key, email and password in the Sync group; stores the session and starts sync
+  (pull, send, adoption, please-send signal); the password is not kept.
 - **send**: a tab posts its queue: `push_seen` (seen times, chunks of 5,000), then `set_mark` (one per
   mark). **Confirmed**: the server answered OK for that entry; confirmed entries leave the queue.
 - **pull**: a tab asks the server for all changes after the cache cursor (`pull(since)`). **Pull answer**:
@@ -76,24 +86,32 @@ Server
   slow, tab or browser closed). Nothing is written until the answer arrives, so an unanswered pull changes
   nothing; the next pull asks from the same cursor again.
 - **cache writer** (D60, not built): the one tab allowed to write the cache: the most recently used tab.
-  Others send it a **pull request** (written to their own key).
-- **adoption** (take over): a tab sends a closed queue for its dead owner and deletes it afterwards
-  (closed over 30 s; at load, every 60 s, Send all, sign-in).
-- **please-send signal**: storage key `send_request`; writing it asks every open tab to send its own
-  queue (Send all; since 7.38 also sign-in and the first success after a failure; since 7.40 the end of a
-  pause).
+  Others send it a **pull request** (not a Git pull request; written to their own key).
+- **adoption** (take over): a tab sends a closed queue for its closed tab and deletes it afterwards.
+  Triggers: adoption check, Send all, sign-in. **Adoption check** (code: `runOrphanCheck`): every open
+  tab, at load and then every 60 s, adopts the closed queues whose last write time is over 30 s ago (sign-in
+  waits the same; Send all does not wait); a failed adoption is not retried, the next check tries again.
+  **Double adoption**: two tabs send the same closed queue at once; the guard (`adoptingKeys`) works only
+  inside one tab; harmless because sending again is safe, but it wastes requests.
+- **please-send signal** (code: send request): storage key `send_request`; writing it asks every open tab
+  to send its own queue. Writers: Send all; since 7.38 also sign-in and the first success after a failure;
+  since 7.40 the end of a pause.
 - **retry**: a failed send of the own queue is tried again after a random 10-20 s (network error, timeout,
   5xx, session refresh failure) or 60 s (HTTP 429); other errors are not retried. Due time in
-  `sync_retry_at`. The browser's `online` event sends at once and cancels the retry timer (7.40).
+  `sync_retry_at`. **Retry timer**: the tab's timer for the next retry; only the tab whose send failed
+  arms it, every tab shows its countdown from `sync_retry_at`. **Online event**: the browser's `online`
+  event, fired in every tab when the network comes back; each tab sends its own queue at once and cancels
+  its retry timer (7.40). **Last error**: storage key `sync_last_error`, the last failure message, shown
+  in the status line; deleted by the next successful send.
   **Pause**: `sync_paused`, set when the server clock is more than 10 min off; ends when a pull at load is
-  within tolerance, which then sends the own queue and the please-send signal (7.40).
-- **set up**: URL, publishable key and session are stored; without them nothing is sent.
+  within tolerance, which then sends the own queue and writes the please-send signal (7.40).
 
 Panel and tools
 - **status line**: `Sync: ...` at the top of the panel; while entries are unsent `Sync: N not sent (+M in
   other tabs)`: N = this tab's own queue, M = all other queues (other open tabs, closed queues, migrated
-  queue; the bracket is left out when M = 0). **Send all**: button: adopt every closed queue
-  and send the please-send signal. **Storage group**: read-only list of storage keys (copy button).
+  queue; the bracket is left out when M = 0). **Send all**: button: sends the own queue, adopts every
+  closed queue at once and writes the please-send signal. **Storage group**: read-only list of storage
+  keys (copy button).
   **Verbose log**: per-tab trace in `debug_log_<tab id>` (newest 3,000 lines), downloadable.
 - **backup / restore**: download / load a JSON file of all entries (format v2; v1 old exports load too).
 - **local stand-in**: `tools/supabase-local/server.mjs`, the server on this PC (127.0.0.1:54321).
@@ -101,7 +119,7 @@ Panel and tools
 - **Chrome check Cn**: a measurement in `tools/chrome-checks/Sync-Chrome-Checks.user.js`; results go to
   the **log server** `tools/chrome-checks/server.mjs` (127.0.0.1:8787, file `results.jsonl`).
 - **mutation check**: break the new code on purpose, see the new test fail, revert.
-- **Dn** decision, **task n** plan task, **Fn** simulation finding, **Cn** Chrome check.
+- **Dn** decision, **task n** plan task, **Fn** simulation finding.
 
 ## Handoff (2026-11-27)
 
