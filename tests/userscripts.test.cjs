@@ -2476,12 +2476,17 @@ function auctionMonitor(initialClosingTime = '29 Oct 2026 21:52:00') {
     const intervals = new Map();
     let reloads = 0;
     let nextTimer = 0;
-    const makePage = (time, yen = '500', title = 'Auction') => ({
-        title,
-        querySelectorAll: () => [{ querySelector: selector => ({ textContent:
-            selector === '.itemDetail__listName' ? 'Closing Time (JST)' : time }) }],
-        querySelector: () => ({ textContent: `${yen} YEN (Tax 0 yen)` })
-    });
+    const makePage = (time, yen = '500', title = 'Auction') => {
+        const closingRow = { querySelector: selector => ({ textContent:
+            selector === '.itemDetail__listName' ? 'Closing Time (JST)' : time }) };
+        const priceBlock = { querySelector: selector => ({ textContent:
+            selector === 'dt' ? 'Current Price' : `${yen} YEN (Tax 0 yen)` }) };
+        return {
+            title,
+            querySelectorAll: selector => selector === 'dl.current_price' ? [priceBlock] : [closingRow],
+            querySelector: () => ({ textContent: `${yen} YEN (Tax 0 yen)` })
+        };
+    };
     const page = makePage(initialClosingTime, '500', 'Auction item');
     const location = new URL('https://buyee.jp/item/jdirectitems/auction/x1248934501');
     location.reload = () => { reloads++; };
