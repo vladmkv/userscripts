@@ -1427,7 +1427,7 @@ test('verbose log: off by default; when on, each tab logs its own lines and Down
     server.offline = false;
     findByAction(first.body, 'send-all').listeners.click();
     await server.idle();
-    assert.deepEqual(logKeys(storage), [`debug_log_${first.tab().seenOutboxId}`, 'debug_log_second'], 'one log per tab');
+    assert.deepEqual(logKeys(storage), [`debug_log_${first.tab().seenOutboxId}`, 'debug_log_second'].sort(), 'one log per tab');
     findByAction(first.body, 'log-download').listeners.click();
     const text = await first.blobs.at(-1).text();
     assert.match(text, /^# Cross-Market Seen Item Highlighter \d+\.\d+ verbose log/);
