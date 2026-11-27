@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.36
+// @version      7.37
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -1376,6 +1376,18 @@
         updatePanel();
     }
 
+    // A click on a text line copies it, for pasting the panel state into a report; the line flashes briefly.
+    function makeCopyable(element) {
+        element.setAttribute('data-copy', 'true');
+        element.setAttribute('title', 'Click to copy');
+        element.addEventListener('click', () => {
+            if (!element.textContent) return;
+            gm.setClipboard(element.textContent);
+            element.style.backgroundColor = '#e5f3e8';
+            setTimeout(() => { element.style.backgroundColor = ''; }, 600);
+        });
+    }
+
     function ensurePanel() {
         if (panelElements || !document.body) return;
         const host = document.createElement('div');
@@ -1398,6 +1410,7 @@
             .data-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
             .storage-view { margin-top: 6px; white-space: pre-wrap; word-break: break-all; font: 11px/1.35 Consolas, monospace; }
             button.small { min-height: 22px; margin-top: 4px; padding: 1px 8px; font-size: 11px; }
+            [data-copy] { cursor: copy; }
             input { box-sizing: border-box; width: 100%; min-height: 28px; padding: 4px 6px; border: 1px solid #777; border-radius: 3px; font: inherit; }
         `;
         const panel = document.createElement('section');
@@ -1469,6 +1482,8 @@
         storageCopy.className = 'small';
         storageMenu.append(storageSummary, storageView, storageCopy);
         storageMenu.addEventListener('toggle', renderStorageView);
+        [total, hidden, pending, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, setupMessage, storageView]
+            .forEach(makeCopyable);
         panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);

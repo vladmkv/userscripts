@@ -1356,6 +1356,28 @@ test('storage view: Copy puts the version, the time, the total and every storage
     assert.equal(findByAction(tab.body, 'storage-copy').textContent, 'Copied');
 });
 
+test('panel: clicking any text line copies it; buttons and group titles keep their own clicks', () => {
+    const storage = migrated({ outbox_old: outbox({ '/m2': { s: minuteNow() } }) });
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser() });
+    const lines = [];
+    const collect = node => {
+        if (node.tag === 'p') lines.push(node);
+        [...(node.children || []), node.shadowRoot].filter(Boolean).forEach(collect);
+    };
+    collect(tab.body);
+    assert.ok(lines.length >= 9, `${lines.length} text lines`);
+    assert.deepEqual(lines.filter(line => line.attributes['data-copy'] !== 'true'), [], 'every text line is copyable');
+    const total = lines.find(line => line.textContent.startsWith('Stored items'));
+    total.listeners.click();
+    assert.deepEqual(tab.clipboard, ['Stored items: 1']);
+    const menu = storageMenu(tab);
+    menu.open = true;
+    menu.listeners.toggle();
+    findByAction(tab.body, 'storage-view').listeners.click();
+    assert.equal(tab.clipboard.at(-1), storageLines(tab).join('\n'));
+    assert.equal(findByAction(tab.body, 'backup').attributes['data-copy'], undefined);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
