@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.38
+// @version      7.39
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -96,6 +96,9 @@
     const SYNC_URL_PATTERN = /^(?:https:\/\/[a-z0-9-]+\.supabase\.co|http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5})$/;
     const DATABASE_WARNING_BYTES = 400 * 1024 * 1024;
     const LAST_BACKUP_KEY = 'last_backup_download_at';
+    const DEBUG_VERBOSE_KEY = 'debug_verbose';
+    const DEBUG_LOG_PREFIX = 'debug_log_';
+    const DEBUG_LOG_MAX_LINES = 3000;
     const BACKUP_REMINDER_MS = 24 * 60 * 60 * 1000;
 
     function isBuyeeSite() {
@@ -228,9 +231,46 @@
         return items;
     }
 
+    function plural(count, word) {
+        return `${count} ${count === 1 ? word : word.endsWith('y') ? `${word.slice(0, -1)}ies` : `${word}s`}`;
+    }
+
+    // Verbose log, off by default. Each tab keeps its own newest lines under debug_log_<tab>, so tabs never
+    // overwrite each other; lines before the tab id is known wait in memory. Logging never breaks the page.
+    function createTrace(gm) {
+        let tabId = null;
+        const early = [];
+        const enabled = () => gm.getValue(DEBUG_VERBOSE_KEY, false) === true;
+        function write(lines) {
+            const key = DEBUG_LOG_PREFIX + tabId;
+            const stored = gm.getValue(key, []);
+            gm.setValue(key, (Array.isArray(stored) ? stored : []).concat(lines).slice(-DEBUG_LOG_MAX_LINES));
+        }
+        function trace(text) {
+            try {
+                if (!enabled()) return;
+                const line = [Date.now(), String(text)];
+                if (tabId === null) early.push(line);
+                else write([line]);
+            } catch (error) {
+                // A failing log write must not stop sync or the page.
+            }
+        }
+        trace.setTab = id => {
+            tabId = id;
+            const waiting = early.splice(0);
+            try {
+                if (waiting.length > 0 && enabled()) write(waiting);
+            } catch (error) {
+                // Same as above.
+            }
+        };
+        return trace;
+    }
+
     // Item storage: the server cache plus one outbox per tab, kept in Tampermonkey storage. It knows nothing
     // about pages or the server; gm holds the Tampermonkey storage and tab functions it needs.
-    function createStore(gm) {
+    function createStore(gm, trace = () => {}) {
         const knownKeys = new Set();
         // Latest known mark per item: { m, mt }; mt 0 means the mark came from the cache or the server.
         const currentMarks = new Map();
@@ -259,6 +299,7 @@
                 const stored = readItems(gm.getValue(storeKey, null), now);
                 if (deleteEmptyOutboxes && isOutboxKey(storeKey) && Object.keys(stored).length === 0) {
                     gm.deleteValue(storeKey);
+                    trace(`deleted empty ${storeKey} at load`);
                     return;
                 }
                 Object.entries(stored).forEach(([key, entry]) => mergeEntry(items, key, entry));
@@ -327,8 +368,12 @@
             gm.addValueChangeListener(storeKey, (changedKey, oldValue, newValue, remote) => {
                 if (!remote) return;
                 invalidateUnsentCount();
-                if (changedKey === ownOutboxKey) ownItems = readItems(newValue, nowMinute());
-                else addKnownKeys(newValue);
+                if (changedKey === ownOutboxKey) {
+                    ownItems = readItems(newValue, nowMinute());
+                    trace(`own queue replaced by another tab, now ${plural(Object.keys(ownItems).length, 'entry')}`);
+                } else {
+                    addKnownKeys(newValue);
+                }
             });
         }
 
@@ -346,11 +391,13 @@
                 writeRetryDelay = 5000;
                 lastWriteError = '';
                 invalidateUnsentCount();
+                trace(`queue: wrote ${plural(entries.length, 'change')}, now ${plural(Object.keys(items).length, 'entry')}`);
                 emit('ownChange');
             } catch (error) {
                 writeRetryAt = Date.now() + writeRetryDelay;
                 writeRetryDelay = Math.min(writeRetryDelay * 2, 60000);
                 const errorKey = `${error?.name || 'Error'}: ${error?.message || error}`;
+                trace(`queue: writing ${plural(entries.length, 'change')} failed (${errorKey}), retry in ${writeRetryAt - Date.now()} ms`);
                 if (errorKey !== lastWriteError) {
                     console.error(`[Cross-Market Seen Item Highlighter] Saving ${entries.length} seen items failed; will retry.`, error);
                     lastWriteError = errorKey;
@@ -367,6 +414,7 @@
                 }
                 ownOutboxKey = OUTBOX_PREFIX + tab.seenOutboxId;
                 ownItems = readItems(gm.getValue(ownOutboxKey, null), nowMinute());
+                trace(`own queue ${ownOutboxKey}: ${plural(Object.keys(ownItems).length, 'entry')} at load`);
                 subscribe(ownOutboxKey, false);
                 flush();
                 emit('ready');
@@ -376,20 +424,25 @@
         // Entries changed since they were sent stay for the next send.
         function removeConfirmed(confirmed) {
             const items = { ...ownItems };
-            let removed = false;
+            let removed = 0;
             confirmed.forEach(([key, sent]) => {
                 const current = items[key];
                 if (current && current.s === sent.s && current.m === sent.m && current.mt === sent.mt) {
                     delete items[key];
-                    removed = true;
+                    removed++;
                 }
             });
-            if (!removed) return;
+            const changed = confirmed.length - removed;
+            if (removed === 0) {
+                if (changed > 0) trace(`queue: kept ${plural(changed, 'entry')} changed while being sent`);
+                return;
+            }
             invalidateUnsentCount();
             try {
                 if (Object.keys(items).length === 0) gm.deleteValue(ownOutboxKey);
                 else writeOwnOutbox(items);
                 ownItems = items;
+                trace(`queue: removed ${removed} confirmed${changed > 0 ? `, kept ${changed} changed while being sent` : ''}, now ${plural(Object.keys(items).length, 'entry')}`);
             } catch (error) {
                 console.error('[Cross-Market Seen Item Highlighter] Removing sent items from the outbox failed; they will be sent again.', error);
             }
@@ -402,6 +455,7 @@
             const received = Object.entries(rows).filter(([key]) => isValidKey(key)).map(([key, row]) => [key, normalizeEntry(row, now)]);
             received.forEach(([key, entry]) => { items[key] = entry; });
             writeOutbox(CACHE_KEY, items, { cursor });
+            trace(`cache: ${plural(received.length, 'row')} from the server, cursor ${cursor}, now ${plural(Object.keys(items).length, 'item')}`);
             received.forEach(([key, entry]) => {
                 knownKeys.add(key);
                 if (entry.m !== undefined) noteMark(key, entry);
@@ -421,6 +475,7 @@
                 items[key] = merged;
             });
             writeOutbox(CACHE_KEY, items, { cursor: cacheCursor() });
+            trace(`cache: merged ${confirmed.length} confirmed, now ${plural(Object.keys(items).length, 'item')}`);
         }
 
         // Replaces this tab's outbox. Result: 'ok', 'not-ready', 'restored-previous' (saving failed, the old
@@ -513,20 +568,30 @@
             },
             // With last given, the outbox is deleted only if nobody wrote it since it was read.
             deleteOutbox(key, last) {
-                if (last !== undefined && gm.getValue(key, null)?.last !== last) return;
+                if (last !== undefined && gm.getValue(key, null)?.last !== last) {
+                    trace(`kept ${key}: written again while it was being sent`);
+                    return;
+                }
                 gm.deleteValue(key);
                 invalidateUnsentCount();
+                trace(`deleted ${key}`);
             },
             // Entries in every outbox of this browser, recomputed at most every few seconds.
             countUnsent() {
                 if (Date.now() - unsentCountAt > UNSENT_COUNT_MAX_AGE_MS) {
                     const now = nowMinute();
-                    unsentCount = gm.listValues().filter(isOutboxKey)
-                        .reduce((sum, key) => sum + Object.keys(readItems(gm.getValue(key, null), now)).length, 0);
+                    const counts = gm.listValues().filter(isOutboxKey)
+                        .map(key => [key, Object.keys(readItems(gm.getValue(key, null), now)).length]);
+                    const total = counts.reduce((sum, [, count]) => sum + count, 0);
+                    if (total !== unsentCount || unsentCountAt === 0) {
+                        trace(`unsent count ${total} (${counts.map(([key, count]) => `${key}${key === ownOutboxKey ? ' this tab' : ''}: ${count}`).join(', ') || 'no queues'})`);
+                    }
+                    unsentCount = total;
                     unsentCountAt = Date.now();
                 }
                 return unsentCount;
             },
+            tabId: () => (ownOutboxKey ? ownOutboxKey.slice(OUTBOX_PREFIX.length) : null),
             cacheCursor,
             applyServerRows,
             mergeConfirmed,
@@ -576,12 +641,13 @@
 
     // Sync client: sends this browser's outboxes to the server and pulls server changes into the store. It uses
     // only the store interface; gm holds the Tampermonkey request, tab list and settings functions it needs.
-    function createSync(store, gm) {
+    function createSync(store, gm, trace = () => {}) {
         let sendTimerHandle = null;
         let firstUnsentAt = 0;
         let sendInFlight = false;
         let sendAgain = false;
         let lastSyncWarning = '';
+        let lastStatusText = '';
         let databaseBytes = 0;
         const adoptingKeys = new Set();
         const changeListeners = [];
@@ -715,7 +781,8 @@
         }
 
         // Every other open tab sends its own queue when this key changes (Tampermonkey delivers it to hidden tabs too).
-        function askOpenTabsToSend() {
+        function askOpenTabsToSend(reason) {
+            trace(`send request sent (${reason})`);
             gm.setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
         }
 
@@ -726,7 +793,7 @@
             if (recovered) gm.deleteValue(SYNC_LAST_ERROR_KEY);
             if (gm.getValue(SYNC_RETRY_AT_KEY, null) !== null) gm.deleteValue(SYNC_RETRY_AT_KEY);
             lastSyncWarning = '';
-            if (recovered) askOpenTabsToSend();
+            if (recovered) askOpenTabsToSend('first success after a failure');
         }
 
         function mergeIntoCache(confirmedEntries) {
@@ -744,6 +811,7 @@
             if (!target) return;
             try {
                 const cursor = store.cacheCursor();
+                trace(`pull since ${cursor}`);
                 const result = await callRpc(target, 'pull', { since: cursor });
                 if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
                     throw new SyncError('The server answered with an unexpected pull result', false);
@@ -757,20 +825,28 @@
                 if (String(gm.getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) gm.deleteValue(SYNC_LAST_ERROR_KEY);
                 changed();
             } catch (error) {
+                trace(`pull failed: ${describeSyncError(error)}`);
                 recordSyncError(`Pull failed: ${describeSyncError(error)}`);
             }
         }
 
         async function sendOwnOutbox() {
             if (sendInFlight) {
+                if (!sendAgain) trace('send own queue: a send is in flight, will send again after it');
                 sendAgain = true;
                 return;
             }
             const target = settings();
-            if (!target || !store.isReady() || gm.getValue(SYNC_PAUSED_KEY, '')) return;
+            if (!target || !store.isReady()) return;
+            if (gm.getValue(SYNC_PAUSED_KEY, '')) {
+                trace('send own queue: skipped, sync is paused');
+                return;
+            }
             store.flush();
             const entries = store.ownEntries();
             if (entries.length === 0) return;
+            const marks = entries.filter(([, entry]) => entry.m !== undefined).length;
+            trace(`send own queue: ${plural(entries.length, 'entry')} (${entries.length - marks} encounters, ${plural(marks, 'mark')})`);
             sendInFlight = true;
             firstUnsentAt = 0;
             const confirmedEntries = [];
@@ -780,14 +856,17 @@
                     store.removeConfirmed(confirmed);
                     confirmedEntries.push(...confirmed);
                 });
+                trace(`send ok: ${confirmedEntries.length} confirmed`);
                 recordSendSuccess();
                 succeeded = true;
             } catch (error) {
                 recordSyncError(describeSyncError(error));
-                if (error?.retry !== false && !sendTimerHandle) {
+                const retry = error?.retry !== false && !sendTimerHandle;
+                if (retry) {
                     armSendTimer(SEND_RETRY_MS);
                     gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + SEND_RETRY_MS);
                 }
+                trace(`send failed: ${describeSyncError(error)}; ${confirmedEntries.length} confirmed before the failure; ${retry ? 'retry in 60 s' : error?.retry === false ? 'no retry for this error' : 'a send timer is already armed'}`);
             } finally {
                 sendInFlight = false;
             }
@@ -808,13 +887,16 @@
                 store.deleteOutbox(storeKey);
                 return;
             }
+            trace(`send closed queue ${storeKey}: ${plural(entries.length, 'entry')}, base ${base}`);
             adoptingKeys.add(storeKey);
             const confirmedEntries = [];
             try {
                 await pushEntries(target, entries, confirmed => confirmedEntries.push(...confirmed), base);
+                trace(`send closed queue ${storeKey} ok: ${confirmedEntries.length} confirmed`);
                 recordSendSuccess();
                 store.deleteOutbox(storeKey, last);
             } catch (error) {
+                trace(`send closed queue ${storeKey} failed: ${describeSyncError(error)}`);
                 recordSyncError(describeSyncError(error));
             } finally {
                 adoptingKeys.delete(storeKey);
@@ -829,9 +911,13 @@
             gm.getTabs(tabs => {
                 const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
                 const now = Date.now();
-                store.otherOutboxes()
-                    .filter(outbox => !openIds.has(outbox.id) && (skipAgeGuard || now - outbox.last > ORPHAN_MIN_AGE_MS))
-                    .forEach(outbox => sendClosedOutbox(outbox.key));
+                const others = store.otherOutboxes();
+                const closed = others.filter(outbox => !openIds.has(outbox.id));
+                const ready = closed.filter(outbox => skipAgeGuard || now - outbox.last > ORPHAN_MIN_AGE_MS);
+                if (others.length > 0) {
+                    trace(`other queues: ${others.map(outbox => `${outbox.key} ${openIds.has(outbox.id) ? 'open' : 'closed'} ${Math.round((now - outbox.last) / 1000)} s`).join(', ')}; adopting ${ready.length}`);
+                }
+                ready.forEach(outbox => sendClosedOutbox(outbox.key));
             });
         }
 
@@ -842,10 +928,11 @@
 
         // Sends this tab's outbox and the closed tabs' at once, and asks every other open tab to send its own.
         function sendAll() {
+            trace('send all pressed');
             store.flush();
             sendOwnOutbox();
             adoptClosedOutboxes(true);
-            askOpenTabsToSend();
+            askOpenTabsToSend('send all');
         }
 
         function clockText(ms) {
@@ -902,14 +989,17 @@
                 pullAtLoad();
                 scheduleSendAfterChange();
                 adoptClosedOutboxes(false);
-                askOpenTabsToSend();
+                askOpenTabsToSend('sign-in');
+                trace(`signed in to ${url}`);
                 return { ok: true, message: 'Signed in.' };
             } catch (error) {
+                trace(`sign-in failed: ${describeSyncError(error)}`);
                 return { ok: false, message: `Sign-in failed: ${describeSyncError(error)}` };
             }
         }
 
         function signOut() {
+            trace('signed out');
             gm.deleteValue(SYNC_SESSION_KEY);
             gm.deleteValue(SYNC_LAST_ERROR_KEY);
             gm.deleteValue(SYNC_PAUSED_KEY);
@@ -924,7 +1014,9 @@
         });
         store.on('ownChange', scheduleSendAfterChange);
         gm.addValueChangeListener(SEND_REQUEST_KEY, (key, oldValue, newValue, remote) => {
-            if (remote) sendOwnOutbox();
+            if (!remote) return;
+            trace('send request received');
+            sendOwnOutbox();
         });
 
         return {
@@ -941,9 +1033,16 @@
             }),
             status() {
                 const target = settings();
+                const line = target ? statusLine() : null;
+                const summary = summaryText(target);
+                const text = `${line?.text ?? 'no status line'} | ${summary.text}`;
+                if (text !== lastStatusText) {
+                    trace(`status: ${text}`);
+                    lastStatusText = text;
+                }
                 return {
-                    line: target ? statusLine() : null,
-                    summary: summaryText(target),
+                    line,
+                    summary,
                     email: gm.getValue(SYNC_EMAIL_KEY, ''),
                     databaseBytes
                 };
@@ -966,8 +1065,11 @@
         xmlhttpRequest: details => GM_xmlhttpRequest(details),
         setClipboard: text => GM_setClipboard(text, 'text')
     };
-    const store = createStore(gm);
-    const sync = createSync(store, gm);
+    const trace = createTrace(gm);
+    const store = createStore(gm, trace);
+    const sync = createSync(store, gm, trace);
+    store.on('ready', () => trace.setTab(store.tabId()));
+    trace(`page loaded: ${location.pathname}${location.search}`);
     // Load-time snapshot: search pages hide these; fixed so cards do not vanish mid-visit.
     const seenAtPageLoad = new Set(store.loadedKeys());
     // Marked by this tab: shown framed, never hidden, until reload.
@@ -1100,6 +1202,7 @@
         }
         reloadDueAt = 0;
         leavingByScript = true;
+        trace('auto reload');
         location.reload();
     }
 
@@ -1138,7 +1241,11 @@
     // Chrome delivers requests started when the tab becomes hidden or just before it unloads, but not from pagehide.
     // The prompt appears only while sync is set up and something is unsent; the script's own reload never asks.
     function sendBeforeLeaving(event) {
-        if (!sync.isSetUp() || !store.hasUnsent()) return;
+        if (!sync.isSetUp() || !store.hasUnsent()) {
+            trace('leaving: nothing unsent in this tab');
+            return;
+        }
+        trace(`leaving with unsent entries${leavingByScript ? ' (script reload, no prompt)' : ', prompting'}`);
         sync.sendOwn();
         if (leavingByScript) return;
         event.preventDefault();
@@ -1489,7 +1596,12 @@
         storageView.setAttribute('data-action', 'storage-view');
         const storageCopy = createButton('Copy', 'storage-copy', copyStorageView);
         storageCopy.className = 'small';
-        storageMenu.append(storageSummary, storageView, storageCopy);
+        const verboseToggle = createButton('Verbose log: off', 'verbose-toggle', toggleVerboseLog);
+        const logDownload = createButton('Download log', 'log-download', downloadLog);
+        const logCopy = createButton('Copy log', 'log-copy', () => gm.setClipboard(logText()));
+        const logClear = createButton('Clear log', 'log-clear', clearLog);
+        [verboseToggle, logDownload, logCopy, logClear].forEach(button => { button.className = 'small'; });
+        storageMenu.append(storageSummary, storageView, storageCopy, verboseToggle, logDownload, logCopy, logClear);
         storageMenu.addEventListener('toggle', renderStorageView);
         [total, hidden, pending, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, setupMessage, storageView]
             .forEach(makeCopyable);
@@ -1501,7 +1613,7 @@
         document.body.append(host);
         panelElements = {
             host, total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle, reloadToggle, move,
-            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView, storageCopy
+            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView, storageCopy, verboseToggle
         };
         applyPanelSide();
         updateReloadCountdown();
@@ -1551,6 +1663,52 @@
         });
     }
 
+    function toggleVerboseLog() {
+        const on = GM_getValue(DEBUG_VERBOSE_KEY, false) !== true;
+        if (!on) trace('verbose log off');
+        GM_setValue(DEBUG_VERBOSE_KEY, on);
+        if (on) trace(`verbose log on, ${SCRIPT_VERSION}`);
+        updatePanel();
+    }
+
+    function logTime(ms) {
+        const time = new Date(ms);
+        const pad = (value, size = 2) => String(value).padStart(size, '0');
+        return `${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}.${pad(time.getMilliseconds(), 3)}`;
+    }
+
+    // All tabs' logs merged by time; lines starting with # describe the file.
+    function logText() {
+        const lines = [];
+        GM_listValues().filter(key => key.startsWith(DEBUG_LOG_PREFIX)).forEach(key => {
+            const tab = key.slice(DEBUG_LOG_PREFIX.length);
+            const stored = GM_getValue(key, []);
+            (Array.isArray(stored) ? stored : []).forEach(([ms, text]) => lines.push({ ms, text: `[${tab}] ${text}` }));
+        });
+        lines.sort((a, b) => a.ms - b.ms);
+        const first = lines[0] ? new Date(lines[0].ms).toISOString() : 'no lines';
+        return [
+            `# Cross-Market Seen Item Highlighter ${SCRIPT_VERSION} verbose log, exported ${new Date().toISOString()}, first line ${first}`,
+            `# This tab: ${store.tabId()}, stored items: ${store.size()}, verbose ${GM_getValue(DEBUG_VERBOSE_KEY, false) === true ? 'on' : 'off'}`,
+            ...lines.map(line => `${logTime(line.ms)} ${line.text}`)
+        ].join('\n');
+    }
+
+    function downloadLog() {
+        const url = URL.createObjectURL(new Blob([logText()], { type: 'text/plain' }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `seen-items-log-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function clearLog() {
+        GM_listValues().filter(key => key.startsWith(DEBUG_LOG_PREFIX)).forEach(key => GM_deleteValue(key));
+    }
+
     function updatePanel() {
         if (!panelElements) return;
         panelElements.total.textContent = `Stored items: ${store.size()}`;
@@ -1588,6 +1746,7 @@
         }
         updateReloadCountdown();
         renderStorageView();
+        panelElements.verboseToggle.textContent = `Verbose log: ${GM_getValue(DEBUG_VERBOSE_KEY, false) === true ? 'on' : 'off'}`;
     }
 
     function isAtPageBottom() {
@@ -1892,6 +2051,7 @@
     window.addEventListener('scroll', runStateEngineSafely);
     window.addEventListener('beforeunload', sendBeforeLeaving);
     document.addEventListener('visibilitychange', () => {
+        trace(`tab ${document.visibilityState}`);
         if (document.visibilityState === 'hidden') sync.sendOwn();
     });
     setInterval(runStateEngineSafely, 1500);

@@ -1405,6 +1405,58 @@ test('panel: clicking any text line copies it; buttons and group titles keep the
     assert.equal(findByAction(tab.body, 'backup').attributes['data-copy'], undefined);
 });
 
+const logKeys = storage => Object.keys(storage).filter(key => key.startsWith('debug_log_')).sort();
+const logLines = text => text.split('\n').filter(line => line && !line.startsWith('#'));
+
+test('verbose log: off by default; when on, each tab logs its own lines and Download merges all tabs by time', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const first = await syncScan(server, storage, { browser });
+    await sendNow(first, server);
+    assert.deepEqual(logKeys(storage), [], 'nothing is logged while off');
+    assert.equal(findByAction(first.body, 'verbose-toggle').textContent, 'Verbose log: off');
+    findByAction(first.body, 'verbose-toggle').listeners.click();
+    assert.equal(storage.debug_verbose, true);
+    assert.equal(findByAction(first.body, 'verbose-toggle').textContent, 'Verbose log: on');
+    scan(neokyoUrl, neokyoItem('mSecond'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'second' } });
+    await server.idle();
+    server.offline = true;
+    findByAction(first.body, 'send-all').listeners.click();
+    await server.idle();
+    server.offline = false;
+    findByAction(first.body, 'send-all').listeners.click();
+    await server.idle();
+    assert.deepEqual(logKeys(storage), [`debug_log_${first.tab().seenOutboxId}`, 'debug_log_second'], 'one log per tab');
+    findByAction(first.body, 'log-download').listeners.click();
+    const text = await first.blobs.at(-1).text();
+    assert.match(text, /^# Cross-Market Seen Item Highlighter \d+\.\d+ verbose log/);
+    const lines = logLines(text);
+    const times = lines.map(line => line.slice(0, 12));
+    assert.deepEqual(times, [...times].sort(), 'merged in time order');
+    assert.ok(lines.some(line => line.includes('[second] page loaded')));
+    assert.ok(lines.some(line => /send all pressed/.test(line)));
+    assert.ok(lines.some(line => line.includes('[second]') && /send request received/.test(line)));
+    assert.ok(lines.some(line => line.includes('[second]') && /send own queue: 1 entry/.test(line)));
+    assert.ok(lines.some(line => line.includes('[second]') && /send failed: Network error/.test(line)));
+    assert.ok(lines.some(line => line.includes('[second]') && /send ok: 1 confirmed/.test(line)));
+    assert.ok(lines.some(line => /unsent count \d+ \(/.test(line)));
+});
+
+test('verbose log: Copy puts the merged log on the clipboard and Clear removes every tab\'s log', () => {
+    const storage = migrated({ debug_verbose: true, debug_log_old: [[1, 'from a closed tab']] });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, storage, false, { browser: fakeBrowser() });
+    clickEye(tab);
+    findByAction(tab.body, 'log-copy').listeners.click();
+    const lines = logLines(tab.clipboard.at(-1));
+    assert.match(lines[0], /\[old\] from a closed tab$/);
+    assert.ok(lines.some(line => /queue: wrote 1 change/.test(line)));
+    findByAction(tab.body, 'log-clear').listeners.click();
+    assert.deepEqual(logKeys(storage), []);
+    findByAction(tab.body, 'verbose-toggle').listeners.click();
+    assert.equal(storage.debug_verbose, false);
+});
+
 function createRecommendationCard(pageUrl, hrefEntries, bounds = { top: 100, bottom: 300 }) {
     const anchors = hrefEntries.map(entry => {
         const hasHref = !(entry && typeof entry === 'object' && entry.hasHref === false) && entry !== null && entry !== undefined;
