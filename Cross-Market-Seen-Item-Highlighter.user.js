@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.35
+// @version      7.36
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -90,6 +90,8 @@
     const UNSENT_COUNT_MAX_AGE_MS = 5000;
     const SYNC_EMAIL_KEY = 'sync_email';
     const SYNC_PAUSED_KEY = 'sync_paused';
+    // When the next retry of a failed send is due (ms); shared so every tab can show the countdown.
+    const SYNC_RETRY_AT_KEY = 'sync_retry_at';
     // A Supabase project, or the local stand-in from tools/supabase-local on this PC.
     const SYNC_URL_PATTERN = /^(?:https:\/\/[a-z0-9-]+\.supabase\.co|http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5})$/;
     const DATABASE_WARNING_BYTES = 400 * 1024 * 1024;
@@ -715,6 +717,7 @@
         function recordSendSuccess() {
             gm.setValue(SYNC_LAST_OK_KEY, Date.now());
             if (gm.getValue(SYNC_LAST_ERROR_KEY, null) !== null) gm.deleteValue(SYNC_LAST_ERROR_KEY);
+            if (gm.getValue(SYNC_RETRY_AT_KEY, null) !== null) gm.deleteValue(SYNC_RETRY_AT_KEY);
             lastSyncWarning = '';
         }
 
@@ -773,7 +776,10 @@
                 succeeded = true;
             } catch (error) {
                 recordSyncError(describeSyncError(error));
-                if (error?.retry !== false && !sendTimerHandle) armSendTimer(SEND_RETRY_MS);
+                if (error?.retry !== false && !sendTimerHandle) {
+                    armSendTimer(SEND_RETRY_MS);
+                    gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + SEND_RETRY_MS);
+                }
             } finally {
                 sendInFlight = false;
             }
@@ -839,10 +845,18 @@
             return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
         }
 
+        // ", retry in m:ss" while a retry of a failed send is due; empty otherwise.
+        function retryText() {
+            const left = gm.getValue(SYNC_RETRY_AT_KEY, 0) - Date.now();
+            if (!(left > 0)) return '';
+            const seconds = Math.ceil(left / 1000);
+            return `, retry in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+        }
+
         function statusLine() {
             const count = store.countUnsent();
             const error = gm.getValue(SYNC_LAST_ERROR_KEY, '');
-            if (error) return { text: count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`, className: 'pending' };
+            if (error) return { text: `${count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`}${retryText()}`, className: 'pending' };
             if (count > 0) return { text: `Sync: ${count} not sent`, className: 'sync-warn' };
             const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
             if (!lastOk) return { text: 'Sync: up to date', className: 'sync-ok' };
@@ -851,7 +865,7 @@
 
         function summaryText(target) {
             if (!target) return { text: 'Sync - not set up', className: '' };
-            if (gm.getValue(SYNC_LAST_ERROR_KEY, '')) return { text: 'Sync - failed', className: 'pending' };
+            if (gm.getValue(SYNC_LAST_ERROR_KEY, '')) return { text: `Sync - failed${retryText()}`, className: 'pending' };
             const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
             if (!lastOk) return { text: 'Sync - ready', className: '' };
             return { text: `Sync - last ${clockText(lastOk)}`, className: '' };
@@ -890,6 +904,7 @@
             gm.deleteValue(SYNC_SESSION_KEY);
             gm.deleteValue(SYNC_LAST_ERROR_KEY);
             gm.deleteValue(SYNC_PAUSED_KEY);
+            gm.deleteValue(SYNC_RETRY_AT_KEY);
             if (sendTimerHandle) clearTimeout(sendTimerHandle);
             sendTimerHandle = null;
         }

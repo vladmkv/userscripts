@@ -925,11 +925,33 @@ test('status line: an error is shown with the number of unsent entries; no sync 
     const tab = await syncScan(server, syncStorage(server));
     server.offline = true;
     await sendNow(tab, server);
-    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error');
+    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error, retry in 1:00');
     const unset = await syncScan(server, migrated());
     unset.tick();
     assert.equal(syncStatus(unset), undefined);
     assert.equal(findByAction(unset.body, 'send-all').hidden, true);
+});
+
+test('status line: after a failed send the status line and the Sync title count down to the retry, in every tab', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { browser, now: () => clock.ms });
+    const other = await syncScan(server, storage, { browser, now: () => clock.ms, tab: { seenOutboxId: 'other' } });
+    server.offline = true;
+    await sendNow(tab, server);
+    clock.ms += 15000;
+    tab.tick();
+    other.tick();
+    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 0:45');
+    assert.match(syncStatus(other), /- Network error, retry in 0:45$/, 'other tabs show the same retry time');
+    server.offline = false;
+    clock.ms += 45000;
+    await sendNow(tab, server);
+    tab.tick();
+    assert.match(syncSummary(tab).textContent, /^Sync - last \d\d:\d\d$/);
+    assert.equal(storage.sync_retry_at, undefined);
 });
 
 test('send all: sends this tab, adopts closed tabs at once, and asks the other open tabs to send theirs', async t => {
@@ -1057,10 +1079,10 @@ test('panel: the Sync group title shows the last send time or a failure, and Man
     server.offline = true;
     clickEye(tab);
     await sendNow(tab, server);
-    assert.equal(syncSummary(tab).textContent, 'Sync - failed');
+    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 1:00');
     const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
     const titles = section.children.filter(node => node.tag === 'details').map(node => node.children[0].textContent);
-    assert.deepEqual(titles, ['Sync - failed', 'Locally', 'Storage']);
+    assert.deepEqual(titles, ['Sync - failed, retry in 1:00', 'Locally', 'Storage']);
 });
 
 test('clock check: a server clock more than 10 minutes off stops sending until a pull at load succeeds again', async t => {
