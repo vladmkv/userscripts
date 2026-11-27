@@ -62,6 +62,7 @@ export async function createFakeSupabase({
         offline: false,
         loseResponses: false,
         timeoutResponses: false,
+        failStatus: 0,
         requests: [],
         errors: []
     };
@@ -142,6 +143,10 @@ export async function createFakeSupabase({
         if (headers.apikey !== server.key) {
             log.status = 401;
             return respond(401, { message: 'No API key found in request' });
+        }
+        if (rpcName && server.failStatus) {
+            log.status = server.failStatus;
+            return respond(server.failStatus, { message: 'forced failure' });
         }
         return grant ? handleAuth(grant, body, log) : handleRpc(rpcName, headers, body, log);
     };

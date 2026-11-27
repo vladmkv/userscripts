@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.39
+// @version      7.40
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -80,7 +80,11 @@
     const SYNC_LAST_ERROR_KEY = 'sync_last_error';
     const SEND_DELAY_MS = 3000;
     const SEND_MAX_DELAY_MS = 15000;
-    const SEND_RETRY_MS = 60000;
+    // Random, so tabs that failed together do not all retry at the same moment.
+    const SEND_RETRY_MIN_MS = 10000;
+    const SEND_RETRY_MAX_MS = 20000;
+    // HTTP 429: the server asks for fewer requests.
+    const SEND_RETRY_TOO_MANY_MS = 60000;
     const REQUEST_TIMEOUT_MS = 30000;
     const SESSION_MARGIN_SECONDS = 60;
     const PUSH_CHUNK_SIZE = 5000;
@@ -284,6 +288,7 @@
         let writeRetryDelay = 5000;
         let lastWriteError = '';
         let unsentCount = 0;
+        let ownUnsentCount = 0;
         let unsentCountAt = 0;
 
         const emit = (name, ...args) => listeners[name].forEach(listener => listener(...args));
@@ -587,9 +592,15 @@
                         trace(`unsent count ${total} (${counts.map(([key, count]) => `${key}${key === ownOutboxKey ? ' this tab' : ''}: ${count}`).join(', ') || 'no queues'})`);
                     }
                     unsentCount = total;
+                    ownUnsentCount = counts.find(([key]) => key === ownOutboxKey)?.[1] ?? 0;
                     unsentCountAt = Date.now();
                 }
                 return unsentCount;
+            },
+            // Entries in this tab's own outbox, from the same scan as countUnsent.
+            countOwnUnsent() {
+                this.countUnsent();
+                return ownUnsentCount;
             },
             tabId: () => (ownOutboxKey ? ownOutboxKey.slice(OUTBOX_PREFIX.length) : null),
             cacheCursor,
@@ -629,9 +640,10 @@
     }
 
     class SyncError extends Error {
-        constructor(message, retry = true) {
+        constructor(message, retry = true, status = 0) {
             super(message);
             this.retry = retry;
+            this.status = status;
         }
     }
 
@@ -731,7 +743,7 @@
             }
             if (response.status < 200 || response.status >= 300) {
                 const detail = typeof response.body?.message === 'string' ? `: ${response.body.message.slice(0, 100)}` : '';
-                throw new SyncError(`Server error (HTTP ${response.status})${detail}`, response.status >= 500 || response.status === 429);
+                throw new SyncError(`Server error (HTTP ${response.status})${detail}`, response.status >= 500 || response.status === 429, response.status);
             }
             return response.body;
         }
@@ -821,9 +833,15 @@
                 }
                 store.applyServerRows(result.items, result.cursor);
                 databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
+                const pauseEnded = Boolean(gm.getValue(SYNC_PAUSED_KEY, ''));
                 gm.deleteValue(SYNC_PAUSED_KEY);
                 if (String(gm.getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) gm.deleteValue(SYNC_LAST_ERROR_KEY);
                 changed();
+                if (pauseEnded) {
+                    trace('pause ended');
+                    sendOwnOutbox();
+                    askOpenTabsToSend('pause ended');
+                }
             } catch (error) {
                 trace(`pull failed: ${describeSyncError(error)}`);
                 recordSyncError(`Pull failed: ${describeSyncError(error)}`);
@@ -862,11 +880,12 @@
             } catch (error) {
                 recordSyncError(describeSyncError(error));
                 const retry = error?.retry !== false && !sendTimerHandle;
+                const delay = error?.status === 429 ? SEND_RETRY_TOO_MANY_MS : Math.round(randomBetween(SEND_RETRY_MIN_MS, SEND_RETRY_MAX_MS));
                 if (retry) {
-                    armSendTimer(SEND_RETRY_MS);
-                    gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + SEND_RETRY_MS);
+                    armSendTimer(delay);
+                    gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + delay);
                 }
-                trace(`send failed: ${describeSyncError(error)}; ${confirmedEntries.length} confirmed before the failure; ${retry ? 'retry in 60 s' : error?.retry === false ? 'no retry for this error' : 'a send timer is already armed'}`);
+                trace(`send failed: ${describeSyncError(error)}; ${confirmedEntries.length} confirmed before the failure; ${retry ? `retry in ${Math.round(delay / 1000)} s` : error?.retry === false ? 'no retry for this error' : 'a send timer is already armed'}`);
             } finally {
                 sendInFlight = false;
             }
@@ -935,6 +954,14 @@
             askOpenTabsToSend('send all');
         }
 
+        // The browser is online again: send at once; a failure here arms a new retry.
+        function sendWhenOnline() {
+            trace('browser online');
+            if (sendTimerHandle) clearTimeout(sendTimerHandle);
+            sendTimerHandle = null;
+            sendOwnOutbox();
+        }
+
         function clockText(ms) {
             const time = new Date(ms);
             return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
@@ -950,9 +977,11 @@
 
         function statusLine() {
             const count = store.countUnsent();
+            const own = store.countOwnUnsent();
+            const notSent = `Sync: ${own} not sent${count > own ? ` (+${count - own} in other tabs)` : ''}`;
             const error = gm.getValue(SYNC_LAST_ERROR_KEY, '');
-            if (error) return { text: `${count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`}${retryText()}`, className: 'pending' };
-            if (count > 0) return { text: `Sync: ${count} not sent`, className: 'sync-warn' };
+            if (error) return { text: `${count > 0 ? `${notSent} - ${error}` : `Sync: ${error}`}${retryText()}`, className: 'pending' };
+            if (count > 0) return { text: notSent, className: 'sync-warn' };
             const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
             if (!lastOk) return { text: 'Sync: up to date', className: 'sync-ok' };
             return { text: `Sync: all sent ${clockText(lastOk)}`, className: 'sync-ok' };
@@ -1024,6 +1053,7 @@
             pullAtLoad,
             sendOwn: sendOwnOutbox,
             sendAll,
+            sendWhenOnline,
             signIn,
             signOut,
             savedSetup: () => ({
@@ -2050,6 +2080,7 @@
     window.addEventListener('scroll', () => { lastScrollAt = Date.now(); });
     window.addEventListener('scroll', runStateEngineSafely);
     window.addEventListener('beforeunload', sendBeforeLeaving);
+    window.addEventListener('online', () => sync.sendWhenOnline());
     document.addEventListener('visibilitychange', () => {
         trace(`tab ${document.visibilityState}`);
         if (document.visibilityState === 'hidden') sync.sendOwn();

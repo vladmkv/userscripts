@@ -290,6 +290,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         clearInterval: id => { if (id) intervals[id - 1] = null; }
     };
     if (options.now) context.Date = class extends Date { static now() { return options.now(); } };
+    if (options.random) context.Math = Object.assign(Object.create(Math), { random: options.random });
     vm.runInNewContext(highlighter, context);
     tick();
     const importFile = async (action, text) => {
@@ -535,20 +536,54 @@ test('sending: an entry that changes while the request is in flight is kept and 
     assert.equal((await server.db.query(`select mark from public.sync_item`)).rows[0].mark, 'hide');
 });
 
-test('sending: a failed send keeps the entries, records the error, and retries after 60 s', async t => {
+test('sending: a failed send keeps the entries, records the error, and retries after a new random 10-20 s each time', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = await syncScan(server, storage);
+    const random = { value: 0 };
+    const tab = await syncScan(server, storage, { random: () => random.value });
     server.offline = true;
     await sendNow(tab, server);
     assert.ok(ownOutbox(tab).items['/m42470092884']);
     assert.match(storage.sync_last_error, /network/i);
-    assert.equal(sendTimers(tab).at(-1).ms, 60000);
+    assert.equal(sendTimers(tab).at(-1).ms, 10000);
+    random.value = 0.999999;
+    await sendNow(tab, server);
+    assert.equal(sendTimers(tab).at(-1).ms, 20000, 'the second failure draws a new delay');
     server.offline = false;
     await sendNow(tab, server);
     assert.equal(storage[ownOutboxKey(tab)], undefined);
     assert.equal(storage.sync_last_error, undefined);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
+test('sending: a server error (5xx) is retried after 10-20 s, a 429 (too many requests) after 60 s', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { random: () => 0.5 });
+    server.failStatus = 503;
+    await sendNow(tab, server);
+    assert.match(storage.sync_last_error, /HTTP 503/);
+    assert.equal(sendTimers(tab).at(-1).ms, 15000);
+    server.failStatus = 429;
+    await sendNow(tab, server);
+    assert.match(storage.sync_last_error, /HTTP 429/);
+    assert.equal(sendTimers(tab).at(-1).ms, 60000);
+});
+
+test('sending: the online event sends the own queue at once and cancels the retry timer', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { random: () => 0.5 });
+    server.offline = true;
+    await sendNow(tab, server);
+    const retryTimer = sendTimers(tab).at(-1);
+    assert.equal(retryTimer.ms, 15000);
+    server.offline = false;
+    tab.windowListeners.online.forEach(listener => listener());
+    await server.idle();
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+    assert.equal(storage[ownOutboxKey(tab)], undefined);
+    assert.ok(!sendTimers(tab).includes(retryTimer), 'the retry timer was cleared');
 });
 
 test('sending: requests have a 30 s timeout and a timeout counts as a failed send', async t => {
@@ -905,15 +940,18 @@ test('leaving: the script\'s own auto reload does not prompt but still tries to 
 
 const syncStatus = tab => panelText(tab.body).find(text => text.startsWith('Sync:'));
 
-test('status line: counts unsent entries of every outbox in the browser and shows when all are sent', async t => {
+test('status line: counts this tab\'s unsent entries, the other queues\' in brackets, and shows when all are sent', async t => {
     const server = await newServer(t);
     const clock = { ms: Date.now() };
     const storage = syncStorage(server, { outbox_other: closedOutbox({ '/o1': { s: minuteNow() }, '/o2': { s: minuteNow() } }, { last: clock.ms }) });
     const tab = await syncScan(server, storage, { now: () => clock.ms });
     tab.tick();
-    assert.equal(syncStatus(tab), 'Sync: 3 not sent');
+    assert.equal(syncStatus(tab), 'Sync: 1 not sent (+2 in other tabs)');
     await sendNow(tab, server);
-    assert.equal(syncStatus(tab), 'Sync: 2 not sent');
+    assert.equal(syncStatus(tab), 'Sync: 0 not sent (+2 in other tabs)');
+    const statusNode = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section').children
+        .find(node => node.tag === 'p' && node.textContent.startsWith('Sync:'));
+    assert.equal(statusNode.className, 'sync-warn', 'still amber: other queues have entries');
     clock.ms += 31000;
     orphanChecks(tab).at(-1).callback();
     await server.idle();
@@ -922,10 +960,10 @@ test('status line: counts unsent entries of every outbox in the browser and show
 
 test('status line: an error is shown with the number of unsent entries; no sync line without setup', async t => {
     const server = await newServer(t);
-    const tab = await syncScan(server, syncStorage(server));
+    const tab = await syncScan(server, syncStorage(server), { random: () => 0.5 });
     server.offline = true;
     await sendNow(tab, server);
-    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error, retry in 1:00');
+    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error, retry in 0:15');
     const unset = await syncScan(server, migrated());
     unset.tick();
     assert.equal(syncStatus(unset), undefined);
@@ -937,17 +975,17 @@ test('status line: after a failed send the status line and the Sync title count 
     const clock = { ms: Date.now() };
     const browser = fakeBrowser();
     const storage = syncStorage(server);
-    const tab = await syncScan(server, storage, { browser, now: () => clock.ms });
+    const tab = await syncScan(server, storage, { browser, now: () => clock.ms, random: () => 0.5 });
     const other = await syncScan(server, storage, { browser, now: () => clock.ms, tab: { seenOutboxId: 'other' } });
     server.offline = true;
     await sendNow(tab, server);
-    clock.ms += 15000;
+    clock.ms += 5000;
     tab.tick();
     other.tick();
-    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 0:45');
-    assert.match(syncStatus(other), /- Network error, retry in 0:45$/, 'other tabs show the same retry time');
+    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 0:10');
+    assert.match(syncStatus(other), /- Network error, retry in 0:10$/, 'other tabs show the same retry time');
     server.offline = false;
-    clock.ms += 45000;
+    clock.ms += 10000;
     await sendNow(tab, server);
     tab.tick();
     assert.match(syncSummary(tab).textContent, /^Sync - last \d\d:\d\d$/);
@@ -1011,7 +1049,7 @@ test('send all: while the server is unreachable nothing is lost and the status s
     await server.idle();
     assert.ok(storage.outbox_gone);
     assert.ok(ownOutbox(tab).items['/m42470092884']);
-    assert.match(syncStatus(tab), /^Sync: 2 not sent - /);
+    assert.match(syncStatus(tab), /^Sync: 1 not sent \(\+1 in other tabs\) - /);
 });
 
 const setupField = (tab, name) => findByAction(tab.body, `setup-${name}`);
@@ -1100,16 +1138,16 @@ test('setup: the form is prefilled after a reload and signing out keeps URL, key
 test('panel: the Sync group title shows the last send time or a failure, and Manage data is now Locally', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = await syncScan(server, storage);
+    const tab = await syncScan(server, storage, { random: () => 0.5 });
     await sendNow(tab, server);
     assert.match(syncSummary(tab).textContent, /^Sync - last \d\d:\d\d$/);
     server.offline = true;
     clickEye(tab);
     await sendNow(tab, server);
-    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 1:00');
+    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 0:15');
     const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
     const titles = section.children.filter(node => node.tag === 'details').map(node => node.children[0].textContent);
-    assert.deepEqual(titles, ['Sync - failed, retry in 1:00', 'Locally', 'Storage']);
+    assert.deepEqual(titles, ['Sync - failed, retry in 0:15', 'Locally', 'Storage']);
 });
 
 test('clock check: a server clock more than 10 minutes off stops sending until a pull at load succeeds again', async t => {
@@ -1127,6 +1165,22 @@ test('clock check: a server clock more than 10 minutes off stops sending until a
     assert.equal(storage.sync_last_error, undefined, 'a pull within 10 minutes clears the pause');
     await sendNow(reloaded, server);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+});
+
+test('clock check: the pull at load that ends a pause sends this tab\'s queue at once and asks the other open tabs to send theirs', async t => {
+    const clock = { offsetMs: 20 * 60000 };
+    const server = await newServer(t, { now: () => Date.now() + clock.offsetMs });
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    await syncScan(server, storage, { browser });
+    scan(neokyoUrl, neokyoItem('mB'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'b' } });
+    await server.idle();
+    assert.match(storage.sync_paused, /^Clock is off by 20 minutes/);
+    clock.offsetMs = 5 * 60000;
+    scan(neokyoUrl, neokyoItem('mC'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'c' } });
+    await server.idle();
+    assert.equal(storage.sync_paused, undefined);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mB', '/mC'], 'no send timer had to fire');
 });
 
 test('database size: the panel warns above 400 MB', async t => {
