@@ -954,6 +954,33 @@ test('status line: after a failed send the status line and the Sync title count 
     assert.equal(storage.sync_retry_at, undefined);
 });
 
+test('send all: signing in asks every open tab, also ones opened before, to send its queue', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = migrated();
+    const before = scan(neokyoUrl, neokyoItem('mBefore'), false, true, storage, false, { browser, server });
+    assert.ok(ownOutbox(before).items['/mBefore']);
+    const signing = scan(neokyoUrl, neokyoItem('mSigning'), false, true, storage, false, { browser, server });
+    await signInThroughPanel(signing, server, server);
+    assert.deepEqual(await serverKeys(server), ['/mBefore', '/mSigning']);
+    assert.equal(storage[ownOutboxKey(before)], undefined, 'the background tab emptied its queue');
+});
+
+test('send all: the first successful send after a failure asks every open tab to send its queue', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const first = await syncScan(server, storage, { browser });
+    scan(neokyoUrl, neokyoItem('mSecond'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'second' } });
+    await server.idle();
+    server.offline = true;
+    await sendNow(first, server);
+    server.offline = false;
+    await sendNow(first, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mSecond']);
+    assert.equal(storage.outbox_second, undefined, 'the other tab sent without waiting for its own timer');
+});
+
 test('send all: sends this tab, adopts closed tabs at once, and asks the other open tabs to send theirs', async t => {
     const server = await newServer(t);
     const browser = fakeBrowser();

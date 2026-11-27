@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.37
+// @version      7.38
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -714,11 +714,19 @@
             }
         }
 
+        // Every other open tab sends its own queue when this key changes (Tampermonkey delivers it to hidden tabs too).
+        function askOpenTabsToSend() {
+            gm.setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
+        }
+
+        // After a failure, the first success also wakes the other tabs, whose retry timers may be slowed in the background.
         function recordSendSuccess() {
+            const recovered = gm.getValue(SYNC_LAST_ERROR_KEY, null) !== null;
             gm.setValue(SYNC_LAST_OK_KEY, Date.now());
-            if (gm.getValue(SYNC_LAST_ERROR_KEY, null) !== null) gm.deleteValue(SYNC_LAST_ERROR_KEY);
+            if (recovered) gm.deleteValue(SYNC_LAST_ERROR_KEY);
             if (gm.getValue(SYNC_RETRY_AT_KEY, null) !== null) gm.deleteValue(SYNC_RETRY_AT_KEY);
             lastSyncWarning = '';
+            if (recovered) askOpenTabsToSend();
         }
 
         function mergeIntoCache(confirmedEntries) {
@@ -837,7 +845,7 @@
             store.flush();
             sendOwnOutbox();
             adoptClosedOutboxes(true);
-            gm.setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
+            askOpenTabsToSend();
         }
 
         function clockText(ms) {
@@ -894,6 +902,7 @@
                 pullAtLoad();
                 scheduleSendAfterChange();
                 adoptClosedOutboxes(false);
+                askOpenTabsToSend();
                 return { ok: true, message: 'Signed in.' };
             } catch (error) {
                 return { ok: false, message: `Sign-in failed: ${describeSyncError(error)}` };
