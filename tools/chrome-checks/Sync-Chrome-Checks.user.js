@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Sync Chrome Checks (throwaway)
 // @namespace    sync-chrome-checks
-// @version      0.1
+// @version      0.2
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/tools/chrome-checks/Sync-Chrome-Checks.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/tools/chrome-checks/Sync-Chrome-Checks.user.js
-// @description  Measures Tampermonkey storage, tab list, timers, page events, and requests for the sync design (checks C1-C9). Remove after use.
+// @description  Measures Tampermonkey storage, tab list, timers, page events, and requests for the sync design (checks C1-C10). Remove after use.
 // @match        *://*.buyee.jp/*
 // @match        *://zenmarket.jp/*
 // @match        *://neokyo.com/*
@@ -71,6 +71,7 @@
         add('C6 timers 15min', c6Start);
         add('C7 requests', c7Run);
         add('C9 storage size', c9Run);
+        add('C10 writers 60s', c10Start);
         add('Clear test keys', clearKeys);
     }
 
@@ -230,10 +231,107 @@
     }
 
     function clearKeys() {
-        const keys = GM_listValues().filter(k => /^(c1|c2_|c5_last_|c9_)/.test(k));
+        const keys = GM_listValues().filter(k => /^(c1|c2_|c5_last_|c9_|c10_)/.test(k));
         keys.forEach(k => GM_deleteValue(k));
         log(`cleared ${keys.length} keys`);
     }
+
+    // ---------- C10: concurrent writers ----------
+    // One tab presses the button; every open tab starts at the same moment and for 60 s:
+    // (1) writes its own key c10_k_<tab> with a rising counter and watches every c10_k_* key for a value going
+    //     backwards, which would mean that writes to different keys overwrite each other;
+    // (2) read-modify-writes the shared key c10_shared, appending its own entries (missing entries = lost updates);
+    // (3) on every c10_ping (sent every 3 s by the starting tab, like the highlighter's "please send") merges 10
+    //     entries into the 1 MB shared key c10_cache, like the highlighter's cache merge after a send.
+    const C10_RUN_MS = 60000;
+    let c10 = null;
+
+    function c10Start() {
+        const cache = {};
+        for (let i = 0; i < 20000; i++) cache[`/base${i}`] = { s: 29459000 + i };
+        GM_setValue('c10_cache', cache);
+        GM_setValue('c10_shared', []);
+        GM_listValues().filter(k => /^c10_(k_|result_)/.test(k)).forEach(k => GM_deleteValue(k));
+        const run = { id: Math.random().toString(36).slice(2, 8), at: Date.now() + 2000, starter: tabId };
+        GM_setValue('c10_start', run);
+        c10Begin(run, true);
+    }
+
+    function c10Merge() {
+        const cache = GM_getValue('c10_cache', {});
+        for (let i = 0; i < 10; i++) cache[`/${tabId}_${c10.merges}_${i}`] = { s: 29459000 };
+        c10.merges++;
+        GM_setValue('c10_cache', cache);
+    }
+
+    function c10Begin(run, isStarter) {
+        if (c10 && c10.run.id === run.id) return;
+        const state = c10 = { run, isStarter, writes: 0, appends: 0, merges: 0, reverts: 0, ownReverts: 0, seen: {}, end: run.at + C10_RUN_MS };
+        const ownKey = `c10_k_${tabId}`;
+        log(`C10 ${run.id}: starts in ${Math.max(0, run.at - Date.now())} ms, runs 60 s`);
+        const loop = (fn, min, max) => {
+            const step = () => {
+                if (Date.now() >= state.end) return;
+                fn();
+                setTimeout(step, min + Math.random() * (max - min));
+            };
+            setTimeout(step, Math.max(0, run.at - Date.now()));
+        };
+        loop(() => {
+            state.writes++;
+            GM_setValue(ownKey, state.writes);
+            if (GM_getValue(ownKey) !== state.writes) state.ownReverts++;
+        }, 5, 30);
+        loop(() => {
+            GM_listValues().filter(k => k.startsWith('c10_k_')).forEach(k => {
+                const value = GM_getValue(k, 0);
+                if (k === ownKey && value < state.writes) state.ownReverts++;
+                if (value < (state.seen[k] ?? 0)) state.reverts++;
+                state.seen[k] = Math.max(state.seen[k] ?? 0, value);
+            });
+        }, 150, 250);
+        loop(() => {
+            const list = GM_getValue('c10_shared', []);
+            list.push(`${tabId}:${++state.appends}`);
+            GM_setValue('c10_shared', list);
+        }, 20, 80);
+        if (isStarter) loop(() => { GM_setValue('c10_ping', `${run.id}:${Date.now()}`); c10Merge(); }, 3000, 3000);
+        setTimeout(() => c10Finish(state), state.end - Date.now() + 3000);
+    }
+
+    function c10Finish(state) {
+        const ownKey = `c10_k_${tabId}`;
+        const result = {
+            run: state.run.id, writes: state.writes, finalOwnValue: GM_getValue(ownKey), appends: state.appends,
+            merges: state.merges, reverts: state.reverts, ownReverts: state.ownReverts, visibility: document.visibilityState
+        };
+        GM_setValue(`c10_result_${tabId}`, result);
+        post('C10-tab', result);
+        log(`C10 tab: ${state.writes} own writes, ${state.appends} appends, ${state.merges} merges, ${state.reverts} reverts seen, ${state.ownReverts} own reverts`);
+        if (!state.isStarter) return;
+        setTimeout(() => {
+            const results = GM_listValues().filter(k => k.startsWith('c10_result_')).map(k => GM_getValue(k))
+                .filter(r => r && r.run === state.run.id);
+            const shared = GM_getValue('c10_shared', []);
+            const cacheKeys = Object.keys(GM_getValue('c10_cache', {}));
+            const expectedAppends = results.reduce((sum, r) => sum + r.appends, 0);
+            const expectedMerged = results.reduce((sum, r) => sum + r.merges, 0) * 10;
+            const merged = cacheKeys.filter(k => !k.startsWith('/base')).length;
+            const summary = {
+                run: state.run.id, tabs: results.length,
+                differentKeys: { writes: results.reduce((sum, r) => sum + r.writes, 0), reverts: results.reduce((sum, r) => sum + r.reverts + r.ownReverts, 0) },
+                sharedKey: { appends: expectedAppends, stored: shared.length, lost: expectedAppends - shared.length },
+                cacheMerges: { merges: expectedMerged / 10, entries: expectedMerged, stored: merged, lost: expectedMerged - merged, baseKept: cacheKeys.length - merged }
+            };
+            post('C10-summary', summary);
+            log(`C10 summary: ${JSON.stringify(summary)}`);
+        }, 5000);
+    }
+
+    GM_addValueChangeListener('c10_start', (key, oldValue, run, remote) => { if (remote && run) c10Begin(run, false); });
+    GM_addValueChangeListener('c10_ping', (key, oldValue, value, remote) => {
+        if (remote && c10 && Date.now() < c10.end) c10Merge();
+    });
 
     buildUi();
     startEvents();
