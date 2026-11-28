@@ -74,6 +74,10 @@ Server
 - **server**: the Supabase project, or the local stand-in. **Database**: the server's data; a database
   id (task 15) will tell two databases apart.
 - **change number**: a number the server gives every change, rising by one per change for the user.
+- **database id**: a random id the server gives its database once (table `sync_meta`, returned by `pull` as
+  `database.id`). The cache stores it, so a browser can tell that its cache belongs to another database
+  (D64). **Database mismatch**: the cache has a cursor above 0 and no id, or another id; sync is paused with
+  a message until Reset local data.
 
 Sending and pulling (all done by the tabs)
 - **set up**: URL, publishable key and session are stored; without them nothing is sent. **Sign-in**:
@@ -114,6 +118,8 @@ Panel and tools
   keys (copy button).
   **Verbose log**: per-tab trace in `debug_log_<tab id>` (newest 3,000 lines), downloadable.
 - **backup / restore**: download / load a JSON file of all entries (format v2; v1 old exports load too).
+  **Reset local data**: panel button (Locally group): deletes this browser's cache, all queues and the Restore
+  snapshot after a confirmation; refuses while other tabs are open; keeps the sign-in settings (D64).
 - **local stand-in**: `tools/supabase-local/server.mjs`, the server on this PC (127.0.0.1:54321).
   **Fake Supabase**: the same code used inside tests (`tests/supabase-fake.mjs`).
 - **Chrome check Cn**: a measurement in `tools/chrome-checks/Sync-Chrome-Checks.user.js`; results go to
@@ -199,30 +205,24 @@ in the sections named in the last column.
 | D13 | 11-18 | IDs from the other browser apply on the next reload. | No repaint of the current page. | Sync options |
 | D14 | 11-17 | A save succeeds only if the row's revision is unchanged; otherwise reread, merge, retry (at most 3, random 1-3 s delay), then warn. | No locks, no deadlock, no lost update. | Sync Safety, Supabase Design |
 | D15 | 11-17 | Local multi-tab fix with `unconfirmedWrites`. | Cheap; not observed so far. | Sync Safety |
-| D16 | 11-17 | Invalid cloud data stops sync with a persistent error; Download server data, then explicit Overwrite server (no backup rotation). | User decides with the data in hand. | Sync Safety |
 | D17 | 11-17 | Clock tolerance 10 minutes; larger differences from the server `Date` header stop the sync. | Harmless against a 7-day purge. | Sync Safety |
-| D18 | 11-18 | Two cloud backup slots, rotated at most once per 24 h; Restore from cloud backup merges them. | A good copy survives at least 24 h after a bad upload; older backups are useless after the purge. | Sync Safety |
 | D19 | 11-18 | Backup reminder: panel line and "Back up now" button once the last download is over 1 day old. | User wants a reminder, no popup. | Sync Safety |
 | D20 | 11-18 | Login: password entered once, only the session token stored; ask again when it cannot be refreshed. | Password never stored. | Supabase Design |
 | D21 | 11-18 | Script calls only two database functions; the table itself is not reachable through the API. | A buggy client cannot touch backups, other rows, or delete. | Supabase Design |
 | D22 | 11-18 | Keep-alive: `heartbeat` table and `keep_alive()` function, pinged daily by Windows Task Scheduler (Ubuntu systemd timer as an alternative). | Free projects pause after 1 week inactive. | Supabase Design |
 | D23 | 11-18 | Supabase setup steps go in the README. | User choice. | Task 11 |
 | D24 | 11-18 | Test first for every task. | User choice. | Test-First Rule |
-| D25 | 11-18 | Backup rotation runs inside `sync_write` on the database clock (O1). | Clients cannot overwrite backups; no extra upload on rotation days. | Supabase Design |
-| D26 | 11-18 | Server rejects registries that are not `{seen: object, marks: object}` or whose mark values are not short lowercase words (`^[a-z]{1,20}$`); `backup2_at` added; no reset function (O2). | A buggy client cannot store garbage; new mark values need no SQL change. | Supabase Design |
 | D27 | 11-18 | No hard size limit on the registry. Warn only near real limits: panel warning when the database exceeds 400 MB (80% of the Free 500 MB), from `db_bytes` returned by `sync_read`. | User prefers warnings to hard caps; the 500 MB quota is the nearest real limit (3 copies per row). | Limits |
 | D28 | 11-18 | Item IDs (the part after `/`, D32) longer than 100 characters are refused by the script like IDs with invalid characters; cloud data containing them is invalid cloud data (D16). | Catches bad page parses before they spread. | Limits |
 | D29 | 11-18 | Panel warning when more than 20,000 items are marked `hide`. | Safety net; marks expire after 180 days (D7). | Limits |
 | D30 | 11-18 | Every Supabase request has a 30 s timeout, counted as a sync failure. | `GM_xmlhttpRequest` has no default timeout. | Limits |
 | D31 | 11-18 | Before refreshing the session, reread the stored session; if another tab already refreshed it, use that. | Refresh tokens are single use. | Limits |
 | D32 | 11-18 | Keys are `<market>/<id>`, valid if they match `^[a-z0-9]{0,20}/[a-zA-Z0-9_:-]{1,100}$`. Until the script knows markets, every key (legacy and new, including `ebay_<number>`) uses an empty market: `/x123`. Validation (D4) converts legacy `x123` to `/x123`. | Markets can be added later without changing the format, database, or merge; `/` is outside `ID_PATTERN` so parsing is unambiguous. Costs 1 byte per key. | Limits |
-| D33 | 11-18 | Panel: always visible are counts, the existing reload countdown, `Not yet saved`, red warning lines (only while true), Show hidden items, eBay auto refresh toggle. Collapsible `Sync - <status>` group: Sync now, signed-in user, Restore from cloud backup, Download server data and Overwrite server (only after invalid cloud data), nested collapsible Setup (URL, publishable key, email, password, Sign in/out). Collapsible `Locally` group (renamed from Manage data, manual operations only): Back up, Restore, Merge, Fix invalid IDs. Then Move panel. | User: group sync items, keep rarely needed items collapsed. | Panel and Card UI |
+| D33 | 11-18 | Panel: always visible are counts, the existing reload countdown, `Not yet saved`, red warning lines (only while true), Show hidden items, eBay auto refresh toggle. Collapsible `Sync - <status>` group: signed-in user, nested collapsible Setup (URL, publishable key, email, password, Sign in/out). Collapsible `Locally` group (manual operations only): Back up, Restore, Merge, Reset local data (D64). Then Move panel. | User: group sync items, keep rarely needed items collapsed. | Panel and Card UI |
 | D34 | 11-18 | Card button: crossed-eye inline SVG in the card's top-right corner, tooltip "Hide forever". Click marks and hides the card at once without opening the item. Show hidden items also shows hide-marked cards, in brown; clicking the eye on a brown card removes the mark (D10). No button on item detail pages. | User choice. | Panel and Card UI |
-| D35 | 11-18 | Pending changes: at sync start they move to a "sending" slot; clicks during the sync go to a fresh pending map; success drops "sending"; failure puts it back under pending (newer clicks win). Pending writes reread and merge first, like the flush (D15). Restore and Merge from a file, and Restore from cloud backup, turn their mark differences into pending changes. | Clicks are never lost, even during a sync; restores are not undone by the server. | Sync Safety |
-| D36 | 11-18 | First sync on a browser is download only: take the server marks, discard local marks and pending changes, merge `seen` locally, upload nothing. Later syncs upload normally. The eye button and sync ship in the same release, so no marks exist before a browser's first sync. | A new, reset, or reinstalled browser can never push stale or empty data over the server. | Sync Safety |
 | D39 | 11-18 | Single user. No account switching in the client; the setup check needs no second test user (cross-user isolation is covered by the SQL test, D40). Per-user rows and sign-in stay, because they are what keeps the table closed to anyone holding the publishable key. | The user is the only user. | Supabase Design |
 | D40 | 11-18 | The SQL is tested locally with PGlite (Postgres compiled to WebAssembly, runs in Node, no Docker) plus a small emulation of Supabase roles, `auth.uid()`, and default grants. 9 tests; 8 deliberate SQL breakages each fail at least one test. Not covered locally: two concurrent writers (PGlite has one connection) and real Supabase behaviour, both left to the setup check (task 6). | Fast, repeatable, test-first for the database too. | Test-First Rule |
-| D41 | 11-24 | Per-record design only (O4): backups both ways. Server keeps a daily snapshot table (first pull of a day, newest 2 kept); Download cloud backup and Restore from cloud backup (merge: larger seen time, snapshot marks; newer items stay). Backup files keep working: Merge pushes file times and marks for locally unmarked keys; Restore replaces locally and pushes differences. | User: allow both. | Per-record Sync Design |
+| D41 | 11-24 | Per-record design only (O4). Backup files keep working: Merge adds a file's items; Restore replaces the local data with the file (D64 checks both against the current storage). The cloud-side snapshots, "Download cloud backup" and "Restore from cloud backup" are dropped (D64). | User: backups by file only. | Per-record Sync Design |
 | D42 | 11-24 | O4 decided: per-record sync (Per-record Sync Design). The snapshot design (Supabase Design SQL, D11 snapshot form, D14, D18, D25, D35-D37, task 0 R1, R2, R5, R8-R10) is superseded; its problems are listed in "Snapshot design: problems found". | Every requirement added after the first needed a client-side workaround. | Per-record Sync Design |
 | D43 | 11-26 | Multi-tab rev 4 confirmed: each tab sends only its own outbox, 3 s after its last change (at most 15 s); other tabs adopt closed tabs' outboxes (`GM_getTabs` plus age guard); only a visible tab polls (60 s, cache only, no repaint); every load pulls once since the cache cursor. | Single writer per outbox, no leader for sending. | Multi-tab rules |
 | D44 | 11-26 | The SQL moves to a repo file `supabase/schema.sql`; tests and the README setup read it there; the plan points to it. | Product tests must not depend on the plan notes. | Per-record Sync Design |
@@ -241,12 +241,12 @@ in the sections named in the last column.
 | D58 | 11-26 | Order and structure (user): storage separated as option A (one file, `createStore(gm)` and `createSync(store, transport)` factories, page code uses only their interfaces); order 14, then the task 15 scenario tests, then the task 16 refactor under green tests, then the task 15 fix. | Keeps one install (D51); tests guard the refactor. | Tasks 14-16 |
 | D57 | 11-26 | No automatic deletion (user): nothing is purged by age, locally or on the server; no per-outbox cap; Restore and Merge keep every entry of a backup file. Forgetting old items becomes a user action later (not designed yet). Supersedes D2, D7, D8, D54 and the 60,000 cap. | User wants to keep everything and decide himself. | Task 14 |
 | D56 | 11-26 | Client slices B-D. Cache: server rows replace cache entries, `cursor` = last pulled change number; pull once per page load; confirmed sends are merged into the cache after a send with the cursor unchanged (F2), so an offline reload still shows them. Pulled rows reach the page at once (hidden by the next scan; an item this tab met this visit stays visible; a pulled unmark clears a mark that came from the cache). A cursor below the cache's means a server reset: the pull stops with an error and writes nothing; no recovery action yet. Outbox `base` = the cache cursor when the outbox was created, kept while it has entries; a closed tab's marks are resent with it. Adoption: tab not in `GM_getTabs`, last write over 30 s ago, at load and every 60 s; Send all skips the age; the outbox is deleted only if its owner did not write it again meanwhile. Send when the tab becomes hidden; `beforeunload` tries one more send and asks to confirm only when sync is set up and something is unsent, never for the script's own reload. Status line and Send all stay at the top level of the panel (D48 over D33), counted from all outboxes (recomputed at most every 5 s); the `Sync - ...` group holds the setup form (URL must be `https://<project>.supabase.co`; the password is used once); `Locally` replaces `Manage data`. Clock: a server `Date` more than 10 minutes away pauses sending (`sync_paused`) until a pull at load is within tolerance. Panel warns above 400 MB database. Backup reminder: line and `Back up now` button when the last download is over 1 day old, or `never` when items exist. | Each slice was needed for the S1-S6 scenarios and the Chrome-check findings. | Client |
-| D59 | 11-26 | Database switch (user, task 15): marks follow "server wins" (a carried-over mark is sent with base 0, so the server keeps its own); manual conflict resolution is a possible later option. Each database gets an id plus metadata (created at, schema version), returned by `pull`, so the cache knows which database it belongs to. | Going back and forth between databases must neither lose items nor reuse a cursor from another database. | Task 15 |
+| D59 | 11-26 | Each database gets an id plus metadata (created at, schema version), returned by `pull`, so the cache knows which database it belongs to (built by D64). Marks "server wins" and the carry-over of cache items into a queue are dropped (D63). | A cursor from another database must never be reused. | Task 24 |
 | D60 | 11-27 | Cache with one writer (user, option 1 of 4): only the cache writer tab writes `cache`. The writer is the most recently used open tab (user, 2026-11-27; replaces "oldest tab"): each tab saves the time it was last shown (`visibilitychange` to visible, or visible at load) in its own tab object (`GM_saveTab`, one writer); rank = (last shown, then load time), so a tab opened in the background never outranks the tab in front. Before writing the cache the writer checks it still ranks first; otherwise it drops the result (the new writer pulls anyway). Reasons over "oldest": the tab in front is awake (not throttled, frozen or discarded) and is the tab that needs fresh data; the writer changes only at human speed (tab switches), and an overlap needs a pull answer within the tab-object delivery delay of a switch. Closing the whole browser loses at most an unanswered pull (cache and cursor unchanged). Other tabs ask for a pull by writing their own key (request counter); the writer serves requests one at a time and folds pending ones into one pull. Confirmed own entries stay in the owner's outbox tagged with the server change number and are not counted as unsent; the owner drops them once the cache cursor reaches that number; `mergeConfirmed` goes. Restore's cache deletion also becomes a request to the writer. A closed writer drops out of `GM_getTabs` and the next ranked tab takes over; a hidden writer (browser minimized, user in another app) must still answer requests from background tabs that auto-reload (C11). Only a hand-over moment can have two writers; the cursor rule repairs that. | Applies the single-writer rule (D43) to the cache; queued requests remove the broadcast and browser-start races (task 19 enumeration). Rejected writer rules: oldest tab (often hidden for hours), newest tab (often opened in the background; changes on every new tab, many times at browser start), lowest tab id (changes at random). Rejected: time slots per tab rank (ranks shift as tabs open or close; Chrome aligns background timers to whole seconds or minutes), a lock key (no atomic check-and-set; the lock itself has many writers), random delay only (collisions rarer, not gone), per-tab caches (N x 1.3 MB). | Tasks 19, 20 |
 | D61 | 11-27 | 7.40 (user, all recommended options): status line `Sync: N not sent (+M in other tabs)`, N = own queue, M = every other queue (closed and migrated included), `Sync: 0 not sent (+M in other tabs)` stays amber; retry after a new random 10-20 s each time for network error, timeout, 5xx and session refresh failure, 60 s for HTTP 429; the `online` event sends the own queue at once and cancels the retry timer (no adoption, to avoid several tabs sending the same closed queue); a pull at load that ends a pause sends the own queue and the please-send signal; one commit. | Retry sooner after short outages without all tabs retrying at once; the user sees which unsent entries this tab owns; 429 asks for fewer requests. Rejected: growing delay (more code, small gain), short retry for 429. | Task 21 |
 | D62 | 11-28 | Migration to the real database is a one-time manual procedure (user): no database-switch feature is built, so the task 15 fix is not built. Task 19 (cache writer) and task 20 (periodic pull) are paused: the cache race only shows an already seen item as new until the next pull, nothing is lost (C10, C11 measured, D60 stays the design). Task 22 lists the steps; the data is moved by a script (task 22 step 4). | Switching databases happens once; task 19 is cosmetic and repairable; the real database has never been used, which is the larger risk. | Task 22 |
-| D63 | 11-28 | Final migration procedure (user): the local data of every browser is reset and the latest backup file populates the real database once, through the script; then any number of browsers sign in to that same database and pull everything. Rule for the user: to change the database of a browser, its local data has to go first. No database id, no cache hand-over, no per-browser Restore of a full backup are built. Replaces the "old cache option 1" text in task 22 step 4 and the per-browser Restore in the 2026-11-28 usability Devlog entry. | Simplest rule; the server is the one source of truth after the single population; losing a browser's own history (items seen only there) is accepted by the user. | Task 22 |
-| D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
+| D63 | 11-28 | Final migration procedure (user): the local data of every browser is reset and the latest backup file populates the real database once, through the script; then any number of browsers sign in to that same database and pull everything. Rule for the user: to change the database of a browser, its local data has to go first. No cache hand-over and no per-browser Restore of a full backup are built. Replaces the "old cache option 1" text in task 22 step 4 and the per-browser Restore in the 2026-11-28 usability Devlog entry. | Simplest rule; the server is the one source of truth after the single population; losing a browser's own history (items seen only there) is accepted by the user. | Task 22 |
+| D64 | 11-28 | User decisions after D63: (1) dropped: task 0, task 8, the task 15 design, D16, D18, D25, D26, D35-D37, the cloud restore buttons, the old Sync Safety, snapshot problems, Supabase SQL and Sync now text; Backup, Restore and Merge by file stay and are checked against the current storage. (2) The server snapshots (`sync_snapshot`, `snapshots`, `restore_snapshot`) are removed from `schema.sql` and the SQL tests. (3) Database id: a one-row `sync_meta` table, returned by `pull` as `database`; the cache stores it; a cache with a cursor above 0 and no id or another id pauses sync with a message until Reset local data; sends wait for the page-load pull. (4) Reset local data (Locally group): refuses while other tabs are open ("close all other tabs and windows first"), asks to confirm with the counts, deletes cache, all queues and the Restore snapshot, clears sync errors and the pause, keeps the sign-in settings, then pulls. | Fewer flows, one rule (D63), checked by tests. | Tasks 24, 25 |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
 Open:
@@ -338,145 +338,12 @@ items are saved (at most once a minute). Show a panel line with the last success
 persistent warning if sync fails. Synced IDs take effect on the next reload; the current page is not
 repainted.
 
-## Sync Safety (option B)
-
-Sync model (D9, D10, D35-D37): two kinds of data, two rules.
-- `seen` is observations: union, max time per ID, from every browser. Merging never drops an added
-  `seen` ID; only the purge does, and every browser applies the same rule. Deleted `seen` IDs do not
-  propagate: Restore (replace) on one browser cannot remove IDs from the other (accepted).
-- `marks` are user state: the server's copy wins, and each browser adds only its own pending changes
-  (last state per item). Unmarking is a pending `none`. Browsers that sync later adopt the server's
-  marks, so changes reach any number of browsers. If two browsers change the same item between syncs,
-  the one that syncs last wins (sync order, not click order; rare with one browser in use at a time).
-- A sync reads the row and its `revision`, builds the new state, saves locally, then uploads only if
-  `revision` is unchanged; otherwise it rereads and repeats. No locks, so no deadlock. A lost response
-  is harmless: resending the same pending states gives the same result.
-- First sync per browser downloads only (D36). Server revision going backwards, an empty row after
-  earlier syncs, or a sharp drop in marks stops or warns (D37).
-
-Details:
-- Tabs share one Tampermonkey store per browser, but each tab syncs on its own; the revision check
-  keeps simultaneous syncs safe. With the manual button (D12) no tab coordination is needed. For future
-  automatic sync (task 12): a shared `sync_last_at` key so a tab skips sync if another synced under 1
-  minute ago. Conflict retries: at most 3, random 1-3 s delay, then warning.
-- Local multi-tab overwrite (not observed so far, cheap fix): after a verified save, keep the IDs in an
-  `unconfirmedWrites` set; the next flush rereads storage, requeues any that are missing, and drops the
-  confirmed ones. Sync's local save also rereads and merges immediately before writing.
-- Conditional save: `sync_write` returns `null` when the revision changed; that is a conflict, never
-  success. Must be covered by a test.
-- Invalid cloud data (unparseable, wrong shape, invalid IDs or timestamps): stop syncing, show a
-  persistent panel error, change nothing locally or in the cloud. The panel offers "Download server data"
-  to inspect it, and only after that "Overwrite server with local data" (explicit confirm), which calls
-  `sync_write(<revision just read>, <local registry>, false)` so the invalid data never enters a backup
-  slot.
-- Cloud backup (mechanism: open item O1): two backup
-  slots, rotated at most once per 24 h, so a good copy survives at least 24 h after a bad upload.
-  Backups older than the 7-day purge restore nothing useful, so the interval stays short. Panel offers
-  "Restore from cloud backup" (merge both slots into local, then a normal sync). README tells the user
-  to report bad data at once. Local `buyee_item_registry_previous` remains as another copy.
-- Backup reminder (decided 2026-11-18): store the time of the last "Back up data" download. When it is
-  over 1 day old (or never), the panel shows "Last backup: N days ago" with a "Back up now" button. No
-  popup.
-- Timestamps: see Value format and Validation above. Clock differences of a few minutes are harmless
-  against a 7-day purge. Clock check: compare local time with the server `Date` response header; if they
-  differ by more than 10 minutes, stop the sync (no purge, no upload) and warn.
-- Purge runs through a snapshot (`commitRegistry`), and the exact 7-day boundary is tested.
-
 ## Supabase Design (superseded by Per-record Sync Design, D42; keep-alive, requests, setup still apply)
 
 Checked against Supabase docs on 2026-11-18: publishable keys (`sb_publishable_...`) replace the legacy
 `anon` key, which is deprecated by the end of 2026; new `public` tables may or may not be exposed to
 the Data API automatically, depending on the project's settings, so the SQL revokes and grants
 explicitly. Recheck the free-plan inactivity pause period on the pricing page during setup.
-
-### Access model
-
-The tables are not reachable through the API at all. The script calls only Postgres functions (RPC):
-`sync_read` and `sync_write` (signed-in user), and `keep_alive` (publishable key only). They run as the
-table owner (`security definer`) and touch only the caller's row (`auth.uid()`). A buggy or hostile
-client therefore cannot write the backup slots directly, read another user's row, store a registry of
-the wrong shape, or delete anything. There is no hard size limit (D27); sync_read reports the database
-size so the panel can warn near the 500 MB quota. Backup rotation runs inside `sync_write` on the
-database clock (O1 decided 2026-11-18).
-
-### SQL (pasted once into the SQL editor)
-
-```sql
-create table public.seen_registry (
-  user_id    uuid primary key references auth.users on delete cascade,
-  revision   bigint not null default 0,
-  registry   jsonb  not null default '{"seen":{},"marks":{}}'::jsonb,
-  updated_at timestamptz not null default now(),
-  backup1    jsonb,
-  backup1_at timestamptz,
-  backup2    jsonb,
-  backup2_at timestamptz
-);
-alter table public.seen_registry enable row level security;  -- no policies: direct access denied
-revoke all on public.seen_registry from anon, authenticated;
-
--- Returns the caller's row (creating an empty one on first use). Backups only when asked.
-create function public.sync_read(with_backups boolean default false)
-returns table (revision bigint, registry jsonb,
-               backup1 jsonb, backup1_at timestamptz, backup2 jsonb, backup2_at timestamptz,
-               db_bytes bigint)
-language plpgsql security definer set search_path = '' as $$
-begin
-  if auth.uid() is null then raise exception 'not signed in'; end if;
-  insert into public.seen_registry (user_id) values (auth.uid()) on conflict (user_id) do nothing;
-  return query
-    select r.revision, r.registry,
-           case when with_backups then r.backup1 end, r.backup1_at,
-           case when with_backups then r.backup2 end, r.backup2_at,
-           pg_database_size(current_database())
-    from public.seen_registry r where r.user_id = auth.uid();
-end $$;
-
--- Writes only if the revision is unchanged; returns the new revision, or null on conflict.
--- Rotation copies the previous registry (the one this client read and validated) into backup1
--- at most once per 24 h; rotate = false is used by "Overwrite server" so bad data never enters a slot.
-create function public.sync_write(expected_revision bigint, new_registry jsonb, rotate boolean default true)
-returns bigint
-language plpgsql security definer set search_path = '' as $$
-declare
-  result bigint;
-  due    boolean;
-begin
-  if auth.uid() is null then raise exception 'not signed in'; end if;
-  if jsonb_typeof(new_registry) is distinct from 'object'
-     or jsonb_typeof(new_registry -> 'seen') is distinct from 'object'
-     or jsonb_typeof(new_registry -> 'marks') is distinct from 'object'
-     or exists (select 1 from jsonb_each(new_registry -> 'marks') m
-                where jsonb_typeof(m.value) <> 'string' or (m.value #>> '{}') !~ '^[a-z]{1,20}$') then
-    raise exception 'registry must be {seen: object, marks: object of short lowercase words}';
-  end if;
-  -- If another write commits after this read, the revision check below fails, so a stale value is harmless.
-  select rotate and (r.backup1_at is null or r.backup1_at < now() - interval '24 hours') into due
-  from public.seen_registry r where r.user_id = auth.uid();
-  update public.seen_registry r set
-    registry   = new_registry,
-    revision   = r.revision + 1,
-    updated_at = now(),
-    backup2    = case when due then r.backup1    else r.backup2    end,
-    backup2_at = case when due then r.backup1_at else r.backup2_at end,
-    backup1    = case when due then r.registry   else r.backup1    end,
-    backup1_at = case when due then now()        else r.backup1_at end
-  where r.user_id = auth.uid() and r.revision = expected_revision
-  returning r.revision into result;
-  return result;
-end $$;
-revoke execute on function public.sync_read(boolean), public.sync_write(bigint, jsonb, boolean) from public, anon;
-grant execute on function public.sync_read(boolean), public.sync_write(bigint, jsonb, boolean) to authenticated;
-```
-
-In an `UPDATE`, right-hand column references use the old row, so `backup1 = r.registry` copies the
-previous registry and `backup2 = r.backup1` the previous backup. Concurrency: if two `sync_write` calls
-arrive together, Postgres makes the second wait for the first, then rechecks `revision =
-expected_revision` against the committed row, finds a mismatch, and updates nothing (`null`). One row,
-one statement: no lost update and no deadlock. All merge logic stays in the script; the database only
-checks shape, enforces the revision, and rotates backups. Shape and size errors are raised as exceptions (HTTP error),
-distinct from the `null` conflict result. Each sync reads `db_bytes` (`pg_database_size`) for the
-quota warning (D27).
 
 ### Keep-alive (decided 2026-11-18)
 
@@ -564,72 +431,26 @@ refresh token, expiry), `sync_last_ok_at`, `sync_last_error`, `last_backup_downl
 Header: `@grant GM_xmlhttpRequest` and `@connect supabase.co` (Tampermonkey matches subdomains; the
 project host is not known when the script is written).
 
-### Sync now (one click)
-
-1. Ensure a valid access token (refresh if expiring within 1 minute).
-2. `sync_read`. Validate: object, valid IDs, valid values. If invalid: stop, persistent error, offer
-   Download server data, then Overwrite server (`rotate = false`).
-3. Clock check against `Date`. If off by more than 10 minutes: warn and stop.
-4. Safety checks (D37): if `revision` is lower than `sync_last_revision`, or the row is empty although
-   this browser synced before, stop and ask "Push local or accept server?". If the server mark count
-   dropped sharply since `sync_last_mark_count`, warn.
-5. Build the new state: `seen` = max per ID of cloud and the latest local registry; `marks` = cloud marks
-   with pending changes applied (`none` deletes). First sync (no `sync_last_revision`): discard local
-   marks and pending changes, take the cloud marks, save locally, store the revision, and stop here
-   without uploading (D36). Otherwise move pending into `sync_sending` (D35), purge, and save locally
-   through the same reread and merge path as the flush.
-6. `sync_write(revision, new state, true)`. On `null`: back to step 2, at most 3 times with a random 1-3 s
-   delay, then warning; on final failure put `sync_sending` back under pending (newer clicks win). On
-   success clear `sync_sending` and store the new revision and mark count.7. Store `sync_last_ok_at`; panel shows "Sync - last HH:MM".
-
-Size: about 7,000 IDs x about 25 bytes = about 175 KB per request after the purge. The first sync after
-the upgrade uploads up to 35,000 IDs (under 1 MB), which is fine for one request.
-
 ### One-time setup (goes into the README)
 
 1. Sign up at supabase.com, create a Free project in the nearest region.
 2. Authentication > Users: Add user (email and password, auto-confirm).
 3. Authentication > Sign In / Providers: turn off "Allow new users to sign up", so nobody else can use
    the project.
-4. SQL Editor: paste and run the SQL above.
+4. SQL Editor: paste and run `supabase/schema.sql` from the repository.
 5. Project Settings > API Keys: copy the project URL and the publishable key.
 6. In each browser: panel > Sync setup: paste URL, key, email; enter the password once.
 
-### Real-project check (task 6; local SQL test, D40, covers the rest)
+### Real-project check
 
-With the publishable key and the real user, against the real project: a direct `GET
-/rest/v1/seen_registry` and `/rest/v1/heartbeat` are denied; `sync_read` and `sync_write` without a user
-token are denied; `keep_alive` works without a token; two quick `sync_write` calls with the same
-revision: one succeeds, one returns `null` (the concurrency case PGlite cannot test); the first upload of
-about 1 MB is accepted (request size limit, Limits #5).
+Replaced by task 22 step 3 (written for `push_seen`, `set_mark`, `pull` and `keep_alive`).
 
 ## Per-record Sync Design (chosen 2026-11-24, D42)
 
-### Snapshot design: problems found (why it was dropped)
-
-| # | Problem | Where it came up |
-| --- | --- | --- |
-| 1 | Every sync uploads and downloads the whole list; syncing every minute needs about 15 GB a month against the free 5 GB | R14 |
-| 2 | All merging happens in the browser, on storage without transactions, so tabs race | R2, R4, R11, R15 |
-| 3 | A union merge cannot carry removals: unmarking and deleting did not sync | D10 first version |
-| 4 | Fixes for 3 each added machinery: per-mark times, server removal records (`unhidden`), mark/unmark queues, a row lock | 2026-11-18 Devlog |
-| 5 | Pending map and sending slot: retries dropped the batch in flight; tabs could overwrite each other's batch | R1, R2 |
-| 6 | First sync had to be download-only, discarding marks made before it | D36, R5 |
-| 7 | Server-wins for marks spreads server data loss to every browser, needing revision-regression and mark-drop checks | D37 |
-| 8 | Those checks raised false alarms (new empty project) and had no defined recovery actions | R8, R10 |
-| 9 | Mark precedence when restoring files or two cloud backups was undefined | R9 |
-| 10 | Pending changes could revive marks that had expired by the purge | R6 |
-| 11 | Clashes on the single row mean retries, at most 3, which get frequent with automatic sync | D14 |
-| 12 | Every new field (note, rating) would enlarge every sync | 2026-11-18 discussion |
-
-Problems that remain in any design (local code): R3 (`saveVerified` compares nested maps by
-reference), R7 (helpers that assume the flat registry), R12 (real-project transport check).
-
-Why: the whole-registry snapshot (D11) forces every merge into the client, and Tampermonkey storage has no
-transactions, so marks, unmarks, several tabs, and automatic sync each needed a new workaround (pending
-and sending slots, first-sync rule, retries, R2, R14). The common pattern instead: one server row per
-item, writes sent per record and applied atomically by the server, reads as "changes since N". Local
-storage becomes a cache of the server.
+The whole-registry snapshot design was dropped (D42, D64): every sync moved the whole list, the merging
+lived in the browser on storage without transactions, and each new requirement needed another workaround.
+Now one server row per item, writes per record applied atomically by the server, reads as "changes since
+N"; local storage is a cache of the server plus the unsent queues.
 
 ### Multi-tab rules (rev 2, proposed 2026-11-26, O5; replaces the leader/periodic-pull draft of 11-24)
 
@@ -1236,36 +1057,11 @@ token, and network-error cases.
 
 ## Tasks
 
-0. [TODO] **high** Resolve rubber-duck review findings (2026-11-18) in the design before task 2:
-   - R1 D35: retries must reapply `sending`, then `pending`; capture `sending` once per sync.
-   - R2 D35: tabs racing on the shared pending map and `sending` slot. Proposed: browser-wide sync lock
-     key (one sync at a time) and per-tab pending keys collected by sync. Needs user decision.
-   - R3 task 2: `saveVerified`/`writeVerified` compare top-level values with `!==`; nested `seen`/`marks`
-     always fail verification. Verify maps entry by entry; first step of task 2.
-   - R4 D15: unconfirmed writes must also requeue when stored time is lower, not only when missing.
-   - R5 D36: marks made before the first sync are discarded. Proposed: eye button disabled until the
-     browser's first sync. Needs user decision.
-   - R6 D7, D35: purge must also drop pending and `sending` entries of purged keys.
-   - R7 task 2: also migrate `sanitizeRegistry`, invalid-entry counting, Fix invalid IDs, and the
-     detail-page "already present, return" path; test them.
-   - R8 D37: drop the empty-row check (false alarm after first download of a new project); keep the
-     revision-regression check and the mark-drop warning.
-   - R9 D18, D35: define mark precedence: Restore takes the file's marks; Merge keeps local marks and
-     adds file marks only for unmarked keys; cloud-backup restore takes the newer slot. Compute pending
-     changes from the final result.
-   - R10 D37: define Push local (all local mark differences become pending; next upload uses the
-     server's current revision) and Accept server (clear pending and `sending`, adopt server, store its
-     revision).
-   - R11 D31: covered by the R2 lock; on refresh failure reread storage before asking for the password.
-   - R12 D40, task 6: run the real-project check through the userscript transport with genuinely
-     overlapping requests; check scalar revision, `null` conflict, `sync_read` array shape, `Date`
-     header, headers, `@connect`.
-   - R13: fix stale text (task 11 says removed hide marks do not sync; "Sync now" says the first sync
-     uploads about 35,000 IDs; Restore described as max-merge).
+0. [DROPPED 2026-11-28, D64] Review findings R1-R13 of the snapshot design: obsolete (D42, D57, D63).
 1. [DONE] Confirm decisions with the user. Outcome (2026-11-17): option B (Supabase); purge after 7
    days; migration with today's timestamp approved, including the day-7 mass purge; add a manual
    hide-forever mark. Supabase project not yet created.
-2. [TODO] **high** Local storage model (D52), test first, one commit per step:
+2. [DONE 2026-11-26] Local storage model (D52), test first, one commit per step:
    2.1 [DONE 2026-11-26] ID length cap (D28): IDs over 100 characters are refused when recorded,
        treated as invalid on import and in the stored-ID check (Fix invalid IDs), including legacy IDs
        whose fixed form is too long. Tests: 2 new. Key helpers moved to 2.2, where they are first used.
@@ -1285,14 +1081,11 @@ token, and network-error cases.
    marks (D29); no button on detail pages. Panel regrouping (D33) moves to task 7, where the Sync group
    gets content. Tests: 7 new.
 4. [DONE 2026-11-26, obsolete] Local multi-tab fix (D15, R4): each tab writes only its own outbox (D52),
-   so there is no shared key to overwrite.5. [TODO] **high** (Backup version 2, version 1 import, merge, restore done in 2.2.) Backup file version 2 with the new shape; version 1 import assigns now (falls out of
-   validation). Restore and Merge turn mark differences into pending changes (D35). Backup reminder: panel line and "Back up now" button when the last download is over 1
+   so there is no shared key to    overwrite.
+   5. [DONE 2026-11-26] Backup file version 2 with the new shape; version 1 import assigns now (falls out of
+      validation); Merge and Restore by file (D41, D64). Backup reminder: panel line and "Back up now" button when the last download is over 1
    day old. Tests first. [Backup reminder DONE 2026-11-26, commit `2f01131`; the rest of task 5 was done in 2.2.]
-6. [TODO] **medium** Supabase setup by the user following "One-time setup" (including the heartbeat SQL
-   and the daily keep-alive task on Windows or Ubuntu; verify `heartbeat.at` updates). The SQL test
-   (D40) must pass first. Then a short real-project check: direct table GET denied with the publishable
-   key, sync calls without a token denied, `keep_alive` works, first upload of about 1 MB accepted. No
-   second test user (D39). Needs the user; no script changes.
+6. [OBSOLETE 2026-11-28] Replaced by task 22 (migration steps and the rewritten real-project check).
 7. [DONE 2026-11-26, per-record design, D55-D56] Client sync in slices A-D, each test first with a mutation
    check, one commit each (`0e3cbe1`, `b955fe5`, `5a51e84`, `ccc828f`, `e6078b8`, `60a99af`): A sends the own
    outbox; B pull at load into `cache` and merge of confirmed sends; C1 adoption of closed tabs' outboxes
@@ -1300,10 +1093,7 @@ token, and network-error cases.
    Locally groups, clock check, database size warning. The snapshot-era items in the old text (Sync now
    flow, `sync_write` conflicts, sending slot, first-sync rule, revision checks) are obsolete (D42). Tests:
    about 50 new. Not verified in Chrome (task 10). The failure warning is the red status line.
-8. [TODO] **medium** Invalid cloud data and backups (test first): stop with persistent error, Download
-   server data, explicit Overwrite server (`rotate = false`), Restore from cloud backup
-   (`sync_read(with_backups)`: `seen` merged into local, marks become pending changes, D35, then a normal
-   sync).
+8. [DROPPED 2026-11-28, D64] Invalid cloud data, Download server data, Overwrite server, Restore from cloud backup.
 9. [TODO] **medium** Full suite: all highlighter tests pass; the 7 item-links failures are
    pre-existing.
 10. [TODO] **medium** Verify in Chrome on both browsers: migration, purge, merge or sync convergence,
@@ -1316,20 +1106,10 @@ token, and network-error cases.
     pulled rows, import), no 60,000 cap, version 2 restore and merge keep everything; `sync_purge` removed
     from `supabase/schema.sql`. Expiry and cap tests rewritten as "nothing is dropped" tests; real-export
     check still 37,103.
-15. [TODO] **low** (not built, D62: the one-time migration is manual, task 22) Local first, connect later, switch database (user requirement 2026-11-26), test first:
-    scenario tests on the fake server: (a) two browsers work offline for "weeks" (several tabs, closed
-    tabs, marks), then each signs in to database 1: database 1 holds the union, each browser shows it;
-    (b) one browser then signs in to an empty database 2: database 2 receives everything the browser
-    knows, including items that are only in its cache; (c) going back to database 1 works the same way.
-    Finding (code review 2026-11-26): (b) fails today: the cache is never sent (it holds server data
-    only), and its cursor from database 1 is reused against database 2 (lower cursor: stops with
-    "server was reset"; higher: silently skips changes). Proposed fix: the cache records which
-    database it belongs to (URL plus a database id returned by `pull`); on a mismatch its items move to
-    an outbox (sent like a closed tab's) and the cache restarts from `pull(0)`. Open: mark conflicts
-    when histories meet (server wins via `base`, local wins, or latest click wins with a stored click time).
-    Progress 2026-11-26: scenario tests written (commit `7a4852d`): (a) passes, so local first then
-    connect already works by design; (b) and (c) fail as predicted and are marked `todo`. Fix waits
-    for the mark-conflict decision.
+15. [DROPPED 2026-11-28, D63, D64] The database-switch design (cache items moved to a queue, mark conflicts).
+    Kept from it: scenario (a) passes (two browsers work offline for weeks, then both sign in to database 1,
+    which holds the union); the two `todo` scenarios (b) and (c) are rewritten in task 24 for the rule
+    "change the database of a browser: its local data goes first".
 17. [DONE 2026-11-26, commit `7b9586c`] Local Supabase stand-in (user request): `tools/supabase-local/server.mjs`
     (`npm run supabase-local`) serves `supabase/schema.sql` in PGlite over plain HTTP on 127.0.0.1:54321,
     reusing `tests/supabase-fake.mjs`; database and sessions are kept in `tools/supabase-local/data/`
@@ -1410,7 +1190,29 @@ token, and network-error cases.
     the Glossary; the "Client" section (Per-record Sync Design) is stale (it still describes the `u` flag,
     `pushedUpTo`, purge and a Sync-now loop). Write a short "Daily use" section with a worked day on two PCs
     (encounter, hide click, send after 3 s, send on hide, pull at load, status line, closed tab, offline,
-    Send all), and mark the "Client" section superseded. Check: every step names the code that does it.
+    `Send all`), and mark the "Client" section superseded. Check: every step names the code that does it.
+24. [TODO] **high** Database id (D59, D64), test first, one commit per step; highlighter 7.41:
+    24.1 SQL: one-row `sync_meta` (`id` uuid, `created_at`, `schema_version` 1), not reachable directly,
+         returned by `pull` as `database`. Check: the existing `todo` SQL test passes without `todo`.
+    24.2 Client: the cache stores the id; a cache with a cursor above 0 and no id or another id pauses sync
+         (`sync_paused`) with "This browser's data belongs to another database. Use Reset local data in
+         the Locally group."; a pull answer without `database` is an error that names `schema.sql`; sends
+         (own queue, adopted queues) wait for the page-load pull. Check: the two `todo` scenarios become real
+         tests for the rule "change the database: local data goes first" (after Reset the second database
+         receives only what the browser sends afterwards); mutation checks.
+    24.3 Remove the server snapshots (B): `sync_snapshot`, `sync_take_snapshot`, `snapshots`,
+         `restore_snapshot` and the `pull` call, and their 5 SQL tests. Check: 0 hits for `snapshot` in
+         `schema.sql` and `sql.test.mjs`; `keep_alive` stays.
+    The local stand-in's data folder predates `sync_meta`: delete `tools/supabase-local/data` and refill it
+    with the population script (a rehearsal of the migration).
+25. [TODO] **high** Reset local data (D64), test first; highlighter 7.42: button in the Locally group. It
+    refuses while other tabs are open (`GM_getTabs`): "Close all other tabs and windows of the sites first";
+    otherwise it asks to confirm with the item count and the unsent count (and says the items are gone for
+    good when no server is set up), deletes the cache, every queue and the Restore snapshot, clears the
+    in-memory state of this tab, clears the sync error, retry time and pause, keeps URL, key, email and
+    session, then pulls. Check: tests for the refusal, the cancel, the confirm, the deleted keys, an empty view
+    and a refilled view after the pull, and Backup then Reset then Restore giving the same items (Backup,
+    Restore and Merge checked against the current storage, D64); mutation checks.
 16. [DONE 2026-11-26, commit `df1e1bf`] Separate storage from page and sync code (D58 option A):
     `createStore(gm)` (cache, outboxes, view, record, flush, unsent entries, confirm, import and export,
     events `ready`, `ownChange`, `serverItems`) and `createSync(store, gm)` (session, send, pull, adopt,
