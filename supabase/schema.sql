@@ -101,7 +101,6 @@ language plpgsql security definer set search_path = '' as $$
 declare result jsonb;
 begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
-  perform public.sync_take_snapshot();
   select jsonb_build_object(
            'cursor', coalesce((select u.last_change from public.sync_user u where u.user_id = auth.uid()), 0),
            'items', coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark)), '{}'::jsonb),
@@ -117,73 +116,6 @@ end $$;
 revoke execute on function public.sync_next_change() from public, anon, authenticated;
 revoke execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) from public, anon;
 grant execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) to authenticated;
-
--- Daily server snapshot of the caller's items, the last 2 days kept (same idea as D18).
-create table public.sync_snapshot (
-  user_id uuid  not null references auth.users on delete cascade,
-  day     date  not null,
-  items   jsonb not null,                                    -- { "<key>": { "s": minutes, "m": mark } }
-  primary key (user_id, day)
-);
-alter table public.sync_snapshot enable row level security;
-revoke all on public.sync_snapshot from anon, authenticated;
-
--- Called by pull. The first pull of a day copies the state before that day's changes. Only the newest
--- 2 snapshots are kept, so a long pause does not delete the last good copy.
-create function public.sync_take_snapshot() returns void
-language plpgsql security definer set search_path = '' as $$
-begin
-  if exists (select 1 from public.sync_snapshot s where s.user_id = auth.uid() and s.day = current_date) then
-    return;
-  end if;
-  insert into public.sync_snapshot (user_id, day, items)
-  select auth.uid(), current_date,
-         coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark)), '{}'::jsonb)
-  from public.sync_item i where i.user_id = auth.uid()
-  on conflict (user_id, day) do nothing;
-  delete from public.sync_snapshot s
-  where s.user_id = auth.uid()
-    and s.day not in (select s2.day from public.sync_snapshot s2
-                      where s2.user_id = auth.uid() order by s2.day desc limit 2);
-end $$;
-
--- Lists the caller's snapshots; items only when asked (for "Download cloud backup").
-create function public.snapshots(with_items boolean default false)
-returns table (day date, item_count integer, items jsonb)
-language plpgsql security definer set search_path = '' as $$
-begin
-  if auth.uid() is null then raise exception 'not signed in'; end if;
-  return query
-    select s.day, (select count(*)::integer from jsonb_object_keys(s.items)),
-           case when with_items then s.items end
-    from public.sync_snapshot s where s.user_id = auth.uid() order by s.day desc;
-end $$;
-
--- Restores a snapshot by merging: seen times keep the larger value, marks are set to the
--- snapshot's. Items added after the snapshot stay. Changed rows get a new change number, so every
--- browser pulls the result. Returns that number.
-create function public.restore_snapshot(snapshot_day date) returns bigint
-language plpgsql security definer set search_path = '' as $$
-declare
-  n    bigint;
-  snap jsonb;
-begin
-  if auth.uid() is null then raise exception 'not signed in'; end if;
-  select s.items into snap from public.sync_snapshot s where s.user_id = auth.uid() and s.day = snapshot_day;
-  if snap is null then raise exception 'no snapshot for %', snapshot_day; end if;
-  n := public.sync_next_change();
-  insert into public.sync_item as i (user_id, key, seen_at, mark, changed, mark_changed)
-  select auth.uid(), e.key, (e.value ->> 's')::integer, e.value ->> 'm', n, n from jsonb_each(snap) e
-  on conflict (user_id, key) do update
-    set seen_at = greatest(i.seen_at, excluded.seen_at), mark = excluded.mark, changed = excluded.changed,
-        mark_changed = case when i.mark is distinct from excluded.mark then excluded.changed else i.mark_changed end
-  where excluded.seen_at > i.seen_at or i.mark is distinct from excluded.mark;
-  return n;
-end $$;
-
-revoke execute on function public.sync_take_snapshot() from public, anon, authenticated;
-revoke execute on function public.snapshots(boolean), public.restore_snapshot(date) from public, anon;
-grant execute on function public.snapshots(boolean), public.restore_snapshot(date) to authenticated;
 
 -- Keep-alive (D22): a scheduled job calls keep_alive() daily with the publishable key.
 create table public.heartbeat (id int primary key default 1 check (id = 1), at timestamptz not null);
