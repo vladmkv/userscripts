@@ -759,6 +759,25 @@ Results 2026-11-26 (one PC, Chrome, 4 sites, `results.jsonl` 312 rows; all check
 | C8 | No page restored from the back/forward cache (22 `pageshow` incl. Back navigation, none persisted) | Restored-page resends are not a practical case |
 | Requests | Median transit through Tampermonkey to localhost about 130 ms | |
 
+Results 2026-11-27, C10 (script 0.3, run `lkm6pt`, 3 tabs: buyee.jp visible, neokyo.com and zenmarket.jp
+hidden; 4 more open tabs still ran an older script without C10 and did not take part):
+| Part | Result | Consequence |
+| --- | --- | --- |
+| Own keys (one writer per key) | 3,264 writes (visible tab 2,994; hidden tabs 211 and 59, throttled to about 1 per second), 0 values went backwards | Single-writer rule holds: writes to different keys never erase each other |
+| Shared key, read-modify-write every 20-80 ms | 1,063 appends, 1,025 stored, 38 lost (3.6 %) | Lost updates are real on a key with several writers |
+| Cache-like merges into a 1 MB key on a ping every 3 s | 60 merges (20 per tab, hidden tabs too), 600 entries, 200 stored, 400 lost (67 %); all 20,000 base entries kept | When a signal makes every tab merge at once, usually only one tab's merge survives. Confirms task 19 and D60 (one cache writer). Hidden tabs got every ping |
+
+C11 (script 0.3, run `in7nqo`, 2026-11-28, 12 min; buyee.jp tab `tgb8hy` visible and the starter, 4 other tabs hidden 12-13 min; the starter asked 36 times, once per 20 s; the starter polls every 0.5 s, so delays below include up to 0.5 s of polling):
+| Part | Result | Consequence |
+| --- | --- | --- |
+| Tabs still listed in `GM_getTabs` at the end | 5 of 5; none listed but silent | No tab was frozen or discarded in 12 min (one window, tabs hidden by switching) |
+| A hidden tab gets the request | Change listener fired after median 3-48 ms, at most 171 ms; the same after more than 5 min hidden (22-25 requests per tab, at most 171 ms) | A hidden writer hears a pull request at once; listeners are not throttled |
+| A hidden tab answers after a real request to the log server | 36/36, 36/36, 36/36 and 32/36 answered, all `ok`; total time median 620-660 ms, at most 1.2 s (one answer took 9.9 s) | Hidden tabs can make the pull request. 4 requests got no answer from one tab; cause not found (listener not fired or the request callback never ran); the per-answer detail was not logged |
+| A hidden tab's 10 s timer | After 5 min hidden: 3 of 4 tabs ran once per 60 s (median 59.9-60 s, at most 68.8 s); 1 tab kept 10 s (95th percentile 10.5 s); cause unknown | Timer work in hidden tabs (retries, adoption check, periodic pull) can be a minute late; work started by a change listener is not |
+| A heartbeat in the tab object reaches the starter | Median 405-414 ms, 95th percentile at most 927 ms, at most 1.02 s (including up to 0.5 s of polling); the same as for a plain key (399-406 ms) | The most recently used tab rank (D60) is stale by at most about 1 s |
+
+Not covered: the browser minimized, the PC asleep, more than 12 min.
+
 Design adjustments from the results (confirmed 2026-11-26 as D47):
 - Send the own outbox immediately when the tab becomes hidden (`visibilitychange`), in addition to 3 s
   after the last change; try again in `beforeunload`; drop the `pagehide` send.
