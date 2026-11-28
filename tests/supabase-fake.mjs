@@ -39,12 +39,31 @@ export async function createDatabase(dataDir) {
     return db;
 }
 
+// Booting a database and running the schema takes about 2 s, emptying a used one a few milliseconds, so the
+// tests of one process share the databases they have already booted.
+const freeDatabases = [];
+
+export async function acquireDatabase() {
+    return freeDatabases.pop() ?? createDatabase();
+}
+
+export async function releaseDatabase(db) {
+    await db.exec(`
+        reset role;
+        reset all;
+        delete from public.sync_item;
+        delete from public.sync_user;
+        delete from public.heartbeat;
+        update public.sync_meta set id = gen_random_uuid(), created_at = now();`);
+    freeDatabases.push(db);
+}
+
 const jsonText = value => JSON.stringify(value, (key, item) => typeof item === 'bigint' ? Number(item) : item);
 
 export async function createFakeSupabase({
     now = Date.now, url = 'https://test.supabase.co', dataDir, email = 'me@example.com', password = 'secret', key = 'test-publishable-key'
 } = {}) {
-    const db = await createDatabase(dataDir);
+    const db = dataDir ? await createDatabase(dataDir) : await acquireDatabase();
     const sessionFile = dataDir && path.join(dataDir, 'sessions.json');
     const saved = sessionFile && existsSync(sessionFile) ? JSON.parse(readFileSync(sessionFile, 'utf8')) : {};
     const accessTokens = new Map(Object.entries(saved.access || {}));
@@ -62,6 +81,7 @@ export async function createFakeSupabase({
         offline: false,
         loseResponses: false,
         timeoutResponses: false,
+        omitDatabase: false,
         failStatus: 0,
         requests: [],
         errors: []
@@ -123,6 +143,7 @@ export async function createFakeSupabase({
             });
             const row = result.rows[0].result;
             if (name === 'pull' && server.dbBytes !== undefined) row.db_bytes = server.dbBytes;
+            if (name === 'pull' && server.omitDatabase) delete row.database;
             return respond(200, row);
         } catch (error) {
             const code = error.code === '42501' ? (caller.role === 'anon' ? 401 : 403) : error.code === '42883' ? 404 : 400;
@@ -178,6 +199,13 @@ export async function createFakeSupabase({
     };
 
     server.busy = () => inflight.size > 0;
-    server.close = () => db.close();
+    let closed = false;
+    server.close = async () => {
+        if (closed) return;
+        closed = true;
+        await Promise.allSettled([...inflight]);
+        if (dataDir) await db.close();
+        else await releaseDatabase(db);
+    };
     return server;
 }

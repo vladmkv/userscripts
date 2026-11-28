@@ -1,6 +1,6 @@
 // Local stand-in for Supabase, to try the sync in Chrome without a cloud project: supabase/schema.sql in
 // PGlite with the sign-in and RPC calls the highlighter uses, over plain HTTP on 127.0.0.1. Single user.
-// The database and the sessions are kept in ./data, so they survive restarts.
+// The database and the sessions are kept in ./data, so they survive restarts (dataDir: null keeps them in memory, for tests).
 // Run: npm run supabase-local, then in the panel's Sync - Setup enter the URL, key, email and password it prints.
 // Test switches: GET /__mock/status, /__mock/offline/on, /__mock/offline/off (offline drops every request).
 import http from 'node:http';
@@ -19,8 +19,8 @@ export async function startLocalSupabase({
     port = 54321, dataDir = DEFAULT_DATA_DIR, quiet = false,
     email = 'me@example.com', password = 'local-password', key = 'local-publishable-key'
 } = {}) {
-    mkdirSync(dataDir, { recursive: true });
-    const fake = await createFakeSupabase({ dataDir, email, password, key, url: 'http://127.0.0.1' });
+    if (dataDir) mkdirSync(dataDir, { recursive: true });
+    const fake = await createFakeSupabase({ dataDir: dataDir || undefined, email, password, key, url: 'http://127.0.0.1' });
     const log = quiet ? () => {} : line => console.log(`${new Date().toTimeString().slice(0, 8)} ${line}`);
 
     const sendJson = (res, status, body) => {

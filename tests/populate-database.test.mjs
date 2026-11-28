@@ -13,12 +13,8 @@ const SCRIPT = fileURLToPath(new URL('../tools/populate-database/populate.mjs', 
 const minute = Math.floor(Date.now() / 60000);
 
 async function startServer(t) {
-    const dataDir = mkdtempSync(path.join(tmpdir(), 'populate-'));
-    const server = await startLocalSupabase({ port: 0, dataDir, quiet: true });
-    t.after(async () => {
-        await server.close();
-        rmSync(dataDir, { recursive: true, force: true });
-    });
+    const server = await startLocalSupabase({ port: 0, dataDir: null, quiet: true });
+    t.after(() => server.close());
     return server;
 }
 
