@@ -1,5 +1,5 @@
 // One-time check of a real Supabase project (plan task 22, step 3).
-// Run: node tools/real-project-check/check.mjs
+// Run: node tools/real-project-check/check.mjs   (behind a company proxy that re-signs HTTPS: node --use-system-ca ...)
 // Prints PASS or FAIL per check and exits with 1 if any check fails. It reads only; the single write is the
 // daily keep-alive timestamp. URL, key, email and password come from SYNC_URL, SYNC_KEY, SYNC_EMAIL,
 // SYNC_PASSWORD or are asked for; nothing is stored or printed.

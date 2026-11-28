@@ -1157,10 +1157,15 @@ token, and network-error cases.
     2. Create the Supabase project per "One-time setup" (steps 1-3, 5) and run `supabase/schema.sql` (not
        the SQL in the Supabase Design section, superseded by D42). Check: `tests/sql.test.mjs` passes
        locally; in the dashboard `push_seen`, `set_mark`, `pull`, `keep_alive` exist.
-    3. Real-project check, rewritten for the per-record functions (replaces the stale "Real-project check"
-       text): a direct GET of `/rest/v1/sync_item` is denied; `push_seen`, `set_mark` and `pull` without a
-       token are denied; `keep_alive` works without a token; sign-in works; one small `push_seen` then
-       `pull(0)` returns it. Check: each call returns the expected status.
+    3. [DONE 2026-11-28, commit `6a27dcd`] Real-project check as a script: `tools/real-project-check/check.mjs`
+       (12 checks, tests in `tests/real-project-check.test.mjs`, 10 mutation checks): the four tables are
+       denied to a stranger, `push_seen`, `set_mark` and `pull` need a login, `keep_alive` works without one,
+       a wrong password is refused, sign-in works, `pull` returns a cursor, items and a database id, the server
+       clock is within 10 minutes. It asks for URL, key, email and password and stores nothing. Run on the real
+       project 2026-11-28: all 12 passed. On this PC (company proxy that re-signs HTTPS) Node needs
+       `node --use-system-ca ...`, otherwise it stops with UNABLE_TO_GET_ISSUER_CERT_LOCALLY; the same flag is
+       needed for the population script.
+    2b. [DONE 2026-11-28] The Supabase project exists, `schema.sql` ran, the user was added, sign-ups are off.
     4. [DONE 2026-11-28, script and tests; not yet run against the real project] Populate the real database
        from a backup file with a script, not a feature (user decision 2026-11-28, path C; replaces the
        paths A and B): `tools/populate-database/populate.mjs <backup.json> [--go]`, tests in

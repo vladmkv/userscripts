@@ -1,5 +1,5 @@
 // One-time population of a real database from a backup file of the highlighter (plan task 22, step 4).
-// Run: node tools/populate-database/populate.mjs <backup.json> [--go]
+// Run: node tools/populate-database/populate.mjs <backup.json> [--go]   (behind a company proxy that re-signs HTTPS: node --use-system-ca ...)
 // Without --go it only signs in, reads the server's items and compares them with the file (read-only).
 // With --go it sends the items the server lacks (or has with an older seen time) in chunks of 5,000, then
 // reads the server again and compares. Marks are not sent, only counted. Rerunning is harmless.
