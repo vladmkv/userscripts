@@ -18,7 +18,7 @@ const MARKET_PATTERN = /^[a-z0-9]{0,20}$/;
 const ID_PATTERN = /^[a-zA-Z0-9_:-]+$/;
 const MAX_ID_LENGTH = 100;
 const MARK_NONE = 'none';
-const URL_PATTERN = /^(?:https:\/\/[a-z0-9-]+\.supabase\.co|http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5})$/;
+export const URL_PATTERN = /^(?:https:\/\/[a-z0-9-]+\.supabase\.co|http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5})$/;
 const CHUNK_SIZE = 5000;
 
 class PopulateError extends Error {}
@@ -152,7 +152,7 @@ function describe(report, write) {
     return lines;
 }
 
-async function ask(question, secret = false) {
+export async function ask(question, secret = false) {
     let muted = false;
     const output = new Writable({ write(chunk, encoding, done) { if (!muted) process.stdout.write(chunk, encoding); done(); } });
     const rl = readline.createInterface({ input: process.stdin, output, terminal: true });
