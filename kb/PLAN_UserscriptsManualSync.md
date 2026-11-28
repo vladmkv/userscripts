@@ -1394,7 +1394,11 @@ token, and network-error cases.
        first (Restore of the same backup does that, or the stand-in cursor is rejected, task 15 finding).
        Facts 2026-11-28: the latest backup in Downloads (2026-11-27 14:34 local) holds 42,547 items and 0
        marks, so the write is 9 `push_seen` requests; take a fresh backup right before.
-    5. Second PC: sign in; check counts both ways.
+       Old cache (user decision 2026-11-28, option 1, no code): only a browser that signed in to the local
+       stand-in has a cache with a cursor (Storage group: a `cache` row with cursor above 0). In such a browser,
+       after the script says OK: close the other tabs, Sign out, Restore the fresh backup (deletes the cache and
+       the other queues, cursor 0), Sign in to the real project. A browser without such a cache only signs in.
+    5. Second PC (or any browser without a stand-in cache): sign in; check counts both ways.
     6. Update the stale README and plan text (task 11).
 23. [TODO] **medium** Describe real daily use in one place (user question 2026-11-28: "real usage is
     described already, is it?"). Finding: the behaviour is spread over D43, D47, D48, D55, D56, D57, D61 and
@@ -1536,3 +1540,10 @@ Dated history; later entries may supersede earlier ones. The Decisions table is 
   each tab sends its own outbox 3 s after its own last change (changes only come from a tab in use),
   so sending needs no leader, sequence numbers, or `acks`. Closed tabs' outboxes are adopted by any
   tab (`GM_getTabs` plus 30 s age). Visible tab only polls.
+- 2026-11-28: Usability finding (user): moving to the real database is complicated. Every browser that
+  ever pulled from another server (here the local stand-in) must be signed out, restored from its own
+  backup (backup = cache plus queues merged) and signed in again, because the cache holds a cursor but no
+  database identity. Without the Restore the pull either stops with "server was reset" (cursor higher) or
+  silently skips changes (cursor lower or equal). Accepted because it happens once (D62); revisit task 15
+  (database id, cache items moved to the queue on a database change) if a database switch happens again.
+  Correction: each browser restores its own backup, not one shared file.
