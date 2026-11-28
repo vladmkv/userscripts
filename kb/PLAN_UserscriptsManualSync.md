@@ -244,6 +244,7 @@ in the sections named in the last column.
 | D59 | 11-26 | Database switch (user, task 15): marks follow "server wins" (a carried-over mark is sent with base 0, so the server keeps its own); manual conflict resolution is a possible later option. Each database gets an id plus metadata (created at, schema version), returned by `pull`, so the cache knows which database it belongs to. | Going back and forth between databases must neither lose items nor reuse a cursor from another database. | Task 15 |
 | D60 | 11-27 | Cache with one writer (user, option 1 of 4): only the cache writer tab writes `cache`. The writer is the most recently used open tab (user, 2026-11-27; replaces "oldest tab"): each tab saves the time it was last shown (`visibilitychange` to visible, or visible at load) in its own tab object (`GM_saveTab`, one writer); rank = (last shown, then load time), so a tab opened in the background never outranks the tab in front. Before writing the cache the writer checks it still ranks first; otherwise it drops the result (the new writer pulls anyway). Reasons over "oldest": the tab in front is awake (not throttled, frozen or discarded) and is the tab that needs fresh data; the writer changes only at human speed (tab switches), and an overlap needs a pull answer within the tab-object delivery delay of a switch. Closing the whole browser loses at most an unanswered pull (cache and cursor unchanged). Other tabs ask for a pull by writing their own key (request counter); the writer serves requests one at a time and folds pending ones into one pull. Confirmed own entries stay in the owner's outbox tagged with the server change number and are not counted as unsent; the owner drops them once the cache cursor reaches that number; `mergeConfirmed` goes. Restore's cache deletion also becomes a request to the writer. A closed writer drops out of `GM_getTabs` and the next ranked tab takes over; a hidden writer (browser minimized, user in another app) must still answer requests from background tabs that auto-reload (C11). Only a hand-over moment can have two writers; the cursor rule repairs that. | Applies the single-writer rule (D43) to the cache; queued requests remove the broadcast and browser-start races (task 19 enumeration). Rejected writer rules: oldest tab (often hidden for hours), newest tab (often opened in the background; changes on every new tab, many times at browser start), lowest tab id (changes at random). Rejected: time slots per tab rank (ranks shift as tabs open or close; Chrome aligns background timers to whole seconds or minutes), a lock key (no atomic check-and-set; the lock itself has many writers), random delay only (collisions rarer, not gone), per-tab caches (N x 1.3 MB). | Tasks 19, 20 |
 | D61 | 11-27 | 7.40 (user, all recommended options): status line `Sync: N not sent (+M in other tabs)`, N = own queue, M = every other queue (closed and migrated included), `Sync: 0 not sent (+M in other tabs)` stays amber; retry after a new random 10-20 s each time for network error, timeout, 5xx and session refresh failure, 60 s for HTTP 429; the `online` event sends the own queue at once and cancels the retry timer (no adoption, to avoid several tabs sending the same closed queue); a pull at load that ends a pause sends the own queue and the please-send signal; one commit. | Retry sooner after short outages without all tabs retrying at once; the user sees which unsent entries this tab owns; 429 asks for fewer requests. Rejected: growing delay (more code, small gain), short retry for 429. | Task 21 |
+| D62 | 11-28 | Migration to the real database is a one-time manual procedure (user): no database-switch feature is built, so the task 15 fix is not built. Task 19 (cache writer) and task 20 (periodic pull) are paused: the cache race only shows an already seen item as new until the next pull, nothing is lost (C10, C11 measured, D60 stays the design). Task 22 lists the steps; the data is moved by a script (task 22 step 4). | Switching databases happens once; task 19 is cosmetic and repairable; the real database has never been used, which is the larger risk. | Task 22 |
 | D37 | 11-18 | Each browser stores the last server revision it saw. A lower revision, or an empty row after earlier syncs, stops the sync and asks "Push local or accept server?". A sharp drop in the server mark count since the last sync shows a warning. | Server state wins, so server data loss must not spread silently. | Sync Safety |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
@@ -1314,7 +1315,7 @@ token, and network-error cases.
     pulled rows, import), no 60,000 cap, version 2 restore and merge keep everything; `sync_purge` removed
     from `supabase/schema.sql`. Expiry and cap tests rewritten as "nothing is dropped" tests; real-export
     check still 37,103.
-15. [TODO] **high** Local first, connect later, switch database (user requirement 2026-11-26), test first:
+15. [TODO] **low** (not built, D62: the one-time migration is manual, task 22) Local first, connect later, switch database (user requirement 2026-11-26), test first:
     scenario tests on the fake server: (a) two browsers work offline for "weeks" (several tabs, closed
     tabs, marks), then each signs in to database 1: database 1 holds the union, each browser shows it;
     (b) one browser then signs in to an empty database 2: database 2 receives everything the browser
@@ -1338,7 +1339,7 @@ token, and network-error cases.
 18. [DONE 2026-11-26, commit `9604e66`] Storage group in the panel (user request): closed by default, read
     only, reads storage only while open, one line per key (cache with cursor; outboxes as this tab, open
     tab or closed tab with items, marks and age), plus unwritten changes; refreshed with the panel.
-19. [TODO] **high** The `cache` key has several writers (finding 2026-11-27): every tab writes it after a pull
+19. [TODO] **medium** (paused, D62; step 2 not started, the tests and code stay as committed) The `cache` key has several writers (finding 2026-11-27): every tab writes it after a pull
     (`applyServerRows`) and after its own confirmed sends (`mergeConfirmed`), as read-modify-write. Two tabs
     merging at the same moment can drop one tab's merged items from the cache, while that tab has already
     removed them from its outbox: the items are then in neither until the next pull (they are on the server,
@@ -1360,7 +1361,7 @@ token, and network-error cases.
     switch; (5) Restore via the writer. Tests: two and more fake tabs, broadcast and browser start, no cache
     entry lost; writer closes mid-pull; tab switch mid-pull (old writer drops its result); a tab opened in
     the background never becomes writer.
-20. [TODO] **medium** Periodic pull (D43 planned 60 s, not built): today other browsers' changes arrive only
+20. [TODO] **low** (paused, D62) Periodic pull (D43 planned 60 s, not built): today other browsers' changes arrive only
     on page load or sign-in.     With D60: the writer is normally the visible tab and pulls every 60 s while visible;
         when it becomes visible again after more than 60 s it pulls at once. Build with task 19.
 21. [DONE 2026-11-27, commit `0b98bfc`] Highlighter 7.40 (D61): status line split into own and other
@@ -1369,6 +1370,38 @@ token, and network-error cases.
     checks M1-M7 (no `online` listener, retry timer kept, 429 short, fixed delay, no please-send signal,
     no own send at pause end, own count = total) each failed the intended test. Harness: `scan` option
     `random`, fake server `failStatus`. Not checked in Chrome yet.
+22. [TODO] **high** One-time manual migration to the real database (D62). Each step has its check:
+    1. Back up both browsers: panel "Back up now" file, and a Tampermonkey data export. Check: the files
+       exist and the item count in each file equals the count in the panel.
+    2. Create the Supabase project per "One-time setup" (steps 1-3, 5) and run `supabase/schema.sql` (not
+       the SQL in the Supabase Design section, superseded by D42). Check: `tests/sql.test.mjs` passes
+       locally; in the dashboard `push_seen`, `set_mark`, `pull`, `keep_alive` exist.
+    3. Real-project check, rewritten for the per-record functions (replaces the stale "Real-project check"
+       text): a direct GET of `/rest/v1/sync_item` is denied; `push_seen`, `set_mark` and `pull` without a
+       token are denied; `keep_alive` works without a token; sign-in works; one small `push_seen` then
+       `pull(0)` returns it. Check: each call returns the expected status.
+    4. [DONE 2026-11-28, script and tests; not yet run against the real project] Populate the real database
+       from a backup file with a script, not a feature (user decision 2026-11-28, path C; replaces the
+       paths A and B): `tools/populate-database/populate.mjs <backup.json> [--go]`, tests in
+       `tests/populate-database.test.mjs` (7 tests against the local stand-in over HTTP; 9 mutation checks
+       each failed the intended test). Without `--go` it signs in and only reads and compares (read-only);
+       with `--go` it sends the items the server lacks or has with an older seen time, in chunks of 5,000,
+       then reads again and prints OK or the differences. Marks are counted and not sent (user: drop them,
+       redo by hand); invalid entries are skipped and counted; rerunning sends nothing. URL, key, email and
+       password come from `SYNC_URL`, `SYNC_KEY`, `SYNC_EMAIL`, `SYNC_PASSWORD` or are asked for and never
+       stored. Check on the real project: run without `--go` first (expect all items missing), then with
+       `--go` (expect `OK`), then open a browser that had the stand-in cache: it needs its cache removed
+       first (Restore of the same backup does that, or the stand-in cursor is rejected, task 15 finding).
+       Facts 2026-11-28: the latest backup in Downloads (2026-11-27 14:34 local) holds 42,547 items and 0
+       marks, so the write is 9 `push_seen` requests; take a fresh backup right before.
+    5. Second PC: sign in; check counts both ways.
+    6. Update the stale README and plan text (task 11).
+23. [TODO] **medium** Describe real daily use in one place (user question 2026-11-28: "real usage is
+    described already, is it?"). Finding: the behaviour is spread over D43, D47, D48, D55, D56, D57, D61 and
+    the Glossary; the "Client" section (Per-record Sync Design) is stale (it still describes the `u` flag,
+    `pushedUpTo`, purge and a Sync-now loop). Write a short "Daily use" section with a worked day on two PCs
+    (encounter, hide click, send after 3 s, send on hide, pull at load, status line, closed tab, offline,
+    Send all), and mark the "Client" section superseded. Check: every step names the code that does it.
 16. [DONE 2026-11-26, commit `df1e1bf`] Separate storage from page and sync code (D58 option A):
     `createStore(gm)` (cache, outboxes, view, record, flush, unsent entries, confirm, import and export,
     events `ready`, `ownChange`, `serverItems`) and `createSync(store, gm)` (session, send, pull, adopt,
