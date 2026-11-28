@@ -663,6 +663,8 @@ async function seedServer(server, entries, marks = {}) {
     server.requests.length = 0;
 }
 const pullRequests = server => server.requests.filter(request => request.name === 'pull');
+const databaseId = async server => (await server.db.query('select id from public.sync_meta')).rows[0].id;
+const ANOTHER_DATABASE = /belongs to another database/;
 
 test('pull at load: server items go to the cache with the cursor and hide the card without a reload', async t => {
     const server = await newServer(t);
@@ -728,12 +730,103 @@ test('pull at load: an item this tab already met during the visit stays visible'
 test('pull at load: a cursor that went backwards means the server was reset; the cache is left alone', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/only': minuteNow() - 60 });
-    const cache = { last: 1, cursor: 999, items: { '/kept': { s: minuteNow() } } };
+    const cache = { last: 1, cursor: 999, database: await databaseId(server), items: { '/kept': { s: minuteNow() } } };
     const storage = syncStorage(server, { cache: structuredClone(cache) });
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
     await server.idle();
     assert.deepEqual(storage.cache, cache);
     assert.match(storage.sync_last_error, /reset/i);
+});
+
+test('database id: the cache remembers the id of the database it was pulled from', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/only': minuteNow() - 60 });
+    const storage = syncStorage(server);
+    await syncScan(server, storage);
+    assert.equal(storage.cache.database, await databaseId(server));
+    const sent = await syncScan(server, storage);
+    clickEye(sent);
+    await sendNow(sent, server);
+    assert.equal(storage.cache.database, await databaseId(server), 'a send that updates the cache keeps the id');
+});
+
+test('database id: a cache from an older version (cursor above 0, no id) pauses sync and nothing is sent', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/only': minuteNow() - 60 });
+    const cache = { last: 1, cursor: 1, items: { '/kept': { s: minuteNow() } } };
+    const storage = syncStorage(server, { cache: structuredClone(cache) });
+    const tab = await syncScan(server, storage);
+    assert.match(storage.sync_last_error, /^Pull failed: This browser's data belongs to another database/);
+    assert.match(storage.sync_paused, ANOTHER_DATABASE);
+    assert.deepEqual(storage.cache, cache, 'the cache is left alone');
+    tab.tick();
+    assert.match(syncStatus(tab), ANOTHER_DATABASE);
+    await sendNow(tab, server);
+    assert.deepEqual(server.requests.map(request => request.name), [], 'nothing is sent');
+    assert.ok(ownOutbox(tab).items['/m42470092884'], 'the entry stays in the queue');
+});
+
+test('database id: a cache from another database pauses sync; with no cache it works, and an empty cache takes the new id', async t => {
+    const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
+    const db2 = await newServer(t, { url: 'https://db2.supabase.co' });
+    const network = fakeNetwork(db1, db2);
+    await seedServer(db1, { '/one': minuteNow() - 60 });
+    const x = offlineBrowser(network, 'mx');
+    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
+    assert.equal(x.storage.cache.database, await databaseId(db1));
+
+    const switched = visit(x.storage, x.browser, network, 'mx4');
+    await signInThroughPanel(switched, db2, network);
+    assert.match(x.storage.sync_paused, ANOTHER_DATABASE);
+    assert.deepEqual(await serverRows(db2), {}, 'nothing from database 1 reaches database 2');
+    assert.equal(x.storage.cache.database, await databaseId(db1), 'the cache is untouched');
+
+    for (const key of Object.keys(x.storage)) if (key === 'cache' || isOutboxKey(key)) delete x.storage[key];
+    visit(x.storage, x.browser, network, 'mx5');
+    await network.idle();
+    assert.equal(x.storage.sync_paused, undefined);
+    assert.equal(x.storage.cache.database, await databaseId(db2));
+    assert.equal(x.storage.sync_last_error, undefined);
+
+    const empty = await newServer(t, { url: 'https://db3.supabase.co' });
+    const storage = syncStorage(empty, { cache: { last: 1, cursor: 0, database: await databaseId(db1), items: {} } });
+    await syncScan(empty, storage);
+    assert.equal(storage.sync_paused, undefined, 'a cache with cursor 0 holds nothing from a database');
+    assert.equal(storage.cache.database, await databaseId(empty));
+});
+
+test('database id: sends wait for the page-load pull, so a mismatch is found before anything is sent', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { cache: { last: 1, cursor: 1, items: {} } });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server });
+    sendTimers(tab).at(-1).callback();
+    await server.idle();
+    assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'only the pull went out');
+    assert.ok(ownOutbox(tab).items['/m42470092884']);
+});
+
+test('database id: a closed queue is not sent before the page-load pull has checked the database', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server, {
+        cache: { last: 1, cursor: 1, items: {} },
+        outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }, { last: clock.ms - 1000 })
+    });
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server, now: () => clock.ms });
+    clock.ms += 31000;
+    orphanChecks(tab).at(-1).callback();
+    await server.idle();
+    assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'only the pull went out');
+    assert.ok(storage.outbox_gone, 'the closed queue is kept');
+});
+
+test('database id: an answer without a database id is an error that names schema.sql', async t => {
+    const server = await newServer(t);
+    server.omitDatabase = true;
+    const storage = syncStorage(server);
+    await syncScan(server, storage);
+    assert.match(storage.sync_last_error, /^Pull failed: .*schema\.sql/);
+    assert.equal(storage.cache, undefined);
 });
 
 test('pull at load: a failed pull keeps the cache, records the error, and a later successful pull clears it', async t => {
@@ -763,7 +856,7 @@ test('pull at load: nothing is requested without setup', async t => {
 test('sending: confirmed entries are merged into the cache without moving its cursor', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/seeded': minuteNow() - 60 });
-    const storage = syncStorage(server, { cache: { last: 1, cursor: 1, items: {} } });
+    const storage = syncStorage(server, { cache: { last: 1, cursor: 1, database: await databaseId(server), items: {} } });
     const tab = await syncScan(server, storage);
     clickEye(tab);
     await sendNow(tab, server);

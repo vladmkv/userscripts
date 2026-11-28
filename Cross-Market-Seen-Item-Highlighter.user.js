@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.40
+// @version      7.41
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -94,6 +94,8 @@
     const UNSENT_COUNT_MAX_AGE_MS = 5000;
     const SYNC_EMAIL_KEY = 'sync_email';
     const SYNC_PAUSED_KEY = 'sync_paused';
+    const DATABASE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const DATABASE_MISMATCH_MESSAGE = 'This browser\'s data belongs to another database. Use Reset local data in the Locally group';
     // When the next retry of a failed send is due (ms); shared so every tab can show the countdown.
     const SYNC_RETRY_AT_KEY = 'sync_retry_at';
     // A Supabase project, or the local stand-in from tools/supabase-local on this PC.
@@ -328,6 +330,12 @@
             return Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
         }
 
+        // The id of the server database the cache was pulled from; null for a cache without one.
+        function cacheDatabase() {
+            const database = gm.getValue(CACHE_KEY, null)?.database;
+            return typeof database === 'string' && database ? database : null;
+        }
+
         // The base is the server change number this tab knew when its outbox started; a resend by another
         // tab sends it so the server can drop marks that were changed after it.
         function writeOwnOutbox(items) {
@@ -454,12 +462,12 @@
         }
 
         // Server rows replace cache entries; the cursor is the last change number the cache is complete up to.
-        function applyServerRows(rows, cursor) {
+        function applyServerRows(rows, cursor, database) {
             const now = nowMinute();
             const items = readItems(gm.getValue(CACHE_KEY, null), now);
             const received = Object.entries(rows).filter(([key]) => isValidKey(key)).map(([key, row]) => [key, normalizeEntry(row, now)]);
             received.forEach(([key, entry]) => { items[key] = entry; });
-            writeOutbox(CACHE_KEY, items, { cursor });
+            writeOutbox(CACHE_KEY, items, { cursor, database });
             trace(`cache: ${plural(received.length, 'row')} from the server, cursor ${cursor}, now ${plural(Object.keys(items).length, 'item')}`);
             received.forEach(([key, entry]) => {
                 knownKeys.add(key);
@@ -479,7 +487,7 @@
                 if (mark) merged.m = mark;
                 items[key] = merged;
             });
-            writeOutbox(CACHE_KEY, items, { cursor: cacheCursor() });
+            writeOutbox(CACHE_KEY, items, { cursor: cacheCursor(), database: cacheDatabase() ?? undefined });
             trace(`cache: merged ${confirmed.length} confirmed, now ${plural(Object.keys(items).length, 'item')}`);
         }
 
@@ -604,6 +612,7 @@
             },
             tabId: () => (ownOutboxKey ? ownOutboxKey.slice(OUTBOX_PREFIX.length) : null),
             cacheCursor,
+            cacheDatabase,
             applyServerRows,
             mergeConfirmed,
             allItems() {
@@ -661,6 +670,8 @@
         let lastSyncWarning = '';
         let lastStatusText = '';
         let databaseBytes = 0;
+        let loadPull = Promise.resolve();
+        let pullsInFlight = 0;
         const adoptingKeys = new Set();
         const changeListeners = [];
         const changed = () => changeListeners.forEach(listener => listener());
@@ -817,8 +828,15 @@
             }
         }
 
-        // Once per page load: changes since the cached cursor.
-        async function pullAtLoad() {
+        // Once per page load: changes since the cached cursor. Sends wait for the latest pull (loadPull), so a
+        // database mismatch is found before anything is sent.
+        function pullAtLoad() {
+            pullsInFlight++;
+            loadPull = pullFromServer().finally(() => { pullsInFlight--; });
+            return loadPull;
+        }
+
+        async function pullFromServer() {
             const target = settings();
             if (!target) return;
             try {
@@ -828,10 +846,18 @@
                 if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
                     throw new SyncError('The server answered with an unexpected pull result', false);
                 }
+                const database = result.database?.id;
+                if (typeof database !== 'string' || !DATABASE_ID_PATTERN.test(database)) {
+                    throw new SyncError('The server did not report a database id. Run the current supabase/schema.sql in the Supabase SQL editor', false);
+                }
+                if (cursor > 0 && store.cacheDatabase() !== database) {
+                    gm.setValue(SYNC_PAUSED_KEY, DATABASE_MISMATCH_MESSAGE);
+                    throw new SyncError(DATABASE_MISMATCH_MESSAGE, false);
+                }
                 if (result.cursor < cursor) {
                     throw new SyncError('The server was reset or restored: its change number is lower than this browser\'s', false);
                 }
-                store.applyServerRows(result.items, result.cursor);
+                store.applyServerRows(result.items, result.cursor, database);
                 databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
                 const pauseEnded = Boolean(gm.getValue(SYNC_PAUSED_KEY, ''));
                 gm.deleteValue(SYNC_PAUSED_KEY);
@@ -849,6 +875,7 @@
         }
 
         async function sendOwnOutbox() {
+            if (pullsInFlight > 0) await loadPull;
             if (sendInFlight) {
                 if (!sendAgain) trace('send own queue: a send is in flight, will send again after it');
                 sendAgain = true;
@@ -899,6 +926,7 @@
 
         // A closed tab's outbox is sent by whichever tab finds it, then deleted unless its owner wrote it again meanwhile.
         async function sendClosedOutbox(storeKey) {
+            if (pullsInFlight > 0) await loadPull;
             const target = settings();
             if (!target || adoptingKeys.has(storeKey) || gm.getValue(SYNC_PAUSED_KEY, '')) return;
             const { entries, base, last } = store.readOutbox(storeKey);
