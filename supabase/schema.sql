@@ -20,6 +20,17 @@ alter table public.sync_user enable row level security;      -- no policies: dir
 alter table public.sync_item enable row level security;
 revoke all on public.sync_user, public.sync_item from anon, authenticated;
 
+-- One row per database. Its id tells a browser which database its cache belongs to (D59, D64).
+create table public.sync_meta (
+  id             uuid        not null default gen_random_uuid(),
+  created_at     timestamptz not null default now(),
+  schema_version integer     not null default 1
+);
+create unique index sync_meta_single on public.sync_meta ((true));
+insert into public.sync_meta default values;
+alter table public.sync_meta enable row level security;
+revoke all on public.sync_meta from anon, authenticated;
+
 -- Next change number for the caller. Updating the caller's sync_user row locks it until the calling
 -- transaction commits, so one user's writes run one after another and their change numbers become
 -- visible in increasing order. A pull therefore never skips a number that commits later.
@@ -83,7 +94,8 @@ begin
 end $$;
 
 -- Changes since a change number: { "cursor": N, "items": { "<key>": { "s": minutes, "m": mark } },
--- "db_bytes": size }. One statement, so cursor and items come from the same snapshot.
+-- "database": { "id", "created_at", "schema_version" }, "db_bytes": size }. One statement, so cursor and
+-- items come from the same snapshot.
 create function public.pull(since bigint) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare result jsonb;
@@ -93,6 +105,8 @@ begin
   select jsonb_build_object(
            'cursor', coalesce((select u.last_change from public.sync_user u where u.user_id = auth.uid()), 0),
            'items', coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark)), '{}'::jsonb),
+           'database', (select jsonb_build_object('id', m.id, 'created_at', m.created_at, 'schema_version', m.schema_version)
+                        from public.sync_meta m),
            'db_bytes', pg_database_size(current_database()))
     into result
   from public.sync_item i

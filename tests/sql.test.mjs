@@ -117,7 +117,7 @@ test('validation rejects bad keys, marks, times, and shapes', async () => {
     assert.ok(await mark(A, '/v2', 'pinned'), 'unknown lowercase mark value accepted');
 });
 
-test('pull reports the same database id and metadata every time; another database has another id', { todo: 'task 15: database id in pull' }, async () => {
+test('pull reports the same database id and metadata every time; another database has another id', async () => {
     const first = await pull(A, 0);
     const again = await pull(A, 0);
     assert.match(first.database.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
@@ -134,6 +134,7 @@ test('pull reports the same database id and metadata every time; another databas
         await other.close();
     }
     await assert.rejects(as('authenticated', A, 'select * from public.sync_meta'), /permission denied/);
+    await assert.rejects(db.exec('insert into public.sync_meta default values'), /unique|duplicate/i, 'a database has one id row');
 });
 
 test('old items are never purged', async () => {
