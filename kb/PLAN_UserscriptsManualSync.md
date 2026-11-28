@@ -1191,7 +1191,8 @@ token, and network-error cases.
     `pushedUpTo`, purge and a Sync-now loop). Write a short "Daily use" section with a worked day on two PCs
     (encounter, hide click, send after 3 s, send on hide, pull at load, status line, closed tab, offline,
     `Send all`), and mark the "Client" section superseded. Check: every step names the code that does it.
-24. [TODO] **high** Database id (D59, D64), test first, one commit per step; highlighter 7.41:
+24. [DONE 2026-11-28, commits `f4bf193`, `2f9a7fa`, `a462aa6`, `0741ee0`, `e2837d4`] Database id (D59, D64),
+    highlighter 7.41 and 7.42:
     24.1 SQL: one-row `sync_meta` (`id` uuid, `created_at`, `schema_version` 1), not reachable directly,
          returned by `pull` as `database`. Check: the existing `todo` SQL test passes without `todo`.
     24.2 Client: the cache stores the id; a cache with a cursor above 0 and no id or another id pauses sync
@@ -1205,7 +1206,14 @@ token, and network-error cases.
          `schema.sql` and `sql.test.mjs`; `keep_alive` stays.
     The local stand-in's data folder predates `sync_meta`: delete `tools/supabase-local/data` and refill it
     with the population script (a rehearsal of the migration).
-25. [TODO] **high** Reset local data (D64), test first; highlighter 7.42: button in the Locally group. It
+    Outcome: the mismatch rule is "the cache holds anything (a cursor above 0, or any items) and its id is
+    missing or differs"; the first version looked at the cursor only and the switch scenario showed that a
+    cache holding only confirmed items (cursor 0) slipped through (mutation D1). Sends wait only while a
+    pull is in flight (a plain `await` broke two tests that start a send at the same instant). The two
+    `todo` scenarios became one real test, "switching database". The test speed-up (database pool, suite
+    from about 4 minutes to about 25 s) is in `a462aa6`. Tests 230, all pass; 23 mutation checks each
+    failed the intended test.
+25. [DONE 2026-11-28, commit `e2837d4`] Reset local data (D64), highlighter 7.42: button in the Locally group. It
     refuses while other tabs are open (`GM_getTabs`): "Close all other tabs and windows of the sites first";
     otherwise it asks to confirm with the item count and the unsent count (and says the items are gone for
     good when no server is set up), deletes the cache, every queue and the Restore snapshot, clears the

@@ -64,6 +64,11 @@ changes the current page and resets on reload. The backup downloads a JSON file
 replaces all stored items after a preview, keeps the previous items in
 `seen_items_previous`, and removes other tabs' outboxes. Version 1 files still import;
 their items count as seen at import time. Imported items are hidden after the next reload.
+"Reset local data" deletes this browser's cache, all outboxes and the Restore snapshot after a
+confirmation, keeps the sign-in settings, and loads the items from the server again when sync
+is set up. It refuses while other tabs are open: close all other tabs and windows of the sites
+first. To change the database of a browser, reset its local data first; a browser whose data
+belongs to another database pauses sync with a message until then.
 
 Each search card has a crossed-eye "Hide forever" button in its top-right corner. A
 click hides the card at once without opening the item and keeps the item for 180 days
