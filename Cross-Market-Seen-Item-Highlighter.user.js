@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.41
+// @version      7.42
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -336,6 +336,12 @@
             return typeof database === 'string' && database ? database : null;
         }
 
+        // True when the cache holds anything from a server: a cursor, or items pulled or confirmed.
+        function cacheInUse() {
+            const stored = gm.getValue(CACHE_KEY, null);
+            return cacheCursor() > 0 || (isPlainObject(stored?.items) && Object.keys(stored.items).length > 0);
+        }
+
         // The base is the server change number this tab knew when its outbox started; a resend by another
         // tab sends it so the server can drop marks that were changed after it.
         function writeOwnOutbox(items) {
@@ -589,8 +595,9 @@
                 invalidateUnsentCount();
                 trace(`deleted ${key}`);
             },
-            // Entries in every outbox of this browser, recomputed at most every few seconds.
-            countUnsent() {
+            // Entries in every outbox of this browser, recomputed at most every few seconds (or now with fresh).
+            countUnsent(fresh = false) {
+                if (fresh) invalidateUnsentCount();
                 if (Date.now() - unsentCountAt > UNSENT_COUNT_MAX_AGE_MS) {
                     const now = nowMinute();
                     const counts = gm.listValues().filter(isOutboxKey)
@@ -613,6 +620,7 @@
             tabId: () => (ownOutboxKey ? ownOutboxKey.slice(OUTBOX_PREFIX.length) : null),
             cacheCursor,
             cacheDatabase,
+            cacheInUse,
             applyServerRows,
             mergeConfirmed,
             allItems() {
@@ -628,6 +636,19 @@
             commitOwnItems,
             keepSnapshot,
             removeOtherStores,
+            // Deletes the cache, every queue (this tab's too) and the Restore snapshot. The caller makes sure no
+            // other tab is open: they would write their queues again.
+            resetLocalData() {
+                gm.listValues().filter(isItemStoreKey).forEach(key => gm.deleteValue(key));
+                gm.deleteValue(SNAPSHOT_KEY);
+                ownItems = {};
+                pendingWrites.clear();
+                knownKeys.clear();
+                currentMarks.clear();
+                writeRetryAt = 0;
+                invalidateUnsentCount();
+                trace('local data reset');
+            },
             // Read-only overview of every stored key, for the panel's Storage view.
             describe() {
                 const now = nowMinute();
@@ -850,7 +871,7 @@
                 if (typeof database !== 'string' || !DATABASE_ID_PATTERN.test(database)) {
                     throw new SyncError('The server did not report a database id. Run the current supabase/schema.sql in the Supabase SQL editor', false);
                 }
-                if (cursor > 0 && store.cacheDatabase() !== database) {
+                if (store.cacheInUse() && store.cacheDatabase() !== database) {
                     gm.setValue(SYNC_PAUSED_KEY, DATABASE_MISMATCH_MESSAGE);
                     throw new SyncError(DATABASE_MISMATCH_MESSAGE, false);
                 }
@@ -1055,6 +1076,16 @@
             }
         }
 
+        // After Reset local data: forget errors, the pause, the retry time and any pending send.
+        function resetState() {
+            [SYNC_LAST_ERROR_KEY, SYNC_PAUSED_KEY, SYNC_RETRY_AT_KEY, SYNC_LAST_OK_KEY].forEach(key => gm.deleteValue(key));
+            if (sendTimerHandle) clearTimeout(sendTimerHandle);
+            sendTimerHandle = null;
+            firstUnsentAt = 0;
+            lastSyncWarning = '';
+            trace('sync state reset');
+        }
+
         function signOut() {
             trace('signed out');
             gm.deleteValue(SYNC_SESSION_KEY);
@@ -1084,6 +1115,7 @@
             sendWhenOnline,
             signIn,
             signOut,
+            resetState,
             savedSetup: () => ({
                 url: gm.getValue(SYNC_URL_KEY, ''),
                 key: gm.getValue(SYNC_PUBLISHABLE_KEY_KEY, ''),
@@ -1492,6 +1524,38 @@
         input.click();
     }
 
+    // Other tabs would write their queues and known items again, so this works only in the one open tab.
+    function resetLocalData() {
+        if (!store.isReady()) {
+            window.alert('This tab is not ready yet. Try again in a moment.');
+            return;
+        }
+        gm.getTabs(tabs => {
+            const others = Object.values(tabs || {}).filter(tab => tab?.seenOutboxId !== store.tabId()).length;
+            if (others > 0) {
+                window.alert(`Close all other tabs and windows of the sites first (${others} other ${others === 1 ? 'tab is' : 'tabs are'} open), then press Reset local data again.`);
+                return;
+            }
+            store.flush();
+            const unsent = store.countUnsent(true);
+            const setUp = sync.isSetUp();
+            const question = [`Delete the ${plural(store.size(), 'item')} stored in this browser?`];
+            if (!setUp) {
+                question.push('No server is set up, so they are lost for good unless you made a backup.');
+            } else {
+                if (unsent > 0) question.push(`${plural(unsent, 'entry')} ${unsent === 1 ? 'is' : 'are'} not sent to the server yet and will be lost.`);
+                question.push('The server keeps its data; the items come back from the server. Your sign-in settings are kept.');
+            }
+            if (!window.confirm(question.join(' '))) return;
+            store.resetLocalData();
+            sync.resetState();
+            seenAtPageLoad.clear();
+            if (setUp) sync.pullAtLoad();
+            window.alert(`Local data deleted.${setUp ? ' The items are loaded from the server now.' : ''}`);
+            updatePanel();
+        });
+    }
+
     function applyPanelSide() {
         const side = GM_getValue(PANEL_SIDE_KEY, 'left') === 'right' ? 'right' : 'left';
         panelElements.host.style.left = side === 'left' ? '12px' : '';
@@ -1604,13 +1668,14 @@
         const backup = createButton('Back up data', 'backup', downloadBackup);
         const restore = createButton('Restore data', 'restore', () => chooseBackupFile('replace'));
         const merge = createButton('Merge data', 'merge', () => chooseBackupFile('merge'));
+        const resetLocal = createButton('Reset local data', 'reset-local', resetLocalData);
         const move = createButton('Move panel right', 'move-panel', movePanel);
         const dataMenu = document.createElement('details');
         const dataSummary = document.createElement('summary');
         dataSummary.textContent = 'Locally';
         const dataActions = document.createElement('div');
         dataActions.className = 'data-actions';
-        dataActions.append(backup, restore, merge);
+        dataActions.append(backup, restore, merge, resetLocal);
         dataMenu.append(dataSummary, dataActions);
         const dbWarning = document.createElement('p');
         dbWarning.className = 'pending';

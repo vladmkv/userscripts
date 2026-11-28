@@ -820,6 +820,16 @@ test('database id: a closed queue is not sent before the page-load pull has chec
     assert.ok(storage.outbox_gone, 'the closed queue is kept');
 });
 
+test('database id: a cache that holds only confirmed items (cursor 0) from another database pauses sync too', async t => {
+    const server = await newServer(t);
+    const other = '00000000-0000-4000-8000-000000000001';
+    const cache = { last: 1, cursor: 0, database: other, items: { '/kept': { s: minuteNow() } } };
+    const storage = syncStorage(server, { cache: structuredClone(cache) });
+    await syncScan(server, storage);
+    assert.match(storage.sync_paused, ANOTHER_DATABASE);
+    assert.deepEqual(storage.cache, cache);
+});
+
 test('database id: an answer without a database id is an error that names schema.sql', async t => {
     const server = await newServer(t);
     server.omitDatabase = true;
@@ -832,7 +842,7 @@ test('database id: an answer without a database id is an error that names schema
 test('pull at load: a failed pull keeps the cache, records the error, and a later successful pull clears it', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/only': minuteNow() - 60 });
-    const storage = syncStorage(server, { cache: { last: 1, cursor: 0, items: { '/kept': { s: minuteNow() } } } });
+    const storage = syncStorage(server, { cache: { last: 1, cursor: 0, database: await databaseId(server), items: { '/kept': { s: minuteNow() } } } });
     const browser = fakeBrowser();
     server.offline = true;
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
@@ -1276,6 +1286,98 @@ test('clock check: the pull at load that ends a pause sends this tab\'s queue at
     assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mB', '/mC'], 'no send timer had to fire');
 });
 
+// A tab that records what it is asked and answers every confirmation with `answer`.
+function resetTab(storage, { answer = true, ...options } = {}) {
+    const prompts = [];
+    const alerts = [];
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, {
+        browser: fakeBrowser(), ...options,
+        confirm: message => { prompts.push(message); return answer; },
+        alert: message => { alerts.push(message); }
+    });
+    return { tab, prompts, alerts };
+}
+const pressReset = tab => findByAction(tab.body, 'reset-local').listeners.click();
+
+test('reset local data: it refuses while another tab is open, asks nothing and changes nothing', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server, { outbox_old: closedOutbox({ '/o1': { s: minuteNow() } }) });
+    const first = resetTab(storage, { browser, server });
+    scan(neokyoUrl, neokyoItem('m2'), false, true, storage, false, { browser, server });
+    await server.idle();
+    const before = structuredClone(storage);
+    pressReset(first.tab);
+    assert.match(first.alerts[0], /^Close all other tabs and windows of the sites first \(1 other tab is open\)/);
+    assert.deepEqual(first.prompts, []);
+    assert.deepEqual(storage, before);
+});
+
+test('reset local data: cancelling keeps everything', () => {
+    const storage = migrated({ outbox_old: closedOutbox({ '/o1': { s: minuteNow() } }) });
+    const { tab, prompts, alerts } = resetTab(storage, { answer: false });
+    const before = structuredClone(storage);
+    pressReset(tab);
+    assert.match(prompts[0], /^Delete the 2 items stored in this browser\? No server is set up/);
+    assert.deepEqual(alerts, []);
+    assert.deepEqual(storage, before);
+});
+
+test('reset local data: without a server it deletes everything and says the items are gone for good', () => {
+    const storage = migrated({ outbox_old: closedOutbox({ '/o1': { s: minuteNow() } }), cache: { last: 1, cursor: 0, items: { '/c1': { s: minuteNow() } } }, seen_items_previous: { last: 1, items: {} } });
+    const { tab, prompts, alerts } = resetTab(storage);
+    pressReset(tab);
+    assert.match(prompts[0], /^Delete the 3 items stored in this browser\? No server is set up, so they are lost for good unless you made a backup\./);
+    assert.deepEqual(Object.keys(storage).filter(key => key === 'cache' || key === 'seen_items_previous' || key.startsWith('outbox_')), []);
+    assert.deepEqual(alerts, ['Local data deleted.']);
+    tab.tick();
+    assert.equal(panelText(tab.body)[0], 'Stored items: 0');
+});
+
+test('reset local data: with a server it keeps the sign-in, clears errors, sends nothing and loads the server data', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/s1': minuteNow() - 60, '/s2': minuteNow() - 50 });
+    const storage = syncStorage(server, {
+        sync_email: server.email,
+        outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }, { last: Date.now() }),
+        seen_items_previous: { last: 1, items: { '/old': { s: minuteNow() } } }
+    });
+    const { tab, prompts, alerts } = resetTab(storage, { server });
+    await server.idle();
+    Object.assign(storage, { sync_last_error: 'Network error', sync_paused: 'Clock is off', sync_retry_at: Date.now() + 5000 });
+    server.requests.length = 0;
+    pressReset(tab);
+    assert.match(prompts[0], /^Delete the 4 items stored in this browser\? 2 entries are not sent to the server yet and will be lost\./);
+    assert.match(prompts[0], /The server keeps its data/);
+    await server.idle();
+    assert.equal(alerts.at(-1), 'Local data deleted. The items are loaded from the server now.');
+    assert.deepEqual(Object.keys(storage).filter(key => key === 'seen_items_previous' || key.startsWith('outbox_')), []);
+    assert.deepEqual(Object.keys(storage.cache.items).sort(), ['/s1', '/s2'], 'the cache holds only what the server sent');
+    for (const key of ['sync_url', 'sync_publishable_key', 'sync_session', 'sync_email']) assert.ok(storage[key], `${key} is kept`);
+    for (const key of ['sync_last_error', 'sync_paused', 'sync_retry_at']) assert.equal(storage[key], undefined, `${key} is cleared`);
+    assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'nothing is sent');
+    assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: 0 }]);
+    assert.equal(sendTimers(tab).length, 0, 'the send timer is cancelled');
+    tab.tick();
+    assert.equal(panelText(tab.body)[0], 'Stored items: 2');
+});
+
+test('backup, reset local data, restore: the restored items are exactly the backed-up ones, marks included', async () => {
+    const now = minuteNow();
+    const storage = migrated({
+        cache: { last: 1, cursor: 0, items: { '/c1': { s: now - 10 }, '/c2': { s: now - 20, m: 'hide' } } },
+        outbox_old: closedOutbox({ '/q1': { s: now - 5, m: 'hide', mt: 1000 } })
+    });
+    const { tab } = resetTab(storage);
+    findByAction(tab.body, 'backup').listeners.click();
+    const backup = JSON.parse(await tab.blobs.at(-1).text());
+    assert.deepEqual(Object.keys(backup.items).sort(), ['/c1', '/c2', '/m42470092884', '/q1']);
+    pressReset(tab);
+    assert.deepEqual(storedItems(storage), {}, 'nothing is left');
+    await tab.restore(JSON.stringify(backup));
+    assert.deepEqual(storedItems(storage), backup.items);
+});
+
 test('database size: the panel warns above 400 MB', async t => {
     const server = await newServer(t);
     server.dbBytes = 450 * 1024 * 1024;
@@ -1394,39 +1496,42 @@ test('local first: browsers that worked offline for weeks each send everything w
     assert.equal(visit(x.storage, x.browser, network, 'my1').wrapper.style.display, 'none');
 });
 
-test('local first: a browser switched to an empty database sends everything it knows, also what came from the first one', { todo: 'task 15 fix: the cache belongs to one database' }, async t => {
+test('switching database: the browser pauses, and after Reset local data it works with the second database only, and back', async t => {
     const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
     const db2 = await newServer(t, { url: 'https://db2.supabase.co' });
     const network = fakeNetwork(db1, db2);
+    const quiet = { confirm: () => true, alert() {} };
     const x = offlineBrowser(network, 'mx');
-    const y = offlineBrowser(network, 'my');
-    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
-    await signInThroughPanel(visit(y.storage, y.browser, network, 'my3'), db1, network);
-    visit(x.storage, x.browser, network, 'mx3');
-    await network.idle();
+    const onDb1 = visit(x.storage, x.browser, network, 'mx3');
+    await signInThroughPanel(onDb1, db1, network);
+    onDb1.close();
+    const rowsOnDb1 = await serverRows(db1);
+    assert.deepEqual(Object.keys(rowsOnDb1), ['/mx1', '/mx2', '/mx3']);
 
-    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx4'), db2, network);
+    const switched = visit(x.storage, x.browser, network, 'mx4', quiet);
+    await signInThroughPanel(switched, db2, network);
+    assert.match(x.storage.sync_paused, ANOTHER_DATABASE);
+    assert.deepEqual(await serverRows(db2), {}, 'nothing from database 1 reaches database 2');
+    findByAction(switched.body, 'reset-local').listeners.click();
     await network.idle();
-    assert.deepEqual(await serverRows(db2), {
-        '/mx1': 'hide', '/mx2': null, '/mx3': null, '/mx4': null, '/my1': 'hide', '/my2': null, '/my3': null
-    });
+    assert.equal(x.storage.sync_paused, undefined);
     assert.equal(x.storage.sync_last_error, undefined);
-    assert.deepEqual(viewKeys(x.storage), ['/mx1', '/mx2', '/mx3', '/mx4', '/my1', '/my2', '/my3']);
-});
-
-test('local first: switching back to the first database sends what was seen in between', { todo: 'task 15 fix: the cache belongs to one database' }, async t => {
-    const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
-    const db2 = await newServer(t, { url: 'https://db2.supabase.co' });
-    const network = fakeNetwork(db1, db2);
-    const x = offlineBrowser(network, 'mx');
-    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
-    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx4'), db2, network);
+    assert.equal(x.storage.cache.database, await databaseId(db2));
+    assert.deepEqual(viewKeys(x.storage), [], 'the second database is empty, so the view is');
     const onDb2 = visit(x.storage, x.browser, network, 'mx5');
     await sendNow(onDb2, network);
+    assert.deepEqual(await serverRows(db2), { '/mx5': null });
+    assert.deepEqual(await serverRows(db1), rowsOnDb1, 'database 1 is unchanged');
+    onDb2.close();
+    switched.close();
 
-    await signInThroughPanel(visit(x.storage, x.browser, network, 'mx6'), db1, network);
+    const back = visit(x.storage, x.browser, network, 'mx6', quiet);
+    await signInThroughPanel(back, db1, network);
+    assert.match(x.storage.sync_paused, ANOTHER_DATABASE);
+    findByAction(back.body, 'reset-local').listeners.click();
     await network.idle();
-    assert.deepEqual(Object.keys(await serverRows(db1)), ['/mx1', '/mx2', '/mx3', '/mx4', '/mx5', '/mx6']);
+    assert.deepEqual(viewKeys(x.storage), ['/mx1', '/mx2', '/mx3'], 'exactly what database 1 holds');
+    assert.deepEqual(await serverRows(db1), rowsOnDb1);
     assert.equal(x.storage.sync_last_error, undefined);
 });
 
@@ -2257,7 +2362,7 @@ test('data management buttons are grouped in a collapsed submenu', () => {
     assert.equal(menu.open, undefined);
     assert.equal(menu.children[0].tag, 'summary');
     assert.equal(menu.children[0].textContent, 'Locally');
-    assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge']);
+    assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge', 'reset-local']);
     assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['backup-now', 'send-all', 'toggle-hidden', 'move-panel']);
 });
 
