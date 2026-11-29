@@ -17,9 +17,9 @@ const FUNCTION_DENIED = [401, 403];
 const CLOCK_TOLERANCE_MINUTES = 10;
 const DATABASE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-class CheckError extends Error {}
+export class CheckError extends Error {}
 
-async function call(method, url, headers, body) {
+export async function call(method, url, headers, body) {
     let response;
     try {
         response = await fetch(url, {
