@@ -180,9 +180,12 @@ Next steps, each with its check (tasks 22 and 26 hold the details):
    passed." A FAIL names the broken behaviour; a "statement timeout" message means the request size must
    shrink (Supabase allows a signed-in request 8 s). About 24 requests and 1.5 MB; run it once. Then delete
    the test user in the dashboard (its rows go with it).
-2. [TODO high] Apply D65 to the real project before the population: in the dashboard SQL editor run
-   `supabase/migrate-to-row-policies.sql` once (the user runs it; no secrets). Check: the editor reports success;
-   then the user re-runs `node --use-system-ca tools\real-project-check\check.mjs` (12 checks) and the
+2. [TODO high] Apply D65 to the real project before the population: run
+   `node --use-system-ca tools\apply-database-changes\apply.mjs` (read-only), then with `--go --wipe`
+   (needs SYNC_URL and SUPABASE_ACCESS_TOKEN, a personal access token; the script runs
+   `supabase/migrate-to-row-policies.sql` through the management API and empties the tables; the user may
+   also paste the file into the dashboard SQL editor). Check: "OK: the row policies are in place."; then the
+   user re-runs `node --use-system-ca tools\real-project-check\check.mjs` (12 checks) and the
    contract test (10 checks, with a test user that is deleted afterwards) and both still pass; the old local
    stand-in data folder keeps the old schema (only fresh folders get D65).
 3. Fill the real database (was step 2): fresh backup (panel, Locally, Back up data) or use the 2026-11-27 file; dry run
