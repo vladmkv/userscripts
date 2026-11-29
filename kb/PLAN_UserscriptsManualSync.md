@@ -3,7 +3,7 @@
 Companions: [NOTE_Userscripts.md](NOTE_Userscripts.md) (implemented behavior, last full review at v7.24),
 [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md) (earlier sync design, superseded where it conflicts),
 [NOTE_ItemCollector.md](NOTE_ItemCollector.md) (future collector system, separate track).
-Date: 2026-11-17. Status (2026-11-27): sync client built and tested (7.40 local, 7.35 published); see Handoff.
+Date: 2026-11-17. Status (2026-11-29): sync client 7.42 built and tested locally (7.35 published); the real Supabase project is set up and its 12 checks pass; the real-database tests and the upload are next; see Handoff.
 Repository: `.agent-tmp/userscripts` (https://github.com/vladmkv/userscripts).
 
 ## Scope
@@ -127,61 +127,98 @@ Panel and tools
 - **mutation check**: break the new code on purpose, see the new test fail, revert.
 - **Dn** decision, **task n** plan task, **Fn** simulation finding.
 
-## Handoff (2026-11-27)
+## Handoff (2026-11-29)
 
-Goal: sync the highlighter's seen items and marks between the user's browsers (2 PCs, many tabs) through
-Supabase; local first (works without a server), nothing is ever deleted automatically (D57), backup and
-restore of everything including old v1 exports.
+Goal: sync the highlighter's seen items and marks between the user's browsers (2 PCs, many tabs) through a
+real Supabase project (Free plan); local first (works without a server), nothing is deleted automatically
+(D57), backup and restore by file.
 
 Where things stand (repo `.agent-tmp/userscripts`, branch `main`):
-- Published: 7.35 (origin/main). Local and not pushed: 9 commits: 7.36 retry countdown, 7.37 click to
-  copy any panel line, 7.38 please-send signal on sign-in and recovery, 7.39 verbose log, auction test
-  fixes, a flaky-test fix, plan updates, Chrome checks 0.3 (C10, C11). The user declined to push 7.39 so
-  far; ask before pushing.
-- Tests: last full run 213 tests, 210 pass, 0 fail, 3 todo (2 database-switch scenarios and the SQL
-  database-id test, task 15).
-- Verified by the user in Chrome against the local stand-in: upgrade (42,536 items in the migrated
-  queue), sign-in, sending, retry countdown, Storage group. Not verified in Chrome: the real Supabase
-  project (task 6), C10, C11.
-- Running: the local stand-in (node, PID 6664, 127.0.0.1:54321, data in `tools/supabase-local/data`);
-  setup values URL `http://127.0.0.1:54321`, key `local-publishable-key`, email `me@example.com`,
-  password `local-password`. Stop it only when the user asks.
+- Published: 7.35 (origin/main). Local, 30 commits not pushed, script version 7.42: 7.40 status line and
+  retry, 7.41 database id, 7.42 Reset local data; tools (population script, real-project check, contract
+  test); fast tests; plan cleanup (D64). The user has not agreed to push. A push updates both browsers
+  automatically, so ask first.
+- Tests: 250 tests, all pass, 0 todo, about 40 s (`npm test`). They never call Supabase (stand-in on this PC).
+- Real Supabase project: created by the user (Free plan, Europe, Data API on, "grant API access to new
+  tables" off, RLS on); `supabase/schema.sql` ran; a user was added; the 12 real-project checks passed on
+  2026-11-29 (this PC needs `node --use-system-ca ...` because of the company proxy). Not confirmed: that
+  "Allow new users to sign up" is off (the checks cannot see it; ask the user).
+- Secrets: URL, key, email and password are NOT in any file or in this plan. The user keeps them in a
+  password manager and sets them per terminal window as SYNC_URL, SYNC_KEY, SYNC_EMAIL, SYNC_PASSWORD (maybe
+  from a helper file outside the repo, `%USERPROFILE%\supabase-env.ps1`; never read or print it). Never ask
+  the user to paste them into chat.
+- Not done on the real project: the population (the server is empty), the contract test, any browser
+  sign-in, the daily keep-alive job.
+- The user's data: backup `seen-items-backup-2026-11-27T12-34-34-162Z.json` in Downloads (42,547 items, 0
+  marks). The local stand-in (node, PID 6664, 127.0.0.1:54321) still runs on an old data folder without
+  `sync_meta`; the user's main Chrome has a cache from it (no database id).
+- Scratch folders under `.agent-tmp/runs/` from this work (20261127-740-mutations, 20261127-c11,
+  20261128-populate-mutations, 20261128-sqlid-mutations, 20261128-suite-speed): mutation scripts and
+  measurements; deleting needs the user's OK.
 
-Decisions (dates in the Decisions table): D55-D56 client; D57 no automatic deletion; D58 store/sync
-factories; D59 server wins for marks on a database switch, database id plus metadata; D60 (2026-11-27) one cache writer = most recently used tab, pull requests, confirmed
-entries stay tagged in their queue until the cursor covers them. Single-writer rule confirmed by the
-user 2026-11-27 (storage keys with one writer are safe; the cache is the one key with several writers).
+Decisions (Decisions table has the details): D57 nothing is deleted automatically; D60 one cache writer
+(paused); D61 7.40; D62 the migration is one-time and manual; D63 the local data of every browser is reset,
+the latest backup fills the real database once through the script, then every browser signs in to that same
+database (rule: to change the database of a browser, its local data goes first); D64 (2026-11-28) snapshot-era
+restore flows and the server snapshots are dropped, database id (`sync_meta`) with a pause on mismatch, Reset
+local data refuses while other tabs are open. Free-plan budget (2026-11-29): 5 GB egress, no request quota
+listed, one full pull of 42,000 items is 1.46 MB (task 26).
 
 Open (need the user):
-- 7.40, asked for but details unconfirmed: status line shows this tab's count plus `(+N in other tabs)`;
-  retry after a random 10-20 s instead of 60 s for network and server errors; the `online` event sends at
-  once; the end of a pause sends the please-send signal.
-- Task 8 (invalid cloud data, server reset recovery, cloud snapshots UI) not decided.
+- Push 7.42 to GitHub (both browsers update), or paste the local file into Tampermonkey on each PC?
+- Sign-ups switched off in the dashboard?
+- Run the contract test on the real project now (needs a second test user, deleted afterwards)?
+- Delete the scratch folders? Refill the stand-in (delete `tools/supabase-local/data`, populate it) as a
+  rehearsal?
 
-Next steps, each with its check:
-1. User runs C11, then C10 in Chrome (paste the check script into Tampermonkey, `node
-   tools/chrome-checks/server.mjs`, 3-5 matched tabs, press the button in one tab, keep it visible, others
-   hidden; C11 takes 12 min). Check: `C11-summary` and `C10-summary` lines in
-   `tools/chrome-checks/results.jsonl`; record them in "Chrome checks".
-2. 7.40 after the user confirms the details. Check: new tests fail before, pass after (mutation check).
-3. Tasks 19 and 20 (D60), test first, steps listed in task 19. Check: the multi-tab tests listed there.
-4. Task 15 fix (database id, cache hand-over, `baseDb`). Check: the 3 todo tests pass.
-5. Push and README (task 11) when the user approves.
+Next steps, each with its check (tasks 22 and 26 hold the details):
+1. Real-database test of the API (the user asked for it to be done): the contract test, task 26. In the
+   dashboard add a TEST user (Authentication, Users, Add user, auto confirm); in a terminal in the repo set
+   SYNC_URL, SYNC_KEY, SYNC_TEST_EMAIL, SYNC_TEST_PASSWORD (not SYNC_EMAIL) and run
+   `node --use-system-ca tools\real-project-check\contract.mjs`. Check: 10 PASS lines and "All 10 checks
+   passed." A FAIL names the broken behaviour; a "statement timeout" message means the request size must
+   shrink (Supabase allows a signed-in request 8 s). About 24 requests and 1.5 MB; run it once. Then delete
+   the test user in the dashboard (its rows go with it).
+2. Fill the real database: fresh backup (panel, Locally, Back up data) or use the 2026-11-27 file; dry run
+   `node --use-system-ca tools\populate-database\populate.mjs <file>`, then the same with `--go`. Check: the
+   line "OK: the server has every valid item of the file." and the Table Editor row count of `sync_item`
+   about equal to the file's valid count.
+3. Browser 1 (the user's main Chrome, which has the stand-in cache): install 7.42 (paste the local file into
+   Tampermonkey), Sync setup with the real project, Sign in. Check: the red message "This browser's data
+   belongs to another database" (proves Chrome, proxy, sign-in and pull work; nothing is sent). Then close all
+   other tabs and press Locally, Reset local data. Check: the items come back from the server ("Stored items"
+   about equal to the server count) and a hidden item stays hidden.
+4. PC 2 or a second browser: install 7.42, sign in (Reset local data first if it has a cache). Check: both
+   show the same count; a hide click on one shows on the other after a reload.
+5. Keep-alive: set up the daily job (plan section "Keep-alive": Task Scheduler script calling `keep_alive`
+   with the publishable key); a Free project pauses after a week without activity. Check: `heartbeat.at`
+   changes daily in the Table Editor.
+6. Housekeeping: task 23 (one "Daily use" section, mark the "Client" section superseded), the stale README
+   text (7-day forgetting, setup steps), push when approved, tasks 19 and 20 only if multi-tab cache races or
+   a periodic pull turn out to matter. Watch the token refresh after one hour in real use (only the fake
+   server has tested it).
 
-Key files: `Cross-Market-Seen-Item-Highlighter.user.js` (`createTrace`, `createStore`, `createSync`,
-page code), `tests/userscripts.test.cjs`, `tests/supabase-fake.mjs`, `supabase/schema.sql`,
-`tests/sql.test.mjs`, `tools/supabase-local/server.mjs`, `tools/chrome-checks/`, this plan (Tasks 14-20
-near the end, Decisions table near the top).
+Key files: `Cross-Market-Seen-Item-Highlighter.user.js` (`createTrace`, `createStore`, `createSync`, page
+code, `resetLocalData`), `tests/userscripts.test.cjs`, `tests/supabase-fake.mjs` (database pool, fake server),
+`supabase/schema.sql`, `tests/sql.test.mjs`, `tools/supabase-local/server.mjs` (stand-in, `dataDir: null` =
+in memory), `tools/populate-database/populate.mjs`, `tools/real-project-check/check.mjs` and `contract.mjs`,
+this plan (Tasks 22-26 near the end, Decisions table near the top).
 
-Constraints and pitfalls: test first, one local commit per step, no push without approval; ASCII only;
-the user wants plain words and this glossary's terms; files are CRLF; `npm test` output has the "i" info
-symbol, filter with `'^\S+ (tests|pass|fail|todo) \d+'`; never run a mutation, its test and its revert in
-one parallel tool batch; `await syncScan(...)` waits for the load-time pull, plain `scan(...)` does not;
-tab ids are random, so sort expected key lists in tests.
+Constraints and pitfalls: test first, mutation checks for new code (run them one after another, never a
+mutation, its test and its revert in one parallel batch), one local commit per step, no push without
+approval; ASCII only; the user wants plain words and this Glossary's terms, and wants to be asked before
+anything new is built (a menu, with pros, cons and a recommendation); JS and test files are CRLF,
+`schema.sql` is LF; `npm test` output has the "i" info symbol, filter with
+`'^\S+ (tests|pass|fail|todo) \d+'`; `await syncScan(...)` waits for the load-time pull, plain `scan(...)`
+does not; tab ids are random, so sort expected key lists in tests; sends wait only while a pull is in flight
+(a plain await broke tests); when editing this plan with the edit tool, repeat the whole first line of an
+item in the new text (the start of task 25 was cut off twice); never run real-project tools yourself and never
+print secrets: the user runs them and sends only the PASS and FAIL lines.
 
 First message for the new chat: "Continue the seen-item sync: read the Glossary and Handoff in
-.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md. Use only glossary terms. Start with 7.40: confirm
-its details with me, then test first, local commits only."
+.agent-tmp/userscripts/kb/PLAN_UserscriptsManualSync.md. Use only glossary terms. Start with next step 1: the
+contract test against my real Supabase project (explain what I do, confirm with me first), then the
+population and the browser steps. Test first for any code, local commits only, no push."
 
 ## Decisions
 
