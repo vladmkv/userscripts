@@ -16,9 +16,16 @@ create table public.sync_item (
   primary key (user_id, key)
 );
 create index sync_item_changed on public.sync_item (user_id, changed);
-alter table public.sync_user enable row level security;      -- no policies: direct access denied
+alter table public.sync_user enable row level security;
 alter table public.sync_item enable row level security;
 revoke all on public.sync_user, public.sync_item from anon, authenticated;
+-- Row ownership is enforced by the database (D65): a signed-in user sees and writes only their own rows,
+-- whatever the functions below do. No delete right: nothing is deleted through the API (D57).
+grant select, insert, update on public.sync_user, public.sync_item to authenticated;
+create policy sync_user_own on public.sync_user to authenticated
+  using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
+create policy sync_item_own on public.sync_item to authenticated
+  using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
 
 -- One row per database. Its id tells a browser which database its cache belongs to (D59, D64).
 create table public.sync_meta (
@@ -30,12 +37,14 @@ create unique index sync_meta_single on public.sync_meta ((true));
 insert into public.sync_meta default values;
 alter table public.sync_meta enable row level security;
 revoke all on public.sync_meta from anon, authenticated;
+grant select on public.sync_meta to authenticated;
+create policy sync_meta_read on public.sync_meta for select to authenticated using (true);
 
 -- Next change number for the caller. Updating the caller's sync_user row locks it until the calling
 -- transaction commits, so one user's writes run one after another and their change numbers become
 -- visible in increasing order. A pull therefore never skips a number that commits later.
 create function public.sync_next_change() returns bigint
-language plpgsql security definer set search_path = '' as $$
+language plpgsql set search_path = '' as $$
 declare n bigint;
 begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
@@ -48,7 +57,7 @@ end $$;
 -- Encounters: { "<key>": <minutes>, ... }. Keeps the larger time; unchanged rows keep their number,
 -- so resending is harmless. Nothing is deleted for its age (D57). Returns the change number used.
 create function public.push_seen(entries jsonb) returns bigint
-language plpgsql security definer set search_path = '' as $$
+language plpgsql set search_path = '' as $$
 declare
   n       bigint;
   now_min bigint := floor(extract(epoch from now()) / 60);
@@ -73,7 +82,7 @@ end $$;
 -- mark changed after it, so a late resend never undoes a newer click. Encounters do not count as mark
 -- changes. Returns null if dropped or the item already had that mark.
 create function public.set_mark(item_key text, new_mark text, base bigint default null) returns bigint
-language plpgsql security definer set search_path = '' as $$
+language plpgsql set search_path = '' as $$
 declare
   n       bigint;
   now_min integer := floor(extract(epoch from now()) / 60);
@@ -97,7 +106,7 @@ end $$;
 -- "database": { "id", "created_at", "schema_version" }, "db_bytes": size }. One statement, so cursor and
 -- items come from the same snapshot.
 create function public.pull(since bigint) returns jsonb
-language plpgsql security definer set search_path = '' as $$
+language plpgsql set search_path = '' as $$
 declare result jsonb;
 begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
@@ -113,9 +122,8 @@ begin
   return result;
 end $$;
 
-revoke execute on function public.sync_next_change() from public, anon, authenticated;
-revoke execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) from public, anon;
-grant execute on function public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) to authenticated;
+revoke execute on function public.sync_next_change(), public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) from public, anon;
+grant execute on function public.sync_next_change(), public.push_seen(jsonb), public.set_mark(text, text, bigint), public.pull(bigint) to authenticated;
 
 -- Keep-alive (D22): a scheduled job calls keep_alive() daily with the publishable key.
 create table public.heartbeat (id int primary key default 1 check (id = 1), at timestamptz not null);

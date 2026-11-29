@@ -172,28 +172,34 @@ Open (need the user):
   rehearsal?
 
 Next steps, each with its check (tasks 22 and 26 hold the details):
-1. Real-database test of the API (the user asked for it to be done): the contract test, task 26. In the
+1. [DONE 2026-11-29: 10 of 10 passed; only deleting the test user in the dashboard is left]
+   Real-database test of the API (the user asked for it to be done): the contract test, task 26. In the
    dashboard add a TEST user (Authentication, Users, Add user, auto confirm); in a terminal in the repo set
    SYNC_URL, SYNC_KEY, SYNC_TEST_EMAIL, SYNC_TEST_PASSWORD (not SYNC_EMAIL) and run
    `node --use-system-ca tools\real-project-check\contract.mjs`. Check: 10 PASS lines and "All 10 checks
    passed." A FAIL names the broken behaviour; a "statement timeout" message means the request size must
    shrink (Supabase allows a signed-in request 8 s). About 24 requests and 1.5 MB; run it once. Then delete
    the test user in the dashboard (its rows go with it).
-2. Fill the real database: fresh backup (panel, Locally, Back up data) or use the 2026-11-27 file; dry run
+2. [TODO high] Apply D65 to the real project before the population: in the dashboard SQL editor run
+   `supabase/migrate-to-row-policies.sql` once (the user runs it; no secrets). Check: the editor reports success;
+   then the user re-runs `node --use-system-ca tools\real-project-check\check.mjs` (12 checks) and the
+   contract test (10 checks, with a test user that is deleted afterwards) and both still pass; the old local
+   stand-in data folder keeps the old schema (only fresh folders get D65).
+3. Fill the real database (was step 2): fresh backup (panel, Locally, Back up data) or use the 2026-11-27 file; dry run
    `node --use-system-ca tools\populate-database\populate.mjs <file>`, then the same with `--go`. Check: the
    line "OK: the server has every valid item of the file." and the Table Editor row count of `sync_item`
    about equal to the file's valid count.
-3. Browser 1 (the user's main Chrome, which has the stand-in cache): install 7.42 (paste the local file into
+4. Browser 1 (the user's main Chrome, which has the stand-in cache): install 7.42 (paste the local file into
    Tampermonkey), Sync setup with the real project, Sign in. Check: the red message "This browser's data
    belongs to another database" (proves Chrome, proxy, sign-in and pull work; nothing is sent). Then close all
    other tabs and press Locally, Reset local data. Check: the items come back from the server ("Stored items"
    about equal to the server count) and a hidden item stays hidden.
-4. PC 2 or a second browser: install 7.42, sign in (Reset local data first if it has a cache). Check: both
+5. PC 2 or a second browser: install 7.42, sign in (Reset local data first if it has a cache). Check: both
    show the same count; a hide click on one shows on the other after a reload.
-5. Keep-alive: set up the daily job (plan section "Keep-alive": Task Scheduler script calling `keep_alive`
+6. Keep-alive: set up the daily job (plan section "Keep-alive": Task Scheduler script calling `keep_alive`
    with the publishable key); a Free project pauses after a week without activity. Check: `heartbeat.at`
    changes daily in the Table Editor.
-6. Housekeeping: task 23 (one "Daily use" section, mark the "Client" section superseded), the stale README
+7. Housekeeping: task 23 (one "Daily use" section, mark the "Client" section superseded), the stale README
    text (7-day forgetting, setup steps), push when approved, tasks 19 and 20 only if multi-tab cache races or
    a periodic pull turn out to matter. Watch the token refresh after one hour in real use (only the fake
    server has tested it).
@@ -284,6 +290,7 @@ in the sections named in the last column.
 | D62 | 11-28 | Migration to the real database is a one-time manual procedure (user): no database-switch feature is built, so the task 15 fix is not built. Task 19 (cache writer) and task 20 (periodic pull) are paused: the cache race only shows an already seen item as new until the next pull, nothing is lost (C10, C11 measured, D60 stays the design). Task 22 lists the steps; the data is moved by a script (task 22 step 4). | Switching databases happens once; task 19 is cosmetic and repairable; the real database has never been used, which is the larger risk. | Task 22 |
 | D63 | 11-28 | Final migration procedure (user): the local data of every browser is reset and the latest backup file populates the real database once, through the script; then any number of browsers sign in to that same database and pull everything. Rule for the user: to change the database of a browser, its local data has to go first. No cache hand-over and no per-browser Restore of a full backup are built. Replaces the "old cache option 1" text in task 22 step 4 and the per-browser Restore in the 2026-11-28 usability Devlog entry. | Simplest rule; the server is the one source of truth after the single population; losing a browser's own history (items seen only there) is accepted by the user. | Task 22 |
 | D64 | 11-28 | User decisions after D63: (1) dropped: task 0, task 8, the task 15 design, D16, D18, D25, D26, D35-D37, the cloud restore buttons, the old Sync Safety, snapshot problems, Supabase SQL and Sync now text; Backup, Restore and Merge by file stay and are checked against the current storage. (2) The server snapshots (`sync_snapshot`, `snapshots`, `restore_snapshot`) are removed from `schema.sql` and the SQL tests. (3) Database id: a one-row `sync_meta` table, returned by `pull` as `database`; the cache stores it; a cache with a cursor above 0 and no id or another id pauses sync with a message until Reset local data; sends wait for the page-load pull. (4) Reset local data (Locally group): refuses while other tabs are open ("close all other tabs and windows first"), asks to confirm with the counts, deletes cache, all queues and the Restore snapshot, clears sync errors and the pause, keeps the sign-in settings, then pulls. | Fewer flows, one rule (D63), checked by tests. | Tasks 24, 25 |
+| D65 | 11-29 | Row ownership is enforced by the database (user): `sync_user` and `sync_item` have a row policy `user_id = auth.uid()` (read, insert, update; no delete right), `sync_meta` is readable by signed-in users (policy `true`), and `sync_next_change`, `push_seen`, `set_mark`, `pull` run as the caller (`security invoker`), so a function that forgets a `user_id` filter still cannot see or write another user's rows. Only `keep_alive` stays `security definer` (it touches only the heartbeat row). The script is unchanged. A project created with the earlier schema runs `supabase/migrate-to-row-policies.sql` once (checked in PGlite: old schema plus migration gives the same policies, grants, function modes and function rights as the new `schema.sql`; a second run changes nothing). | The user asked for a guarantee from the database instead of from function code, to allow friends with their own login on one project. Rejected: direct table access without functions (rewrite of the script, loses the server-side rules). Cost: a signed-in user can write their own rows directly (own data only). | Supabase Design |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
 Open:
@@ -1425,3 +1432,12 @@ Dated history; later entries may supersede earlier ones. The Decisions table is 
   (database id, cache items moved to the queue on a database change) if a database switch happens again.
   Correction: each browser restores its own backup, not one shared file. Superseded the same day by D63:
   no per-browser Restore of a full backup; local data is reset and the server is the one source of truth.
+- 2026-11-29: Contract test (task 26) run by the user on the real Supabase project (Free plan, test user,
+  `node --use-system-ca tools\real-project-check\contract.mjs`): "All 10 checks passed." No statement
+  timeout. The test user is to be deleted in the dashboard (the user confirms). Handoff next step 1 done.
+- 2026-11-29: The user asked whether account separation is guaranteed. It was only as good as the filters in
+  the `security definer` functions (they bypass row security). Decision D65: row policies plus `security
+  invoker` functions (test first: 3 new SQL tests failed on the old schema; 3 mutations - policy open to all
+  rows, `with check (true)`, `pull` back to definer - each fail one test; 252 tests pass). Migration file
+  `supabase/migrate-to-row-policies.sql`, checked in PGlite against the old schema from git. Not yet run on
+  the real project (handoff step 2). Local commit not made yet (waiting for approval).

@@ -133,7 +133,8 @@ test('pull reports the same database id and metadata every time; another databas
     } finally {
         await other.close();
     }
-    await assert.rejects(as('authenticated', A, 'select * from public.sync_meta'), /permission denied/);
+    const meta = await as('authenticated', A, 'select id from public.sync_meta');
+    assert.equal(meta.rows.length, 1, 'a signed-in user can read the database id row');
     await assert.rejects(db.exec('insert into public.sync_meta default values'), /unique|duplicate/i, 'a database has one id row');
 });
 
@@ -165,14 +166,44 @@ test('a reset server reports a cursor below the client cursor', async () => {
     assert.ok(num(p.cursor) < cursor + 1000);
 });
 
-test('direct table access, helpers, and anonymous calls are denied', async () => {
-    for (const role of ['anon', 'authenticated']) {
-        for (const table of ['sync_item', 'sync_user']) {
-            await assert.rejects(as(role, A, `select * from public.${table}`), /permission denied/);
-            await assert.rejects(as(role, A, `delete from public.${table}`), /permission denied/);
-        }
-        await assert.rejects(as(role, A, 'select public.sync_next_change()'), /permission denied/);
+test('the database itself limits every signed-in user to their own rows', async () => {
+    await push(A, { '/own-a': nowMin() });
+    await push(B, { '/own-b': nowMin() });
+    const countA = Number((await db.query('select count(*) as n from public.sync_item where user_id = $1', [A])).rows[0].n);
+    assert.ok(countA > 1);
+    const asB = sql => as('authenticated', B, sql);
+    const seen = await asB('select distinct user_id from public.sync_item');
+    assert.deepEqual(seen.rows.map(r => r.user_id), [B], 'a table read shows only the caller rows');
+    assert.deepEqual((await asB('select user_id from public.sync_user')).rows.map(r => r.user_id), [B]);
+    await db.exec('create function public.leaky() returns bigint language sql as $$ select count(*) from public.sync_item $$');
+    try {
+        const leaked = Number((await asB('select public.leaky() as n')).rows[0].n);
+        assert.ok(leaked < countA, 'a function that forgets the filter still sees only the caller rows');
+    } finally {
+        await db.exec('drop function public.leaky()');
     }
+    await assert.rejects(asB(`insert into public.sync_item (user_id, key, seen_at, changed) values ('${A}', '/forged', 1, 1)`), /row-level security/);
+    const hideA = () => db.query(`select count(*)::int as n from public.sync_item where user_id = $1 and mark = 'hide'`, [A]).then(r => r.rows[0].n);
+    const hideBefore = await hideA();
+    assert.equal((await asB(`update public.sync_item set mark = 'hide' where user_id = '${A}'`)).affectedRows, 0);
+    assert.equal(await hideA(), hideBefore, "A's marks are unchanged");
+    assert.equal((await db.query('select count(*)::int as n from public.sync_item where user_id = $1', [A])).rows[0].n, countA, "A's rows are unchanged");
+});
+
+test('sync functions run as the caller, so the table rules apply to them', async () => {
+    const r = await db.query(`select proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public' and p.prosecdef order by 1`);
+    assert.deepEqual(r.rows.map(x => x.proname), ['keep_alive']);
+});
+
+test('deleting, writing the database id, anonymous access, and unsigned calls are denied', async () => {
+    for (const table of ['sync_item', 'sync_user', 'sync_meta']) {
+        await assert.rejects(as('anon', A, `select * from public.${table}`), /permission denied/);
+        await assert.rejects(as('authenticated', A, `delete from public.${table}`), /permission denied/);
+    }
+    await assert.rejects(as('authenticated', A, 'update public.sync_meta set schema_version = 2'), /permission denied/);
+    await assert.rejects(as('authenticated', A, 'insert into public.sync_meta default values'), /permission denied/);
+    await assert.rejects(as('anon', A, 'select public.sync_next_change()'), /permission denied/);
     await assert.rejects(as('anon', null, 'select public.pull(0)'), /permission denied/);
     await assert.rejects(as('anon', null, `select public.push_seen('{}'::jsonb)`), /permission denied/);
     await assert.rejects(as('anon', null, `select public.set_mark('/x', 'hide')`), /permission denied/);
