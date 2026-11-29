@@ -1231,6 +1231,13 @@ token, and network-error cases.
     dashboard (Authentication, Users), which removes its rows (`on delete cascade`). Run:
     `node --use-system-ca tools\real-project-check\contract.mjs` (42,000 items by default, `--items N`).
     Not yet run against the real project.
+    Free-plan budget (user reminder 2026-11-29; measured on the stand-in, quota table from the Supabase billing
+    docs: Free = 5 GB egress and 500 MB database per month, no API-request quota listed): the contract run is
+    about 24 requests and one full pull of 42,000 items is 1.46 MB down (35 bytes per item); the 9 pushes send
+    0.83 MB up (upload is not egress). The checks need 11 requests and the population 12 requests with about
+    1.5 MB down. Total of all manual real-project runs about 4 MB, under 0.1 % of the egress quota. `npm test`
+    never calls Supabase (stand-in only). Run the real contract test once, not in a loop; the dummy rows leave
+    with the test user.
 25. [DONE 2026-11-28, commit `e2837d4`] Reset local data (D64), highlighter 7.42: button in the Locally group. It
     refuses while other tabs are open (`GM_getTabs`): "Close all other tabs and windows of the sites first";
     otherwise it asks to confirm with the item count and the unsent count (and says the items are gone for
