@@ -1218,6 +1218,19 @@ token, and network-error cases.
     `todo` scenarios became one real test, "switching database". The test speed-up (database pool, suite
     from about 4 minutes to about 25 s) is in `a462aa6`. Tests 230, all pass; 23 mutation checks each
     failed the intended test.
+26. [DONE 2026-11-29, commit `df9c8fd`] Contract test of the sync API with dummy data (user decision 2026-11-29):
+    `tools/real-project-check/contract.mjs`, tests in `tests/real-project-contract.test.mjs` (15 tests, 16 mutation
+    checks). One scenario, two uses: in `npm test` against the local stand-in with a small item count, and by hand
+    against a real project with a **test user**. Ten checks: the test account is empty (otherwise it refuses, so
+    the real user is never filled), every push of up to 5,000 items is accepted within 5 s (Supabase gives a
+    signed-in API request 8 s), a full pull of 42,000 items returns every item and the right cursor and is fast
+    enough, resending unchanged items changes no rows, a mark is set and pulled, repeating a mark answers null,
+    clearing a mark is pulled, a stale mark resend is refused, the database id stays the same. It reads the
+    test login from `SYNC_TEST_EMAIL` and `SYNC_TEST_PASSWORD` and refuses a login equal to `SYNC_EMAIL`.
+    The dummy items cannot be deleted through the API (D57); the wipe is deleting the test user in the
+    dashboard (Authentication, Users), which removes its rows (`on delete cascade`). Run:
+    `node --use-system-ca tools\real-project-check\contract.mjs` (42,000 items by default, `--items N`).
+    Not yet run against the real project.
 25. [DONE 2026-11-28, commit `e2837d4`] Reset local data (D64), highlighter 7.42: button in the Locally group. It
     refuses while other tabs are open (`GM_getTabs`): "Close all other tabs and windows of the sites first";
     otherwise it asks to confirm with the item count and the unsent count (and says the items are gone for
