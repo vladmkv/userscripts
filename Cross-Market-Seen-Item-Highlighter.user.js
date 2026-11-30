@@ -43,6 +43,8 @@
     const LEGACY_CLEANUP_ORIGINS_KEY = 'buyee_item_registry_legacy_cleanup_origins';
     const PANEL_SIDE_KEY = 'seen_item_panel_side';
     const EBAY_AUTO_RELOAD_KEY = 'seen_item_ebay_auto_reload';
+    // Pages start at the top, so nothing the browser scrolled past is marked seen (task 33); on by default.
+    const START_AT_TOP_KEY = 'seen_item_start_at_top';
     // Restore snapshot of 7.42; only deleted by Reset local data.
     const LEGACY_SNAPSHOT_KEY = 'seen_items_previous';
     // Items are kept in write-once batch keys until sent and in cache parts once pulled (D67). The 7.42 keys
@@ -534,6 +536,7 @@
             },
             flush,
             pendingCount: () => pendingWrites.size,
+            writeFailed: () => lastWriteError !== '',
             batchKeys,
             hasBatchKeys: () => batchKeys().length > 0,
             readBatches: mergedItems,
@@ -794,6 +797,16 @@
             trace(`round failed: ${message}; ${retry ? `retry in ${Math.round(delay / 1000)} s` : 'no retry for this error'}`);
         }
 
+        // A failed fold leaves the parts as they are; the round itself succeeded.
+        function foldCacheParts(database) {
+            try {
+                store.foldCacheParts(database);
+            } catch (error) {
+                trace(`cache fold failed: ${error?.message || error}`);
+                console.error('[Cross-Market Seen Item Highlighter] Folding the cache parts failed; they are kept as they are.', error);
+            }
+        }
+
         // One round (D67): read the batch keys, send them, pull, write a cache part, then delete exactly the keys
         // read; keys written meanwhile wait for the next round. A paused sync only pulls.
         async function runRound(reason, { pullAlways = false, send = true } = {}) {
@@ -820,7 +833,7 @@
                 const pulled = await pullChanges(target);
                 store.applyServerRows(pulled.items, pulled.cursor, pulled.database, true);
                 store.deleteKeys(keys);
-                store.foldCacheParts(pulled.database);
+                foldCacheParts(pulled.database);
                 recordRoundSuccess(entries.length > 0);
                 trace(`round ok: ${plural(entries.length, 'entry')} sent, ${plural(Object.keys(pulled.items).length, 'row')} pulled, cursor ${pulled.cursor}`);
             } catch (error) {
@@ -1011,6 +1024,8 @@
     }
 
     cleanupLegacyLocalStorage();
+    let startAtTop = GM_getValue(START_AT_TOP_KEY, true) !== false;
+    if (startAtTop && typeof history !== 'undefined') history.scrollRestoration = 'manual';
     // Tampermonkey functions, passed to the store and the sync client so neither depends on this page.
     const gm = {
         getValue: (key, fallback) => GM_getValue(key, fallback),
@@ -1149,6 +1164,13 @@
         updatePanel();
     }
 
+    function toggleStartAtTop() {
+        startAtTop = !startAtTop;
+        GM_setValue(START_AT_TOP_KEY, startAtTop);
+        if (typeof history !== 'undefined') history.scrollRestoration = startAtTop ? 'manual' : 'auto';
+        updatePanel();
+    }
+
     // Waits while the user is scrolling or seen items are not yet saved, so no marks are lost.
     function tryAutoReload() {
         store.flush();
@@ -1178,7 +1200,7 @@
         return id.length <= MAX_ID_LENGTH && ID_PATTERN.test(id);
     }
 
-    // Records an encounter once per visit; a new encounter also refreshes the item's seen time.
+    // Only items never seen before are recorded (D66), each once per visit.
     function recordEncounter(key) {
         if (encounteredThisVisit.has(key)) return;
         encounteredThisVisit.add(key);
@@ -1504,6 +1526,10 @@
         const hidden = document.createElement('p');
         const pending = document.createElement('p');
         pending.className = 'pending';
+        const storageWarning = document.createElement('p');
+        storageWarning.className = 'pending';
+        storageWarning.hidden = true;
+        storageWarning.textContent = 'Storage write failed - back up and free space';
         const hideWarning = document.createElement('p');
         hideWarning.className = 'pending';
         const countdown = document.createElement('p');
@@ -1512,6 +1538,7 @@
         const sendAllButton = createButton('Send all', 'send-all', () => sync.sendAll());
         sendAllButton.hidden = true;
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
+        const startAtTopToggle = createButton('Start pages at top: on', 'toggle-start-at-top', toggleStartAtTop);
         const backup = createButton('Back up data', 'backup', downloadBackup);
         const restore = createButton('Restore data', 'restore', chooseBackupFile);
         const resetLocal = createButton('Reset local data', 'reset-local', resetLocalData);
@@ -1572,17 +1599,18 @@
         [verboseToggle, logDownload, logCopy, logClear].forEach(button => { button.className = 'small'; });
         storageMenu.append(storageSummary, storageView, storageCopy, verboseToggle, logDownload, logCopy, logClear);
         storageMenu.addEventListener('toggle', renderStorageView);
-        [total, hidden, pending, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, setupMessage, storageView]
+        [total, hidden, pending, storageWarning, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, setupMessage, storageView]
             .forEach(makeCopyable);
-        panel.append(total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
+        panel.append(total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
-        panel.append(syncMenu, dataMenu, storageMenu, move);
+        panel.append(startAtTopToggle, syncMenu, dataMenu, storageMenu, move);
         root.append(style, panel);
         document.body.append(host);
         panelElements = {
-            host, total, hidden, pending, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle, reloadToggle, move,
-            syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView, storageCopy, verboseToggle
+            host, total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle,
+            reloadToggle, startAtTopToggle, move, syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView,
+            storageCopy, verboseToggle
         };
         applyPanelSide();
         updateReloadCountdown();
@@ -1685,6 +1713,7 @@
         panelElements.hidden.textContent = `Hidden on this page: ${hiddenElements.size}`;
         panelElements.pending.hidden = store.pendingCount() === 0;
         panelElements.pending.textContent = `Not yet saved: ${store.pendingCount()}`;
+        panelElements.storageWarning.hidden = !store.writeFailed();
         const hideMarks = store.hideMarkCount();
         panelElements.hideWarning.hidden = hideMarks <= HIDE_MARK_WARNING_COUNT;
         panelElements.hideWarning.textContent = 'Hide-forever list over 20,000 items';
@@ -1714,6 +1743,8 @@
             panelElements.reloadToggle.textContent = ebayAutoReload ? 'Disable auto refresh' : 'Enable auto refresh';
             panelElements.reloadToggle.setAttribute('aria-pressed', String(ebayAutoReload));
         }
+        panelElements.startAtTopToggle.textContent = `Start pages at top: ${startAtTop ? 'on' : 'off'}`;
+        panelElements.startAtTopToggle.setAttribute('aria-pressed', String(startAtTop));
         updateReloadCountdown();
         renderStorageView();
         panelElements.verboseToggle.textContent = `Verbose log: ${GM_getValue(DEBUG_VERBOSE_KEY, false) === true ? 'on' : 'off'}`;
@@ -1861,11 +1892,9 @@
         if (/just a moment|performing security verification|verify you are human/.test(pageText)) return true;
 
         const itemId = getItemId(location.href);
-        if (!itemId) return true;
+        if (!itemId || store.has(itemKey(itemId))) return true;
 
-        if (!store.has(itemKey(itemId))) {
-            console.info(`[Cross-Market Seen Item Highlighter] Marked ZenMarket item ${itemId} as seen.`);
-        }
+        console.info(`[Cross-Market Seen Item Highlighter] Marked ZenMarket item ${itemId} as seen.`);
         markSeen(itemId);
         store.flush();
 
@@ -1898,12 +1927,7 @@
             const itemId = getBuyeeRecommendationItemId(card);
             if (!itemId) return;
             const key = itemKey(itemId);
-            if (seenAtPageLoad.has(key)) {
-                paintSeenItem(card);
-                recordEncounter(key);
-                return;
-            }
-            if (seenThisVisit.has(key) || store.has(key)) {
+            if (seenAtPageLoad.has(key) || seenThisVisit.has(key) || store.has(key)) {
                 paintSeenItem(card);
                 return;
             }
@@ -1972,7 +1996,6 @@
 
             if (seenAtPageLoad.has(key) || markedThisVisit.has(key)) {
                 hideSeenItem(card, store.isHideMarked(key));
-                recordEncounter(key);
                 return;
             }
 

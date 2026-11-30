@@ -272,8 +272,9 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     };
     const gm = fakeGm(storage, writes, options);
     const focus = { value: options.hasFocus ?? true };
+    const history = { scrollRestoration: 'auto' };
     const context = {
-        URL: TestURL, Blob, location,
+        URL: TestURL, Blob, location, history,
         console: { info() {}, log() {}, warn() {}, error(...args) { if (!options.allowErrors) throw args.at(-1); errors.push(args); } },
         ...gm.api,
         unsafeWindow: { localStorage: legacyLocalStorage },
@@ -328,7 +329,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
     return {
         card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore,
         timers, intervals, windowListeners, documentListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
-        gm: gm.api, close: gm.close, clipboard: gm.clipboard, gainFocus, loseFocus
+        gm: gm.api, close: gm.close, clipboard: gm.clipboard, gainFocus, loseFocus, history
     };
 }
 
@@ -609,6 +610,23 @@ test('round: a failure folds the keys it read into one new key and deletes them;
     await sendNow(tab, server);
     assert.equal((await serverKeys(server)).length, 201);
     assert.deepEqual(batchKeys(storage), []);
+});
+
+test('round: a fold whose write fails keeps every key it read', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { batch_1_a: { items: { '/a': { s: minuteNow() } } } });
+    const tab = await syncScan(server, storage, {
+        allowErrors: true,
+        setValue(key, value, target) {
+            if (key.startsWith('batch_') && Object.keys(value.items).length > 1) throw new Error('quota exceeded');
+            target[key] = structuredClone(value);
+        }
+    });
+    server.offline = true;
+    await sendNow(tab, server);
+    assert.equal(batchKeys(storage).length, 2);
+    assert.deepEqual(Object.keys(unsentItems(storage)).sort(), ['/a', '/m42470092884']);
+    assert.match(storage.sync_last_error, /network/i);
 });
 
 test('round: a server error (5xx) is retried after 10-20 s, a 429 (too many requests) after 60 s', async t => {
@@ -984,6 +1002,35 @@ test('cache fold: above 8 parts the leader writes their union as one part first,
     assert.equal(newWrites[1], keys[0]);
 });
 
+test('cache fold: a fold whose write fails deletes no part, and the round still counts as sent', async t => {
+    const server = await newServer(t);
+    for (let change = 1; change <= 8; change++) await seedServer(server, { [`/s${change}`]: minuteNow() - 60 });
+    const storage = syncStorage(server);
+    const browser = fakeBrowser();
+    for (let index = 0; index < 8; index++) {
+        scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
+        await server.idle();
+        await seedServer(server, { [`/t${index}`]: minuteNow() - 30 });
+    }
+    assert.equal(cacheKeys(storage).length, 8);
+    const before = cacheItems(storage);
+    const tab = await syncScan(server, storage, {
+        browser,
+        allowErrors: true,
+        setValue(key, value, target) {
+            if (key.startsWith('cache_') && Object.keys(value.items).length > 2) throw new Error('quota exceeded');
+            target[key] = structuredClone(value);
+        }
+    });
+    assert.equal(cacheKeys(storage).length, 9, 'the load part was written, the fold failed');
+    await sendNow(tab, server);
+    assert.equal(cacheKeys(storage).length, 10);
+    for (const key of Object.keys(before)) assert.ok(cacheItems(storage)[key], key);
+    assert.deepEqual(batchKeys(storage), []);
+    assert.equal(storage.sync_last_error, undefined);
+    assert.ok(tab.errors.length > 0);
+});
+
 test('local fold: without a server the leader folds more than 50 batch keys into one, and leaves 50 alone', async t => {
     const now = minuteNow();
     const keys = count => Object.fromEntries(Array.from({ length: count }, (value, index) => [`batch_${1000 + index}_k${index}`, { items: { [`/f${index}`]: { s: now } } }]));
@@ -1163,7 +1210,7 @@ test('status line: from storage only and the same in every tab: sending N, all s
     other.tick();
     assert.equal(syncStatus(tab), 'Sync: sending 1');
     assert.equal(syncStatusNode(tab).className, 'sync-wait');
-    assert.equal(syncStatus(other), 'Sync: sending 1', 'one entry in two batch keys counts once');
+    assert.equal(syncStatus(other), 'Sync: sending 1', 'the same line in every tab');
     await sendNow(tab, server);
     other.tick();
     assert.match(syncStatus(other), /^Sync: all sent \d\d:\d\d$/);
@@ -1958,6 +2005,29 @@ test('eBay auto refresh defaults off and persists when enabled or disabled', () 
     assert.equal(pendingTimers(scan(url, item, false, false, result.storage), 'tryAutoReload').length, 0);
 });
 
+test('pages start at the top: scroll restoration is manual by default, also on detail pages, and the panel toggle turns it off and on', () => {
+    const url = 'https://neokyo.com/en/search/mercari';
+    const item = 'https://neokyo.com/en/product/mercari/m42470092884';
+    const result = scan(url, item, false);
+    assert.equal(result.history.scrollRestoration, 'manual');
+    const zenItem = 'https://zenmarket.jp/product.aspx?itemCode=x1248934501';
+    assert.equal(scan(zenItem, zenItem, false).history.scrollRestoration, 'manual');
+    const toggle = findByAction(result.body, 'toggle-start-at-top');
+    assert.equal(toggle.textContent, 'Start pages at top: on');
+    assert.equal(toggle.attributes['aria-pressed'], 'true');
+    toggle.listeners.click();
+    assert.equal(result.storage.seen_item_start_at_top, false);
+    assert.equal(result.history.scrollRestoration, 'auto');
+    assert.equal(toggle.textContent, 'Start pages at top: off');
+    assert.equal(toggle.attributes['aria-pressed'], 'false');
+    const off = scan(url, item, false, false, result.storage);
+    assert.equal(off.history.scrollRestoration, 'auto', 'left to the browser while off');
+    assert.equal(findByAction(off.body, 'toggle-start-at-top').textContent, 'Start pages at top: off');
+    findByAction(off.body, 'toggle-start-at-top').listeners.click();
+    assert.equal(off.history.scrollRestoration, 'manual');
+    assert.equal(off.storage.seen_item_start_at_top, true);
+});
+
 test('eBay search ignores non-eBay item links and unrelated paths', () => {
     const url = 'https://www.ebay.com/sch/293/i.html';
     const foreign = scan(url, 'https://example.com/itm/267830127486', false, true);
@@ -2084,8 +2154,8 @@ for (const pageUrl of [
         }
 
         const written = batchWrites(result);
-        assert.equal(written.length, 2, 'the migration, then the re-encounters of this visit');
-        assert.deepEqual(Object.keys(result.storage[written[1]].items).sort(), ['/1248800526', '/2JYT9KEfHQbS7hkiqhqnLD', '/x1248934501', '/z708672664']);
+        assert.equal(written.length, 1, 'only the migration; known cards are not recorded again');
+        assert.deepEqual(Object.keys(result.storage[written[0]].items).sort(), ['/1248800526', '/2JYT9KEfHQbS7hkiqhqnLD', '/x1248934501', '/z708672664']);
         assert.equal(result.events.length, 0);
         assert.equal(result.body.children.length, 0);
         assert.equal(result.document.title, 'Item results');
@@ -2115,7 +2185,7 @@ test('Buyee detail recommendations frame IDs saved by another tab after page loa
     const afterReloadCards = [createRecommendationCard(pageUrl, ['/mercari/item/mLateJoin'])];
     const afterReload = scanBuyeeDetailRecommendations(pageUrl, afterReloadCards, storage);
     assert.equal(afterReloadCards[0].style.border, '4px dashed #e74c3c');
-    assert.equal(batchWrites(afterReload).length, 1);
+    assert.equal(batchWrites(afterReload).length, 0, 'a known item is not recorded again');
     assert.equal(afterReload.events.length, 0);
 });
 
@@ -2249,12 +2319,15 @@ test('a storage write that fails keeps the items in memory and writes them at th
     assert.equal(stored(result.storage, result.id), undefined);
     assert.equal(result.errors.length, 1);
     assert.ok(panelText(result.body).includes('Not yet saved: 1'));
+    assert.ok(panelText(result.body).includes('Storage write failed - back up and free space'));
+    assert.equal(Object.keys(result.storage).filter(key => key.startsWith('batch_')).length, 0, 'nothing is read back or retried in between');
     result.tick();
     assert.equal(result.errors.length, 1, 'the same failure is reported once');
     failing = false;
     result.tick();
     assert.ok(stored(result.storage, result.id));
     assert.equal(panelText(result.body).some(text => text.startsWith('Not yet saved')), false);
+    assert.equal(panelText(result.body).includes('Storage write failed - back up and free space'), false);
 });
 
 test('highlighter panel starts lower-left and remembers a move to the right', () => {
@@ -2424,7 +2497,7 @@ test('data management buttons are grouped in a collapsed submenu', () => {
     assert.equal(menu.children[0].tag, 'summary');
     assert.equal(menu.children[0].textContent, 'Locally');
     assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'reset-local']);
-    assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['backup-now', 'send-all', 'toggle-hidden', 'move-panel']);
+    assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['backup-now', 'send-all', 'toggle-hidden', 'toggle-start-at-top', 'move-panel']);
 });
 
 test('invalid item IDs are not recorded', () => {
@@ -2506,15 +2579,28 @@ test('stored times outside 2020 to now plus 10 minutes count as seen now', () =>
     for (const id of ['mText', 'mFuture', 'mAncient', 'mMissing']) assert.equal(hiddenAtLoad(id, storage), true, id);
 });
 
-test('an item hidden at load is recorded again once per visit and keeps its earlier seen time', () => {
+test('items already known at page load are not recorded or sent again; new items and clicks still are', async t => {
+    const server = await newServer(t);
     const old = minuteNow() - 3 * DAY_MINUTES;
-    const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated({ outbox_other: outbox({ '/m42470092884': { s: old } }) }));
-    assert.equal(result.wrapper.style.display, 'none');
-    assert.equal(batchWrites(result).length, 1);
-    assert.equal(storedItems(result.storage)['/m42470092884'].s, old, 'the earlier seen time wins');
-    result.tick();
-    result.tick();
-    assert.equal(batchWrites(result).length, 1);
+    const storage = syncStorage(server, { batch_1_old: { items: { '/m42470092884': { s: old } } } });
+    const known = await syncScan(server, storage);
+    assert.equal(known.wrapper.style.display, 'none');
+    known.tick();
+    assert.deepEqual(batchWrites(known), [], 'a hidden card writes nothing');
+    await sendNow(known, server);
+    assert.deepEqual(server.requests.find(request => request.name === 'push_seen').args.entries, { '/m42470092884': old }, 'only the first seen time is sent');
+    const reloaded = await syncScan(server, storage);
+    reloaded.tick();
+    await sendNow(reloaded, server);
+    assert.deepEqual(batchWrites(reloaded), []);
+    assert.deepEqual(server.requests, [], 'a reload with only known cards sends nothing');
+    clickEye(reloaded);
+    reloaded.link.href = neokyoItem('mNew');
+    reloaded.tick();
+    assert.equal(batchWrites(reloaded).length, 2, 'the click and the new item');
+    const zenItem = 'https://zenmarket.jp/product.aspx?itemCode=x1248934501';
+    const zenStorage = migrated({ batch_1_old: { items: { '/x1248934501': { s: old } } } });
+    assert.deepEqual(batchWrites(scan(zenItem, zenItem, false, false, zenStorage)), [], 'a known detail page item writes nothing');
 });
 
 test('items written by another tab after load count as stored and are not marked again', () => {

@@ -54,13 +54,17 @@ tab (the focused one, or else the one focused last) sends the batch keys every 3
 what the server returns as a new cache part (`cache_<cursor>_<random>`), and then deletes the
 batch keys it sent. Every page pulls once at load. The keys `cache` and `outbox_*` of
 version 7.42 are still read; reload all tabs after the update. Nothing is forgotten for
-its age.
+its age. Items already stored when a page loads are not recorded again. If storage cannot
+be written, the panel shows "Storage write failed - back up and free space" and the
+items wait in memory for the next scan.
 
 Search pages show a lower-left panel with the stored item count, the number of
 items hidden on the current page, any unsaved items, a "Show hidden items" toggle,
 "Back up data", "Restore data" and a button that moves the panel between the
 lower-left and lower-right corners; the chosen side is remembered. The toggle only
-changes the current page and resets on reload. The backup downloads a JSON file
+changes the current page and resets on reload. "Start pages at top" (on by default)
+sets `history.scrollRestoration = 'manual'`, so every page, reload and auto-reload starts
+at the top and nothing the browser scrolls past is marked seen. The backup downloads a JSON file
 (version 2: items with their first-seen minute). Restore adds a file's items after a
 preview as one new batch key and keeps every stored item. Version 1 files still import;
 their items count as seen at import time. Imported items are hidden after the next reload.
