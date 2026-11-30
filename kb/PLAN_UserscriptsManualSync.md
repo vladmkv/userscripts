@@ -1372,6 +1372,28 @@ token, and network-error cases.
       default, guarded when `history` is missing), 31 (no read-back) go into S3.
     - Test harness (`tests/userscripts.test.cjs` `scan`, `fakeGm`): add `document.hasFocus`; sync tests of 7.42
       queues (outbox, adoption, send request, leave prompt, status) are rewritten for the new behaviour.
+    - S2 DONE 2026-12-01, commit `8c78c92` (highlighter 7.43): batch keys, cache parts, leader by focus and
+      `focusedAt`, 3 s tick, round, folds (failed round, cache above 8, local above 50), load pull (memory only
+      unless leader), status line from storage, leave prompt only leader + red, Restore as one batch key, Merge
+      removed, 7.42 `cache`/`outbox_*` read and sent. Highlighter tests 186 -> 171, full suite 262 -> 247 green
+      (about 22 tests of removed mechanisms deleted, about 45 rewritten, new: round, fold, leader, write-once,
+      7.42 keys, cache fold, local fold, memory pull). Deviations: sign-in and Reset pull first and send at the
+      next tick (a database mismatch pauses before a send); a round asked for by Send all, focus, online or
+      sign-in while one is in flight runs right after it (ticks just wait); a round failing without retry
+      (sign-in, other 4xx) waits for a new batch key; a removed mark is stored as `none` with its click time;
+      click times rise per item so a later click always wins locally.
+    - S3 DONE 2026-12-01, commit `75be842`: task 27 (no re-encounters; also ZenMarket detail pages of known
+      items), task 33 (`seen_item_start_at_top`, default on, `history.scrollRestoration = 'manual'` at start,
+      panel toggle "Start pages at top: on/off"), task 31 (no read-back; failed batch write kept in memory, red
+      line "Storage write failed - back up and free space"); a cache fold whose write fails keeps every part.
+      Highlighter tests 174, full suite 250 green. Mutation checks (one at a time, each reverted): 19 of 19
+      caught - delete keys before confirm (8 tests fail), non-leader sends (3), batch key rewritten (18), max `s`
+      in merge (1), no fold on failure (4), cache fold deletes first (1), no cache fold (2), no local fold (1),
+      non-leader writes a cache part (2), every tab prompts (1), 7.42 queues ignored (22), status ignores error
+      (4), earliest focus leads (6), Restore deletes keys (7), re-encounters back (1), no scroll restoration (1),
+      no write-failure line (1), known ZenMarket item recorded (1), batch fold deletes first (1). Open: the
+      scroll setting may come too late for a page's first load (script runs at document-idle; reloads of a page
+      it already ran on are covered) - check in Chrome with task 37.
 31. [TODO] **medium** Storage-write failure (user, 2026-11-29 and 11-30; open question O-d): with D67 every
     write is a small new batch key, or the cache by the leader. Proposal: no read-back (it likely compares only
     Tampermonkey's in-page copy; not verified), no backoff, no put-back; catch the exception, keep the scan's
