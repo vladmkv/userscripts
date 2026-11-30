@@ -51,9 +51,9 @@ test('contract: a correct server passes every scenario with 12,000 dummy items',
         'a full pull is fast enough',
         'resending unchanged items changes no rows',
         'a mark is set and pulled',
-        'repeating a mark answers null',
+        'repeating a click answers null',
         'clearing a mark is pulled',
-        'a stale mark resend is refused',
+        'an older click arriving late is refused',
         'the database id stays the same'
     ]);
     assert.equal(report.ok, true);
@@ -85,7 +85,7 @@ test('contract: a server that repeats a mark answer instead of null fails the tw
     const server = await startServer(t);
     const url = await startFaulty(t, server.url, ({ path, text }) => (path.endsWith('/rpc/set_mark') && text === 'null' ? { status: 200, text: '7' } : undefined));
     const report = await runContract({ ...connection(server), url, items: 1000 });
-    assert.deepEqual(failed(report), ['repeating a mark answers null', 'a stale mark resend is refused']);
+    assert.deepEqual(failed(report), ['repeating a click answers null', 'an older click arriving late is refused']);
 });
 
 test('contract: a full pull that loses an item fails the completeness check', async t => {

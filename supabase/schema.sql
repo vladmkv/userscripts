@@ -9,10 +9,10 @@ create table public.sync_user (
 create table public.sync_item (
   user_id uuid    not null references auth.users on delete cascade,
   key     text    not null check (key ~ '^[a-z0-9]{0,20}/[a-zA-Z0-9_:-]{1,100}$'),
-  seen_at integer not null,                                  -- minutes since epoch (D6)
+  seen_at integer not null,                                  -- minutes since epoch, first seen (D6, D68)
   mark    text    check (mark ~ '^[a-z]{1,20}$'),            -- 'hide', 'show', null = unmarked
+  mark_time bigint not null default 0,                       -- client time of the click that set the mark (ms, D68)
   changed bigint  not null,                                  -- change number of the last change
-  mark_changed bigint not null default 0,                    -- change number of the last mark change
   primary key (user_id, key)
 );
 create index sync_item_changed on public.sync_item (user_id, changed);
@@ -54,8 +54,9 @@ begin
   return n;
 end $$;
 
--- Encounters: { "<key>": <minutes>, ... }. Keeps the larger time; unchanged rows keep their number,
--- so resending is harmless. Nothing is deleted for its age (D57). Returns the change number used.
+-- Encounters: { "<key>": <minutes>, ... }. Keeps the earlier (first seen) time; unchanged rows keep their number.
+-- Repeats and late arrivals change nothing, on purpose: two leader tabs may send the same batch (D67, I8).
+-- Nothing is deleted for its age (D57). Returns the change number used.
 create function public.push_seen(entries jsonb) returns bigint
 language plpgsql set search_path = '' as $$
 declare
@@ -73,36 +74,38 @@ begin
   insert into public.sync_item as i (user_id, key, seen_at, changed)
   select auth.uid(), e.key, (e.value #>> '{}')::integer, n from jsonb_each(entries) e
   on conflict (user_id, key) do update set seen_at = excluded.seen_at, changed = excluded.changed
-  where excluded.seen_at > i.seen_at;
+  where excluded.seen_at < i.seen_at;
   return n;
 end $$;
 
--- One click: sets or clears a mark. Also counts as an encounter (seen_at = now). base (optional, sent only
--- when resending a closed tab's outbox) is the cursor that tab had pulled; the resend is dropped if the
--- mark changed after it, so a late resend never undoes a newer click. Encounters do not count as mark
--- changes. Returns null if dropped or the item already had that mark.
-create function public.set_mark(item_key text, new_mark text, base bigint default null) returns bigint
+-- One click: sets or clears a mark. click_time is the client time of the click (ms); the later click wins, so a
+-- repeated or late send (two leader tabs, a slow server, another PC) never undoes a newer click (D68, I8). An
+-- unknown item is created as seen now; a known item keeps its first seen time. Returns null when a click at the
+-- same or a later time is already stored.
+create function public.set_mark(item_key text, new_mark text, click_time bigint) returns bigint
 language plpgsql set search_path = '' as $$
 declare
   n       bigint;
   now_min integer := floor(extract(epoch from now()) / 60);
 begin
   if new_mark is not null and new_mark !~ '^[a-z]{1,20}$' then raise exception 'invalid mark'; end if;
+  if click_time is null or click_time < 1577836800000
+     or click_time > floor(extract(epoch from now()) * 1000)::bigint + 600000 then
+    raise exception 'invalid click time';
+  end if;
   n := public.sync_next_change();
   if exists (select 1 from public.sync_item i
-             where i.user_id = auth.uid() and i.key = item_key
-               and (i.mark is not distinct from new_mark or i.mark_changed > base)) then
+             where i.user_id = auth.uid() and i.key = item_key and i.mark_time >= click_time) then
     return null;
   end if;
-  insert into public.sync_item as i (user_id, key, seen_at, mark, changed, mark_changed)
-  values (auth.uid(), item_key, now_min, new_mark, n, n)
+  insert into public.sync_item as i (user_id, key, seen_at, mark, mark_time, changed)
+  values (auth.uid(), item_key, now_min, new_mark, click_time, n)
   on conflict (user_id, key) do update
-    set mark = excluded.mark, seen_at = greatest(i.seen_at, excluded.seen_at), changed = excluded.changed,
-        mark_changed = excluded.mark_changed;
+    set mark = excluded.mark, mark_time = excluded.mark_time, changed = excluded.changed;
   return n;
 end $$;
 
--- Changes since a change number: { "cursor": N, "items": { "<key>": { "s": minutes, "m": mark } },
+-- Changes since a change number: { "cursor": N, "items": { "<key>": { "s": minutes, "m": mark, "mt": click ms } },
 -- "database": { "id", "created_at", "schema_version" }, "db_bytes": size }. One statement, so cursor and
 -- items come from the same snapshot.
 create function public.pull(since bigint) returns jsonb
@@ -112,7 +115,7 @@ begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
   select jsonb_build_object(
            'cursor', coalesce((select u.last_change from public.sync_user u where u.user_id = auth.uid()), 0),
-           'items', coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark)), '{}'::jsonb),
+           'items', coalesce(jsonb_object_agg(i.key, jsonb_build_object('s', i.seen_at, 'm', i.mark, 'mt', i.mark_time)), '{}'::jsonb),
            'database', (select jsonb_build_object('id', m.id, 'created_at', m.created_at, 'schema_version', m.schema_version)
                         from public.sync_meta m),
            'db_bytes', pg_database_size(current_database()))

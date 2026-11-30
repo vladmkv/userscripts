@@ -9,7 +9,7 @@ import { ask, URL_PATTERN } from '../populate-database/populate.mjs';
 const TABLES = ['sync_user', 'sync_item', 'sync_meta', 'heartbeat'];
 const FUNCTIONS = [
     ['push_seen', { entries: {} }],
-    ['set_mark', { item_key: '/check', new_mark: null }],
+    ['set_mark', { item_key: '/check', new_mark: null, click_time: Date.now() }],
     ['pull', { since: 0 }]
 ];
 const TABLE_DENIED = [401, 403, 404];

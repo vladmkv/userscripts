@@ -1,7 +1,7 @@
 // One-time population of a real database from a backup file of the highlighter (plan task 22, step 4).
 // Run: node tools/populate-database/populate.mjs <backup.json> [--go]   (behind a company proxy that re-signs HTTPS: node --use-system-ca ...)
 // Without --go it only signs in, reads the server's items and compares them with the file (read-only).
-// With --go it sends the items the server lacks (or has with an older seen time) in chunks of 5,000, then
+// With --go it sends the items the server lacks (or has with a later seen time; the earlier one wins) in chunks of 5,000, then
 // reads the server again and compares. Marks are not sent, only counted. Rerunning is harmless.
 // URL, key, email and password come from SYNC_URL, SYNC_KEY, SYNC_EMAIL, SYNC_PASSWORD or are asked for;
 // nothing is stored or printed.
@@ -104,7 +104,7 @@ function compare(valid, server) {
     return {
         serverItems: Object.keys(server).length,
         missing: keys.filter(key => server[key] === undefined).length,
-        older: keys.filter(key => server[key] !== undefined && server[key] < valid[key]).length,
+        later: keys.filter(key => server[key] !== undefined && server[key] > valid[key]).length,
         serverOnly: Object.keys(server).filter(key => valid[key] === undefined).length
     };
 }
@@ -121,7 +121,7 @@ export async function populateDatabase({ url, key, email, password, backupText, 
     const server = await readServer(connection, token);
     const report = { file, before: compare(valid, server) };
     if (write) {
-        const send = Object.keys(valid).filter(itemKey => server[itemKey] === undefined || server[itemKey] < valid[itemKey]);
+        const send = Object.keys(valid).filter(itemKey => server[itemKey] === undefined || server[itemKey] > valid[itemKey]);
         let requests = 0;
         for (let start = 0; start < send.length; start += chunkSize) {
             const chunk = send.slice(start, start + chunkSize);
@@ -133,13 +133,13 @@ export async function populateDatabase({ url, key, email, password, backupText, 
         report.after = compare(valid, await readServer(connection, token));
     }
     const final = report.after ?? report.before;
-    report.ok = final.missing === 0 && final.older === 0;
+    report.ok = final.missing === 0 && final.later === 0;
     return report;
 }
 
 function describe(report, write) {
     const { file, before, after } = report;
-    const counts = c => `${c.serverItems} items on the server; ${c.missing} missing, ${c.older} older, ${c.serverOnly} only on the server`;
+    const counts = c => `${c.serverItems} items on the server; ${c.missing} missing, ${c.later} with a later seen time, ${c.serverOnly} only on the server`;
     const lines = [
         `File: ${file.entries} entries, ${file.valid} valid, ${file.invalid} invalid (skipped), ${file.marks} marks (not sent).`,
         `Server before: ${counts(before)}.`

@@ -373,9 +373,10 @@ test('fake Supabase serves the schema.sql functions and denies the anonymous rol
     assert.equal(pushed.status, 200);
     assert.equal(typeof pushed.body, 'number');
     assert.match(pushed.headers, /^date: \w{3}, \d\d \w{3} \d{4} [\d:]{8} GMT/im, 'the Date header feeds the clock check');
-    const marked = await rpc(gm, server, token, 'set_mark', { item_key: '/h1', new_mark: 'hide' });
+    const click = Date.now();
+    const marked = await rpc(gm, server, token, 'set_mark', { item_key: '/h1', new_mark: 'hide', click_time: click });
     assert.ok(marked.body > pushed.body);
-    assert.equal((await rpc(gm, server, token, 'set_mark', { item_key: '/h1', new_mark: 'hide' })).body, null);
+    assert.equal((await rpc(gm, server, token, 'set_mark', { item_key: '/h1', new_mark: 'hide', click_time: click })).body, null);
     const pulled = await rpc(gm, server, token, 'pull', { since: 0 });
     assert.deepEqual(Object.keys(pulled.body.items).sort(), ['/h1', '/h2']);
     assert.equal((await rpc(gm, server, '', 'push_seen', { entries: { '/h3': minute } })).status, 401);
@@ -505,7 +506,7 @@ test('sending: every change restarts the 3 s timer, but the first unsent change 
     assert.equal(sendTimers(tab).length, 1, 'earlier send timers were cleared');
 });
 
-test('sending: a hide click goes out as set_mark without base, an unmark as a null mark', async t => {
+test('sending: a hide click goes out as set_mark with its click time, an unmark as a null mark', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
@@ -514,10 +515,12 @@ test('sending: a hide click goes out as set_mark without base, an unmark as a nu
     clickEye(tab);
     await sendNow(tab, server);
     const marks = server.requests.filter(request => request.name === 'set_mark');
-    assert.deepEqual(marks.map(request => request.args), [
+    assert.deepEqual(marks.map(({ args }) => ({ item_key: args.item_key, new_mark: args.new_mark })), [
         { item_key: '/m42470092884', new_mark: 'hide' },
         { item_key: '/m42470092884', new_mark: null }
     ]);
+    assert.ok(marks.every(({ args }) => Number.isInteger(args.click_time) && args.click_time > Date.now() - 60000));
+    assert.ok(marks[1].args.click_time >= marks[0].args.click_time);
     assert.equal((await server.db.query(`select mark from public.sync_item where key = '/m42470092884'`)).rows[0].mark, null);
     assert.equal(storage[ownOutboxKey(tab)], undefined);
 });
@@ -659,7 +662,7 @@ async function seedServer(server, entries, marks = {}) {
     const gm = fakeGm({}, [], { server }).api;
     const token = server.session().access_token;
     await rpc(gm, server, token, 'push_seen', { entries });
-    for (const [key, mark] of Object.entries(marks)) await rpc(gm, server, token, 'set_mark', { item_key: key, new_mark: mark });
+    for (const [key, mark] of Object.entries(marks)) await rpc(gm, server, token, 'set_mark', { item_key: key, new_mark: mark, click_time: Date.now() });
     server.requests.length = 0;
 }
 const pullRequests = server => server.requests.filter(request => request.name === 'pull');
@@ -707,7 +710,7 @@ test('pull at load: a mark removed on another PC is removed from the cache and t
     assert.equal(storage.cache.items[`/${MARKED_ITEM}`].m, 'hide');
     assert.equal(first.card.style.border, undefined);
     const gm = fakeGm({}, [], { server }).api;
-    await rpc(gm, server, server.session().access_token, 'set_mark', { item_key: `/${MARKED_ITEM}`, new_mark: null });
+    await rpc(gm, server, server.session().access_token, 'set_mark', { item_key: `/${MARKED_ITEM}`, new_mark: null, click_time: Date.now() + 1 });
     const second = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, false, storage, false, { browser, server });
     findByAction(second.body, 'toggle-hidden').listeners.click();
     assert.equal(second.card.style.border, MARKED_BORDER, 'marked until the answer arrives');
@@ -922,17 +925,18 @@ test('closed tabs: a recently written outbox waits for the 30 s age guard and th
     assert.equal(orphanChecks(tab).at(-1).ms, 60000, 'the check keeps running');
 });
 
-test('closed tabs: marks are resent with the cursor the closed tab had, so a newer change on the server wins', async t => {
+test('closed tabs: marks are resent with their click times, so a newer click on the server wins', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/x': minuteNow() - 60 }, { '/x': 'hide' });
     const now = minuteNow();
+    const older = Date.now() - 60000;
     const storage = syncStorage(server, {
-        outbox_gone: closedOutbox({ '/x': { s: now, m: 'none', mt: 1000 }, '/y': { s: now, m: 'hide', mt: 1000 } }, { base: 0 })
+        outbox_gone: closedOutbox({ '/x': { s: now, m: 'none', mt: older }, '/y': { s: now, m: 'hide', mt: older } })
     });
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
     await server.idle();
     const marks = server.requests.filter(request => request.name === 'set_mark');
-    assert.deepEqual(marks.map(request => request.args.base), [0, 0]);
+    assert.deepEqual(marks.map(request => request.args.click_time), [older, older]);
     const rows = (await server.db.query(`select key, mark from public.sync_item order by key`)).rows;
     assert.deepEqual(rows, [{ key: '/x', mark: 'hide' }, { key: '/y', mark: 'hide' }], 'the stale unmark of /x was dropped');
     assert.equal(storage.outbox_gone, undefined);

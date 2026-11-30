@@ -22,8 +22,10 @@ async function as(role, sub, sql, params) {
 const num = v => (v === null ? null : Number(v));
 const push = (sub, entries) =>
     as('authenticated', sub, 'select public.push_seen($1::jsonb) as n', [JSON.stringify(entries)]).then(r => num(r.rows[0].n));
-const mark = (sub, key, value) =>
-    as('authenticated', sub, 'select public.set_mark($1, $2) as n', [key, value]).then(r => num(r.rows[0].n));
+// Click times rise by 1 ms per call unless a test passes its own.
+let lastClick = Date.now() - 3600000;
+const mark = (sub, key, value, clickTime = ++lastClick) =>
+    as('authenticated', sub, 'select public.set_mark($1, $2, $3) as n', [key, value, clickTime]).then(r => num(r.rows[0].n));
 const pull = (sub, since) =>
     as('authenticated', sub, 'select public.pull($1) as p', [since]).then(r => r.rows[0].p);
 const rawRow = key => db.query('select * from public.sync_item where user_id = $1 and key = $2', [A, key]).then(r => r.rows[0]);
@@ -32,15 +34,18 @@ before(async () => {
     db = await createDatabase();
 });
 
-test('push inserts, keeps the larger time, and resends change nothing', async () => {
+test('push inserts, keeps the earlier (first seen) time, and repeats or later times change nothing', async () => {
     const t = nowMin() - 60;
     const n1 = await push(A, { '/p1': t, '/p2': t });
     assert.equal((await rawRow('/p1')).seen_at, t);
-    const n2 = await push(A, { '/p1': t - 10 });
-    assert.equal((await rawRow('/p1')).seen_at, t, 'older time ignored');
+    const n2 = await push(A, { '/p1': t + 10 });
+    assert.equal((await rawRow('/p1')).seen_at, t, 'a later time is ignored');
     assert.equal(num((await rawRow('/p1')).changed), n1, 'unchanged row keeps its change number');
-    const n3 = await push(A, { '/p1': t + 5 });
+    await push(A, { '/p1': t });
+    assert.equal(num((await rawRow('/p1')).changed), n1, 'a repeat changes nothing');
+    const n3 = await push(A, { '/p1': t - 5 });
     assert.ok(n3 > n2);
+    assert.equal((await rawRow('/p1')).seen_at, t - 5, 'an earlier time from a late send wins');
     assert.equal(num((await rawRow('/p1')).changed), n3);
     const p = await pull(A, n2);
     assert.deepEqual(Object.keys(p.items), ['/p1'], 'pull since n2 returns only the updated row');
@@ -77,21 +82,28 @@ test('change numbers increase across calls, so a cursor never skips a change', a
     }
 });
 
-test('set_mark sets, repeats as a no-op, clears, and creates unknown items', async () => {
+test('set_mark: the later click wins; a repeat or an older click changes nothing; unknown items are created', async () => {
     const t = nowMin() - 3 * DAY;
+    const click = Date.now() - 600000;
     await push(A, { '/m1': t });
-    const n1 = await mark(A, '/m1', 'hide');
+    const n1 = await mark(A, '/m1', 'hide', click);
     assert.ok(n1);
+    const row = await rawRow('/m1');
+    assert.equal(row.mark, 'hide');
+    assert.equal(Number(row.mark_time), click);
+    assert.equal(row.seen_at, t, 'a click keeps the first seen time');
+    assert.equal(await mark(A, '/m1', 'hide', click), null, 'the same click again is a no-op');
+    assert.equal(await mark(A, '/m1', null, click - 1), null, 'an older click arriving late is ignored');
     assert.equal((await rawRow('/m1')).mark, 'hide');
-    assert.ok((await rawRow('/m1')).seen_at >= nowMin() - 1, 'marking counts as an encounter');
-    assert.equal(await mark(A, '/m1', 'hide'), null, 'same mark again is a no-op');
     assert.equal(num((await rawRow('/m1')).changed), n1);
-    assert.ok(await mark(A, '/m1', null));
+    assert.ok(await mark(A, '/m1', null, click + 1));
     assert.equal((await rawRow('/m1')).mark, null);
-    assert.ok(await mark(A, '/m-new', 'show'));
+    assert.ok(await mark(A, '/m-new', 'show', click + 2));
     const created = await rawRow('/m-new');
     assert.equal(created.mark, 'show');
-    assert.ok(created.seen_at >= nowMin() - 1);
+    assert.ok(created.seen_at >= nowMin() - 1, 'an unknown item counts as seen now');
+    const pulled = await pull(A, 0);
+    assert.deepEqual(pulled.items['/m-new'], { s: created.seen_at, m: 'show', mt: click + 2 }, 'pull returns the click time');
 });
 
 test('unmark is visible to a browser that pulls later', async () => {
@@ -113,6 +125,9 @@ test('validation rejects bad keys, marks, times, and shapes', async () => {
     await assert.rejects(push(A, { [`/${'a'.repeat(101)}`]: nowMin() }), /check constraint/);
     await assert.rejects(mark(A, '/v1', 'HIDE'), /invalid mark/);
     await assert.rejects(mark(A, 'bad key', 'hide'), /check constraint/);
+    await assert.rejects(mark(A, '/v1', 'hide', 5), /invalid click time/, 'a click before 2020');
+    await assert.rejects(mark(A, '/v1', 'hide', Date.now() + 3600000), /invalid click time/, 'a click an hour ahead');
+    await assert.rejects(mark(A, '/v1', 'hide', null), /invalid click time/);
     assert.ok(await push(A, { 'mercari/m1': nowMin(), '/zen:1-2_x': nowMin() }), 'market prefix and colon accepted');
     assert.ok(await mark(A, '/v2', 'pinned'), 'unknown lowercase mark value accepted');
 });
@@ -142,7 +157,7 @@ test('old items are never purged', async () => {
     const t = nowMin();
     const rows = [['/old', t - 400 * DAY, null], ['/show-old', t - 400 * DAY, 'show'], ['/hide-old', t - 400 * DAY, 'hide']];
     for (const [key, seen, m] of rows) {
-        await db.query('insert into public.sync_item values ($1, $2, $3, $4, 1)', [A, key, seen, m]);
+        await db.query('insert into public.sync_item (user_id, key, seen_at, mark, changed) values ($1, $2, $3, $4, 1)', [A, key, seen, m]);
     }
     await push(A, { '/trigger': t });
     await mark(A, '/trigger', 'hide');
@@ -206,42 +221,24 @@ test('deleting, writing the database id, anonymous access, and unsigned calls ar
     await assert.rejects(as('anon', A, 'select public.sync_next_change()'), /permission denied/);
     await assert.rejects(as('anon', null, 'select public.pull(0)'), /permission denied/);
     await assert.rejects(as('anon', null, `select public.push_seen('{}'::jsonb)`), /permission denied/);
-    await assert.rejects(as('anon', null, `select public.set_mark('/x', 'hide')`), /permission denied/);
+    await assert.rejects(as('anon', null, `select public.set_mark('/x', 'hide', ${Date.now()})`), /permission denied/);
 });
 
-test('scrolling past an item after base does not drop a mark resend (F1)', async () => {
-    const base = num((await pull(A, 0)).cursor);
-    await push(A, { '/f1': nowMin() });
-    const n = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/f1', 'hide', base]);
-    assert.ok(num(n.rows[0].n), 'an encounter is not a mark change');
-    assert.equal((await rawRow('/f1')).mark, 'hide');
-    await push(A, { '/f1': nowMin() + 1 });
-    const stale = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/f1', null, base]);
-    assert.equal(stale.rows[0].n, null, 'a mark change after base still drops the resend');
-});
-
-test('a resend with an old base never undoes a newer change', async () => {
+test('a late click from another browser never undoes a newer one, whatever the arrival order', async () => {
+    const click = Date.now() - 300000;
     await push(A, { '/b1': nowMin() });
-    const base = num((await pull(A, 0)).cursor);
-    await mark(A, '/b1', 'hide');
-    const stale = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/b1', null, base]);
-    assert.equal(stale.rows[0].n, null, 'item changed after base: resend dropped');
+    assert.ok(await mark(A, '/b1', 'hide', click + 100), 'the newer click arrives first');
+    assert.equal(await mark(A, '/b1', null, click + 50), null, 'the older click arrives late and is ignored');
     assert.equal((await rawRow('/b1')).mark, 'hide');
-    const fresh = num((await pull(A, 0)).cursor);
-    const ok = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/b1', null, fresh]);
-    assert.ok(num(ok.rows[0].n), 'unchanged since base: applied');
-    assert.equal((await rawRow('/b1')).mark, null);
-    const created = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/b-new', 'hide', 0]);
-    assert.ok(num(created.rows[0].n), 'unknown item with a base is created');
-    const exact = num((await rawRow('/b-new')).changed);
-    const atBase = await as('authenticated', A, 'select public.set_mark($1, $2, $3) as n', ['/b-new', null, exact]);
-    assert.ok(num(atBase.rows[0].n), 'base equal to the last change of the item: applied');
+    assert.ok(await mark(A, '/b2', null, click + 50), 'in the other order');
+    assert.ok(await mark(A, '/b2', 'hide', click + 100));
+    assert.equal((await rawRow('/b2')).mark, 'hide', 'both orders end the same');
 });
 
 test('signed-in role without a user is refused', async () => {
     await assert.rejects(as('authenticated', null, 'select public.pull(0)'), /not signed in/);
     await assert.rejects(as('authenticated', null, `select public.push_seen('{}'::jsonb)`), /not signed in/);
-    await assert.rejects(as('authenticated', null, `select public.set_mark('/x', 'hide')`), /not signed in/);
+    await assert.rejects(as('authenticated', null, `select public.set_mark('/x', 'hide', ${Date.now()})`), /not signed in/);
 });
 
 test('keep_alive works with the anonymous role and only touches the heartbeat', async () => {

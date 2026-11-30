@@ -38,9 +38,9 @@ test('populate: writes every item in chunks of 5,000, and a second run sends not
     const server = await startServer(t);
     const backupText = backupOf(bulk(12000));
     const first = await populateDatabase({ ...connection(server), backupText, write: true });
-    assert.deepEqual(first.before, { serverItems: 0, missing: 12000, older: 0, serverOnly: 0 });
+    assert.deepEqual(first.before, { serverItems: 0, missing: 12000, later: 0, serverOnly: 0 });
     assert.deepEqual(first.write, { sent: 12000, requests: 3 });
-    assert.deepEqual(first.after, { serverItems: 12000, missing: 0, older: 0, serverOnly: 0 });
+    assert.deepEqual(first.after, { serverItems: 12000, missing: 0, later: 0, serverOnly: 0 });
     assert.equal(first.ok, true);
     assert.deepEqual(await status(server), { items: 12000, marked: 0, lastChange: 3, offline: false });
     const second = await populateDatabase({ ...connection(server), backupText, write: true });
@@ -75,26 +75,27 @@ test('populate: marks are skipped and counted, their seen time is sent, invalid 
     assert.deepEqual(await status(server), { items: 2, marked: 0, lastChange: 1, offline: false });
 });
 
-test('populate: a newer time or an extra item on the server is never lowered or removed', async t => {
+test('populate: an earlier (first seen) time in the file lowers the server time; extra server items stay', async t => {
     const server = await startServer(t);
     await populateDatabase({ ...connection(server), backupText: backupOf({ '/x': { s: minute - 10 }, '/extra': { s: minute - 5 } }), write: true });
     const report = await populateDatabase({ ...connection(server), backupText: backupOf({ '/x': { s: minute - 500 }, '/y': { s: minute - 20 } }), write: true });
-    assert.deepEqual(report.before, { serverItems: 2, missing: 1, older: 0, serverOnly: 1 });
-    assert.equal(report.write.sent, 1);
+    assert.deepEqual(report.before, { serverItems: 2, missing: 1, later: 1, serverOnly: 1 });
+    assert.equal(report.write.sent, 2);
+    assert.equal(report.after.later, 0);
     assert.deepEqual(await serverItems(server), {
-        '/x': { s: minute - 10, m: null },
-        '/extra': { s: minute - 5, m: null },
-        '/y': { s: minute - 20, m: null }
+        '/x': { s: minute - 500, m: null, mt: 0 },
+        '/extra': { s: minute - 5, m: null, mt: 0 },
+        '/y': { s: minute - 20, m: null, mt: 0 }
     });
 });
 
-test('populate: an older time on the server is raised', async t => {
+test('populate: a later time in the file never raises an earlier server time', async t => {
     const server = await startServer(t);
     await populateDatabase({ ...connection(server), backupText: backupOf({ '/x': { s: minute - 500 } }), write: true });
     const report = await populateDatabase({ ...connection(server), backupText: backupOf({ '/x': { s: minute - 10 } }), write: true });
-    assert.equal(report.before.older, 1);
-    assert.equal(report.after.older, 0);
-    assert.equal((await serverItems(server))['/x'].s, minute - 10);
+    assert.equal(report.before.later, 0);
+    assert.equal(report.write.sent, 0);
+    assert.equal((await serverItems(server))['/x'].s, minute - 500);
 });
 
 test('populate: an unsafe URL is refused before any request, a wrong password is reported, a wrong file is refused', async t => {

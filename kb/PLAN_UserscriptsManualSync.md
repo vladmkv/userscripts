@@ -1343,6 +1343,9 @@ token, and network-error cases.
     Build notes (2026-12-01, user: "go as far as you can"; survive context compaction - read these first):
     - Steps: S1 server rules (commit) -> S2 client store and sync rewrite, version 7.43 (commit) -> S3 tasks
       27, 33, 31 (commit) -> S4 full suite, mutation checks, user test steps. Local commits only, no push.
+    - S1 DONE 2026-12-01: `schema.sql` (click time, earlier seen time, `mt` in pull), `supabase/drop-all.sql`,
+      SQL tests (4 mutations caught), contract and check tools, populate (sends items whose server time is
+      later), 7.42 client sends `click_time` (minimal, until S2). 262 tests pass.
     - Server API: `set_mark(item_key, new_mark, click_time bigint)`, the later click wins (`sync_item.mark_time`
       replaces `mark_changed`; `click_time` must lie between 2020 and now + 10 min); an existing row keeps its
       seen time; `push_seen` keeps the EARLIER seen time; `pull` items are `{ s, m, mt }`. The real project is

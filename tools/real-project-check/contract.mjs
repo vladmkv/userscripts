@@ -77,27 +77,27 @@ export async function runContract({ url, key, email, password, items = DEFAULT_I
         `${Object.keys(unchanged.body?.items ?? {}).length} rows changed`);
 
     let cursor = unchanged.body?.cursor ?? 0;
-    const set = await rpc('set_mark', { item_key: '/zc0', new_mark: 'hide' });
+    const click = Date.now() - 60000;
+    const set = await rpc('set_mark', { item_key: '/zc0', new_mark: 'hide', click_time: click });
     const afterSet = await pull(cursor);
     const setOk = set.status === 200 && Number.isInteger(set.body) && Object.keys(afterSet.body?.items ?? {}).join() === '/zc0' && afterSet.body.items['/zc0'].m === 'hide';
     record('a mark is set and pulled', setOk, setOk ? `change ${set.body}` : `HTTP ${set.status}, answer ${JSON.stringify(set.body)}`);
     cursor = afterSet.body?.cursor ?? cursor;
 
-    const repeat = await rpc('set_mark', { item_key: '/zc0', new_mark: 'hide' });
-    record('repeating a mark answers null', repeat.status === 200 && repeat.body === null, `HTTP ${repeat.status}, answer ${JSON.stringify(repeat.body)}`);
+    const repeat = await rpc('set_mark', { item_key: '/zc0', new_mark: 'hide', click_time: click });
+    record('repeating a click answers null', repeat.status === 200 && repeat.body === null, `HTTP ${repeat.status}, answer ${JSON.stringify(repeat.body)}`);
 
-    const clear = await rpc('set_mark', { item_key: '/zc0', new_mark: null });
+    const clear = await rpc('set_mark', { item_key: '/zc0', new_mark: null, click_time: click + 1 });
     const afterClear = await pull(cursor);
     const clearOk = clear.status === 200 && Number.isInteger(clear.body) && afterClear.body?.items?.['/zc0']?.m === null;
     record('clearing a mark is pulled', clearOk, clearOk ? `change ${clear.body}` : `HTTP ${clear.status}, answer ${JSON.stringify(clear.body)}`);
     cursor = afterClear.body?.cursor ?? cursor;
 
-    const hide = await rpc('set_mark', { item_key: '/zc1', new_mark: 'hide' });
-    await rpc('set_mark', { item_key: '/zc1', new_mark: null });
-    const stale = await rpc('set_mark', { item_key: '/zc1', new_mark: 'hide', base: hide.body });
+    await rpc('set_mark', { item_key: '/zc1', new_mark: null, click_time: click + 10 });
+    const stale = await rpc('set_mark', { item_key: '/zc1', new_mark: 'hide', click_time: click + 5 });
     const afterStale = await pull(cursor);
     const staleOk = stale.status === 200 && stale.body === null && afterStale.body?.items?.['/zc1']?.m === null;
-    record('a stale mark resend is refused', staleOk, `answer ${JSON.stringify(stale.body)}, mark ${JSON.stringify(afterStale.body?.items?.['/zc1']?.m)}`);
+    record('an older click arriving late is refused', staleOk, `answer ${JSON.stringify(stale.body)}, mark ${JSON.stringify(afterStale.body?.items?.['/zc1']?.m)}`);
 
     record('the database id stays the same', databaseIds.size === 1 && !databaseIds.has(undefined), `${databaseIds.size} different id(s)`);
     return finish();

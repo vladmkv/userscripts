@@ -478,7 +478,7 @@
             received.forEach(([key, entry]) => {
                 knownKeys.add(key);
                 if (entry.m !== undefined) noteMark(key, entry);
-                else if (currentMarks.get(key)?.mt === 0) currentMarks.delete(key);
+                else if ((currentMarks.get(key)?.mt ?? 0) <= (rows[key]?.mt ?? 0)) currentMarks.delete(key);
             });
             emit('serverItems', received.map(([key]) => key));
         }
@@ -780,9 +780,9 @@
             return response.body;
         }
 
-        // Encounters go in batches; marks go one by one. Own marks carry no base because this tab's click is its
-        // newest intent; a closed tab's marks carry the base it stored.
-        async function pushEntries(target, entries, confirm, base) {
+        // Encounters go in batches; marks go one by one with the time of the click, so the server keeps the
+        // later click whatever order sends arrive in (D68).
+        async function pushEntries(target, entries, confirm) {
             const encounters = entries.filter(([, entry]) => entry.m === undefined);
             const marks = entries.filter(([, entry]) => entry.m !== undefined);
             for (let start = 0; start < encounters.length; start += PUSH_CHUNK_SIZE) {
@@ -791,9 +791,7 @@
                 confirm(chunk);
             }
             for (const [key, entry] of marks) {
-                const args = { item_key: key, new_mark: markOf(entry) };
-                if (base !== undefined) args.base = base;
-                await callRpc(target, 'set_mark', args);
+                await callRpc(target, 'set_mark', { item_key: key, new_mark: markOf(entry), click_time: entry.mt || Date.now() });
                 confirm([[key, entry]]);
             }
         }
@@ -959,7 +957,7 @@
             adoptingKeys.add(storeKey);
             const confirmedEntries = [];
             try {
-                await pushEntries(target, entries, confirmed => confirmedEntries.push(...confirmed), base);
+                await pushEntries(target, entries, confirmed => confirmedEntries.push(...confirmed));
                 trace(`send closed queue ${storeKey} ok: ${confirmedEntries.length} confirmed`);
                 recordSendSuccess();
                 store.deleteOutbox(storeKey, last);
