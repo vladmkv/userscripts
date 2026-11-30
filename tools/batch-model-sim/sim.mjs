@@ -2,7 +2,7 @@
 // Not the highlighter code: a small, deterministic model of Tampermonkey storage (per-tab copies updated with
 // a delay), tabs on two PCs, the leader rule, rounds, folds, and a server with the target rules (the earlier
 // seen time wins, the later click time wins). It counts the hard cases and checks the invariants.
-// Run: node tools/batch-model-sim/sim.mjs [--seeds 50] [--minutes 30] [--mutation name]
+// Run: node tools/batch-model-sim/sim.mjs [--seeds 50] [--minutes 30] [--profile normal|stress] [--browsers 2] [--mutation name]
 import { pathToFileURL } from 'node:url';
 
 const SECOND = 1000;
@@ -22,7 +22,8 @@ const T = {
 };
 const STAT_KEYS = ['itemsRecorded', 'clicks', 'rounds', 'failedRounds', 'twoLeaderRounds', 'notLeaderRounds',
     'abortedRounds', 'unchangedEntries', 'batchFolds', 'cacheFolds', 'crashes', 'reloads', 'closedTabs',
-    'lostResponses', 'offlinePeriods', 'requests', 'storageWrites', 'maxBatchKeys', 'maxCacheKeys'];
+    'lostResponses', 'offlinePeriods', 'cutRequests', 'longOutages', 'serverOutages', 'requests', 'storageWrites',
+    'maxBatchKeys', 'maxCacheKeys'];
 
 // Normal pace, and a stress profile that makes rare timing cases common: a busy PC (slow storage delivery and
 // tab list), many slow server answers, frequent tab switches, and clicks on a few items both PCs share.
@@ -172,6 +173,7 @@ export function runSimulation({ seed = 1, minutes = 20, mutation = null, browser
     const single = mutation === 'single-cache-key';
     let active = true;
     let reliable = false;
+    let serverDownUntil = 0;
     let tabSequence = 0;
     let keySequence = 0;
 
@@ -274,24 +276,43 @@ export function runSimulation({ seed = 1, minutes = 20, mutation = null, browser
         }
     }
 
-    // ---- server requests: half the latency to the server, slow, failing and lost answers, offline
+    // ---- server requests: the server applies at half the latency; slow, failing and lost answers; the
+    // browser can go offline (or the server down) while a request is on its way, before or after it applied
     function request(tab, apply, done) {
         const b = tab.b;
         const generation = tab.generation;
         stats.requests++;
-        const answer = (delay, error, read) => clock.at(delay, () => {
-            if (tab.alive && tab.generation === generation) done(error, read?.());
+        const answer = (delay, error) => clock.at(delay, () => {
+            if (tab.alive && tab.generation === generation) done(error);
         });
         if (clock.now < b.offlineUntil) return answer(random.between(5, 50), 'offline');
         const latency = !reliable && random.chance(P.slowChance) ? random.between(2000, 8000) : random.between(80, 600);
         if (!reliable && random.chance(0.04)) return answer(latency, 'server error');
         let result;
-        clock.at(Math.floor(latency / 2), () => { result = apply(); });
+        let failure = null;
+        clock.at(Math.floor(latency / 2), () => {
+            if (clock.now < b.offlineUntil) {
+                failure = 'offline before the server';
+                stats.cutRequests++;
+            } else if (clock.now < serverDownUntil) {
+                failure = 'server down';
+            } else {
+                result = apply();
+            }
+        });
         if (!reliable && random.chance(0.03)) {
             stats.lostResponses++;
             return answer(T.requestTimeout, 'timeout');
         }
-        answer(latency, null, () => result);
+        clock.at(latency, () => {
+            if (!tab.alive || tab.generation !== generation) return;
+            if (failure) return done(failure);
+            if (clock.now < b.offlineUntil) {
+                stats.cutRequests++;
+                return done('offline after the server');
+            }
+            done(null, result);
+        });
     }
 
     function storeRows(tab, { cursor, rows }) {
@@ -545,12 +566,25 @@ export function runSimulation({ seed = 1, minutes = 20, mutation = null, browser
         });
     }
 
+    // Short outages (5-60 s) and, one time in five, long ones (5-30 min) that pile up batch keys and folds.
     function offlineStep(b) {
         clock.at(random.between(3, 8) * MINUTE, () => {
             if (!active) return;
-            b.offlineUntil = clock.now + random.between(5, 60) * SECOND;
+            const long = random.chance(0.2);
+            b.offlineUntil = clock.now + (long ? random.between(5, 30) * MINUTE : random.between(5, 60) * SECOND);
             stats.offlinePeriods++;
+            if (long) stats.longOutages++;
             offlineStep(b);
+        });
+    }
+
+    // The server is down for everyone for 1-15 min now and then.
+    function serverOutageStep() {
+        clock.at(random.between(8, 20) * MINUTE, () => {
+            if (!active) return;
+            serverDownUntil = clock.now + random.between(1, 15) * MINUTE;
+            stats.serverOutages++;
+            serverOutageStep();
         });
     }
 
@@ -562,9 +596,11 @@ export function runSimulation({ seed = 1, minutes = 20, mutation = null, browser
         crashStep(b);
         offlineStep(b);
     }
+    serverOutageStep();
     clock.runUntil(minutes * MINUTE);
     active = false;
     reliable = true;
+    serverDownUntil = 0;
     for (const b of browsers) {
         b.offlineUntil = 0;
         if (!b.alive) restart(b);
@@ -607,16 +643,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const minutes = Number(option('minutes', 30));
     const mutation = option('mutation', null);
     const profile = option('profile', 'normal');
+    const browserCount = Number(option('browsers', 2));
     const totals = Object.fromEntries(STAT_KEYS.map(key => [key, 0]));
     let failing = 0;
     for (let seed = 1; seed <= seeds; seed++) {
-        const { violations, stats } = runSimulation({ seed, minutes, mutation, profile });
+        const { violations, stats } = runSimulation({ seed, minutes, mutation, profile, browserCount });
         for (const key of STAT_KEYS) totals[key] = key.startsWith('max') ? Math.max(totals[key], stats[key]) : totals[key] + stats[key];
         if (violations.length > 0) {
             failing++;
             if (failing <= 3) console.log(`seed ${seed}: ${violations.slice(0, 3).join(' | ')}`);
         }
     }
-    console.log(`${seeds} seeds x ${minutes} min, ${profile}${mutation ? `, mutation ${mutation}` : ''}: ${failing} with violations`);
+    console.log(`${seeds} seeds x ${minutes} min, ${profile}, ${browserCount} browsers${mutation ? `, mutation ${mutation}` : ''}: ${failing} with violations`);
     for (const key of STAT_KEYS) console.log(`  ${key}: ${totals[key]}`);
 }

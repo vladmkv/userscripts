@@ -1408,6 +1408,14 @@ token, and network-error cases.
     already had; stress 10,622 / 10,058 requests and 231,035 / 143,813 entries; aborted rounds leave their batch
     keys for the next leader to send again. Decided 2026-12-01 (user): drop the focus check for now (the model
     defaults to `focusCheck: false`; the option stays for comparison runs).
+    Gaps closed 2026-12-01 (user): a request can be cut by going offline on its way (before the server: not
+    applied; after: applied, answer lost); long outages (one in five offline periods lasts 5-30 min); server
+    outages for everyone (1-15 min); 3 browsers (CLI `--browsers 3`). Test runs: 20 normal + 10 stress with 2
+    browsers, 5 normal + 5 stress with 3 browsers, 15 min each: 0 violations. 20 normal seeds: 654 failed
+    rounds, 114 two-leader rounds, 8 cut requests, 19 long outages, 13 server outages, at most 58 batch keys
+    alive (during long outages; fold on failure keeps it there). 10 stress seeds with 3 browsers: 1,587 failed
+    rounds, 1,381 two-leader rounds, 60 cut requests, at most 69 batch keys. Not modelled: one tab offline while
+    another tab of the same browser is online (same network).
 29. [TODO] **low** Client counters and a way to analyze them (user, 2026-11-29): new ids met, re-encounters,
     entries sent and confirmed, per page and per day. Idea: an item's age measured as the number of new items
     met since it was last met, instead of days. Needed before any "forget old items" feature.

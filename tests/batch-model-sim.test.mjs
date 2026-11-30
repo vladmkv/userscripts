@@ -8,18 +8,20 @@ import { runSimulation } from '../tools/batch-model-sim/sim.mjs';
 const MINUTES = 15;
 const runs = [
     ...Array.from({ length: 20 }, (_, index) => ({ seed: index + 1, profile: 'normal' })),
-    ...Array.from({ length: 10 }, (_, index) => ({ seed: index + 1, profile: 'stress' }))
+    ...Array.from({ length: 10 }, (_, index) => ({ seed: index + 1, profile: 'stress' })),
+    ...Array.from({ length: 5 }, (_, index) => ({ seed: index + 101, profile: 'normal', browserCount: 3 })),
+    ...Array.from({ length: 5 }, (_, index) => ({ seed: index + 101, profile: 'stress', browserCount: 3 }))
 ].map(options => ({ ...options, ...runSimulation({ ...options, minutes: MINUTES }) }));
 
 test('design B: no item, seen time or click is lost, and every invariant holds over many seeded runs', () => {
-    for (const run of runs) assert.deepEqual(run.violations.slice(0, 5), [], `${run.profile} seed ${run.seed}`);
+    for (const run of runs) assert.deepEqual(run.violations.slice(0, 5), [], `${run.profile} seed ${run.seed}, ${run.browserCount || 2} browsers`);
 });
 
 test('the runs reach the hard cases the design must survive', () => {
     const total = key => runs.reduce((sum, run) => sum + run.stats[key], 0);
     for (const key of ['itemsRecorded', 'clicks', 'rounds', 'failedRounds', 'twoLeaderRounds', 'notLeaderRounds',
         'unchangedEntries', 'batchFolds', 'cacheFolds', 'crashes', 'reloads', 'closedTabs',
-        'lostResponses', 'offlinePeriods']) {
+        'lostResponses', 'offlinePeriods', 'cutRequests', 'longOutages', 'serverOutages']) {
         assert.ok(total(key) > 0, `${key} never happened`);
     }
 });
