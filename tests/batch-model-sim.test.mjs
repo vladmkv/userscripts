@@ -18,7 +18,7 @@ test('design B: no item, seen time or click is lost, and every invariant holds o
 test('the runs reach the hard cases the design must survive', () => {
     const total = key => runs.reduce((sum, run) => sum + run.stats[key], 0);
     for (const key of ['itemsRecorded', 'clicks', 'rounds', 'failedRounds', 'twoLeaderRounds', 'notLeaderRounds',
-        'abortedRounds', 'unchangedEntries', 'batchFolds', 'cacheFolds', 'crashes', 'reloads', 'closedTabs',
+        'unchangedEntries', 'batchFolds', 'cacheFolds', 'crashes', 'reloads', 'closedTabs',
         'lostResponses', 'offlinePeriods']) {
         assert.ok(total(key) > 0, `${key} never happened`);
     }

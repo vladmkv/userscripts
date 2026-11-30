@@ -160,7 +160,7 @@ function mergeRows(values) {
     return rows;
 }
 
-export function runSimulation({ seed = 1, minutes = 20, mutation = null, browserCount = 2, focusCheck = true, profile = 'normal' } = {}) {
+export function runSimulation({ seed = 1, minutes = 20, mutation = null, browserCount = 2, focusCheck = false, profile = 'normal' } = {}) {
     const P = PROFILES[profile];
     const random = createRandom(seed);
     const clock = createClock();
@@ -338,6 +338,7 @@ export function runSimulation({ seed = 1, minutes = 20, mutation = null, browser
         for (const [key, entry] of Object.entries(items)) {
             if (entry.mt !== undefined) calls.push(() => server.setMark(key, entry.m, entry.mt, entry.s));
         }
+        // focusCheck (dropped 2026-12-01, kept for comparison runs): a round that lost leadership writes nothing.
         const stillLeader = () => !focusCheck || leadsByOwnView(tab);
         const fail = () => {
             stats.failedRounds++;
