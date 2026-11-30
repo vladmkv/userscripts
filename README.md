@@ -47,24 +47,24 @@ during the current visit receive a pale red background and dashed red frame, but
 remain visible until reload. After reload, those saved items are hidden too. Grid
 wrappers are hidden along with cards where supported.
 
-Each tab saves what it sees in its own outbox (`outbox_<tab>`), with the minute it was
-last seen; only that tab writes it, so tabs never overwrite each other. A reload keeps
-the tab's outbox. Items are saved in one batch per scan and read back to confirm every
-item was saved. Items that fail confirmation stay pending and are retried with backoff
-(5 s doubling to 60 s). Items hidden or shown on a page refresh their time once per visit.
-An item not seen for over 7 days is forgotten (180 days once marked `hide`); outboxes
-with nothing left are removed at page load.
+Each scan that finds new items, and each eye click, writes one new batch key
+(`batch_<time>_<random>`) with the minute the item was first seen; a batch key is written
+once and never changed, so tabs never overwrite each other. With sync set up, the leader
+tab (the focused one, or else the one focused last) sends the batch keys every 3 s, writes
+what the server returns as a new cache part (`cache_<cursor>_<random>`), and then deletes the
+batch keys it sent. Every page pulls once at load. The keys `cache` and `outbox_*` of
+version 7.42 are still read; reload all tabs after the update. Nothing is forgotten for
+its age.
 
 Search pages show a lower-left panel with the stored item count, the number of
 items hidden on the current page, any unsaved items, a "Show hidden items" toggle,
 "Back up data", "Restore data" and a button that moves the panel between the
 lower-left and lower-right corners; the chosen side is remembered. The toggle only
 changes the current page and resets on reload. The backup downloads a JSON file
-(version 2: items with their last-seen minute). Merge adds a file's items; Restore
-replaces all stored items after a preview, keeps the previous items in
-`seen_items_previous`, and removes other tabs' outboxes. Version 1 files still import;
+(version 2: items with their first-seen minute). Restore adds a file's items after a
+preview as one new batch key and keeps every stored item. Version 1 files still import;
 their items count as seen at import time. Imported items are hidden after the next reload.
-"Reset local data" deletes this browser's cache, all outboxes and the Restore snapshot after a
+"Reset local data" deletes this browser's cache parts and batch keys after a
 confirmation, keeps the sign-in settings, and loads the items from the server again when sync
 is set up. It refuses while other tabs are open: close all other tabs and windows of the sites
 first. To change the database of a browser, reset its local data first; a browser whose data
@@ -93,15 +93,13 @@ minute. While unseen search cards remain, the tab title alternates red/blue circ
 markers with their count. Detail recommendations do not start these search-only
 reload/title features.
 
-On first load, the earlier registry `buyee_item_registry` is copied once into
-`outbox_migrated` (every item counts as seen at that moment, so items not seen again
-are forgotten about a week later); the old key is kept unchanged for a downgrade, and
-items seen after the upgrade are not in it. For Buyee origins marked as migrated, the
+On first load, the earlier registry `buyee_item_registry` is copied once into a batch
+key (every item counts as seen at that moment); the old key is kept unchanged for a
+downgrade, and items seen after the upgrade are not in it. For Buyee origins marked as migrated, the
 obsolete `buyee_item_registry` localStorage copy is removed once; without a migration
 marker, legacy localStorage is left untouched. Item keys are `/<id>`: the marketplace
 part before the slash stays empty for now, so unrelated marketplaces with colliding IDs
-cannot be distinguished. IDs longer than 100 characters are not stored. One tab's
-outbox keeps at most 60,000 items.
+cannot be distinguished. IDs longer than 100 characters are not stored.
 
 Current Neokyo searches: Yahoo Auction, Mercari, Yahoo Flea Market. Selectors depend
 on site markup and may need maintenance. Matching a userscript URL alone does not

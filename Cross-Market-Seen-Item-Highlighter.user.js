@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.42
+// @version      7.43
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -21,7 +21,6 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_listValues
-// @grant        GM_addValueChangeListener
 // @grant        GM_getTab
 // @grant        GM_saveTab
 // @grant        GM_getTabs
@@ -44,18 +43,21 @@
     const LEGACY_CLEANUP_ORIGINS_KEY = 'buyee_item_registry_legacy_cleanup_origins';
     const PANEL_SIDE_KEY = 'seen_item_panel_side';
     const EBAY_AUTO_RELOAD_KEY = 'seen_item_ebay_auto_reload';
-    const SNAPSHOT_KEY = 'seen_items_previous';
-    // Items are kept in the server cache plus one outbox per tab; only the owning tab writes its outbox.
+    // Restore snapshot of 7.42; only deleted by Reset local data.
+    const LEGACY_SNAPSHOT_KEY = 'seen_items_previous';
+    // Items are kept in write-once batch keys until sent and in cache parts once pulled (D67). The 7.42 keys
+    // "cache" and "outbox_*" are read as a cache part and as batch keys.
+    const BATCH_PREFIX = 'batch_';
+    const CACHE_PREFIX = 'cache_';
     const CACHE_KEY = 'cache';
     const OUTBOX_PREFIX = 'outbox_';
-    const MIGRATED_OUTBOX_KEY = 'outbox_migrated';
     const STORAGE_MIGRATED_KEY = 'seen_storage_migrated_at';
     const MINUTE_MS = 60000;
     const FIRST_VALID_MINUTE = 26297280; // 2020-01-01 UTC
     const CLOCK_TOLERANCE_MINUTES = 10;
     const MARKET_PATTERN = /^[a-z0-9]{0,20}$/;
     const MARK_PATTERN = /^[a-z]{1,20}$/;
-    // Mark value of an item whose mark was removed; it must outrank older marks in other outboxes.
+    // Mark value of an item whose mark was removed; it must outrank older marks in other keys.
     const MARK_NONE = 'none';
     const HIDE_MARK_WARNING_COUNT = 20000;
     const BACKUP_FORMAT = 'cross-market-seen-items-backup';
@@ -78,8 +80,9 @@
     const SYNC_SESSION_KEY = 'sync_session';
     const SYNC_LAST_OK_KEY = 'sync_last_ok_at';
     const SYNC_LAST_ERROR_KEY = 'sync_last_error';
-    const SEND_DELAY_MS = 3000;
-    const SEND_MAX_DELAY_MS = 15000;
+    const SYNC_TICK_MS = 3000;
+    const LOCAL_FOLD_KEYS = 50;
+    const CACHE_FOLD_PARTS = 8;
     // Random, so tabs that failed together do not all retry at the same moment.
     const SEND_RETRY_MIN_MS = 10000;
     const SEND_RETRY_MAX_MS = 20000;
@@ -88,10 +91,6 @@
     const REQUEST_TIMEOUT_MS = 30000;
     const SESSION_MARGIN_SECONDS = 60;
     const PUSH_CHUNK_SIZE = 5000;
-    const ORPHAN_MIN_AGE_MS = 30000;
-    const ORPHAN_CHECK_MS = 60000;
-    const SEND_REQUEST_KEY = 'send_request';
-    const UNSENT_COUNT_MAX_AGE_MS = 5000;
     const SYNC_EMAIL_KEY = 'sync_email';
     const SYNC_PAUSED_KEY = 'sync_paused';
     const DATABASE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -215,11 +214,15 @@
         return entry?.m && entry.m !== MARK_NONE ? entry.m : null;
     }
 
-    // The later seen time wins; of two marks, the later click wins.
+    // The earlier (first) seen time wins; of two marks, the later click wins (D68).
     function mergeEntry(items, key, entry) {
         const current = items[key];
-        const merged = { ...current, s: Math.max(current?.s ?? 0, entry.s) };
-        if (entry.m !== undefined && (current?.m === undefined || (entry.mt ?? 0) >= (current.mt ?? 0))) {
+        if (!current) {
+            items[key] = { ...entry };
+            return;
+        }
+        const merged = { ...current, s: Math.min(current.s, entry.s) };
+        if (entry.m !== undefined && (current.m === undefined || (entry.mt ?? 0) > (current.mt ?? 0))) {
             merged.m = entry.m;
             if (entry.mt === undefined) delete merged.mt;
             else merged.mt = entry.mt;
@@ -227,7 +230,7 @@
         items[key] = merged;
     }
 
-    // Valid items of one stored cache or outbox value. Nothing is dropped for its age (D57).
+    // Valid items of one stored batch key or cache part. Nothing is dropped for its age (D57).
     function readItems(value, now) {
         const items = {};
         if (!isPlainObject(value?.items)) return items;
@@ -238,7 +241,7 @@
     }
 
     function plural(count, word) {
-        return `${count} ${count === 1 ? word : word.endsWith('y') ? `${word.slice(0, -1)}ies` : `${word}s`}`;
+        return `${count} ${count === 1 ? word : /[^aeiou]y$/.test(word) ? `${word.slice(0, -1)}ies` : `${word}s`}`;
     }
 
     // Verbose log, off by default. Each tab keeps its own newest lines under debug_log_<tab>, so tabs never
@@ -274,79 +277,198 @@
         return trace;
     }
 
-    // Item storage: the server cache plus one outbox per tab, kept in Tampermonkey storage. It knows nothing
-    // about pages or the server; gm holds the Tampermonkey storage and tab functions it needs.
+    // Item storage (D67): write-once batch keys hold items not sent yet, cache parts hold what the server sent.
+    // Any tab writes new batch keys; only the leader writes cache parts and deletes keys. It knows nothing about
+    // pages or the server; gm holds the Tampermonkey storage and tab functions it needs.
     function createStore(gm, trace = () => {}) {
         const knownKeys = new Set();
-        // Latest known mark per item: { m, mt }; mt 0 means the mark came from the cache or the server.
+        // Latest known mark per item: { m, mt }; mt 0 for a mark without a click time (7.42 cache).
         const currentMarks = new Map();
-        // Changes not yet written to this tab's outbox.
+        // Items of this tab not written to a batch key yet.
         const pendingWrites = new Map();
-        const subscribedKeys = new Set();
-        const listeners = { ready: [], ownChange: [], serverItems: [] };
-        let ownOutboxKey = null;
-        let ownItems = {};
-        let writeRetryAt = 0;
-        let writeRetryDelay = 5000;
+        // Batch keys and cache parts never change, so each storage key is read once.
+        const readKeys = new Set();
+        const batchItemKeys = new Map();
+        const partInfos = new Map();
+        // Rows pulled by a tab that is not the leader stay in memory (I1).
+        const memoryItems = {};
+        const listeners = { ready: [], serverItems: [] };
+        let tabObject = null;
+        let keySequence = 0;
+        let lastClickTime = 0;
         let lastWriteError = '';
-        let unsentCount = 0;
-        let ownUnsentCount = 0;
-        let unsentCountAt = 0;
 
         const emit = (name, ...args) => listeners[name].forEach(listener => listener(...args));
-        const isOutboxKey = key => key.startsWith(OUTBOX_PREFIX);
-        const isItemStoreKey = key => key === CACHE_KEY || isOutboxKey(key);
-        const invalidateUnsentCount = () => { unsentCountAt = 0; };
+        const isBatchKey = key => key.startsWith(BATCH_PREFIX) || key.startsWith(OUTBOX_PREFIX);
+        const isCacheKey = key => key === CACHE_KEY || key.startsWith(CACHE_PREFIX);
+        const isItemStoreKey = key => isBatchKey(key) || isCacheKey(key);
+        const itemStoreKeys = () => gm.listValues().filter(isItemStoreKey);
+        const batchKeys = () => gm.listValues().filter(isBatchKey);
+        const cacheKeys = () => gm.listValues().filter(isCacheKey);
+        const randomText = () => Math.random().toString(36).slice(2, 8);
 
-        // At page load, empty outboxes (usually from closed tabs whose entries were sent) are removed.
-        function readAllItems(deleteEmptyOutboxes = false) {
+        // The random part separates tabs, the sequence the keys of one tab.
+        function newKey(prefix) {
+            const existing = new Set(gm.listValues());
+            let key;
+            do {
+                keySequence++;
+                key = `${prefix}${randomText()}${keySequence.toString(36)}`;
+            } while (existing.has(key));
+            return key;
+        }
+
+        function noteMark(key, entry) {
+            if (entry.m === undefined) return;
+            const current = currentMarks.get(key);
+            if (!current || (entry.mt ?? 0) > current.mt) currentMarks.set(key, { m: entry.m, mt: entry.mt ?? 0 });
+        }
+
+        function noteItems(items) {
+            Object.entries(items).forEach(([key, entry]) => {
+                knownKeys.add(key);
+                noteMark(key, entry);
+            });
+        }
+
+        function noteStoreKey(storeKey, value, items) {
+            readKeys.add(storeKey);
+            if (isBatchKey(storeKey)) batchItemKeys.set(storeKey, Object.keys(items));
+            if (isCacheKey(storeKey)) {
+                const cursor = Number.isInteger(value?.cursor) && value.cursor >= 0 ? value.cursor : 0;
+                const database = typeof value?.database === 'string' && value.database ? value.database : null;
+                partInfos.set(storeKey, { cursor, database, inUse: cursor > 0 || Object.keys(items).length > 0 });
+            }
+            noteItems(items);
+        }
+
+        function readKey(storeKey) {
+            const value = gm.getValue(storeKey, null);
+            noteStoreKey(storeKey, value, readItems(value, nowMinute()));
+        }
+
+        // Reads only the keys this tab has not read yet; deleted keys are forgotten.
+        function refresh() {
+            const present = new Set(itemStoreKeys());
+            [...readKeys].filter(key => !present.has(key)).forEach(key => {
+                readKeys.delete(key);
+                batchItemKeys.delete(key);
+                partInfos.delete(key);
+            });
+            present.forEach(key => { if (!readKeys.has(key)) readKey(key); });
+        }
+
+        function mergedItems(storeKeys) {
             const now = nowMinute();
             const items = {};
-            gm.listValues().filter(isItemStoreKey).forEach(storeKey => {
-                const stored = readItems(gm.getValue(storeKey, null), now);
-                if (deleteEmptyOutboxes && isOutboxKey(storeKey) && Object.keys(stored).length === 0) {
-                    gm.deleteValue(storeKey);
-                    trace(`deleted empty ${storeKey} at load`);
-                    return;
-                }
-                Object.entries(stored).forEach(([key, entry]) => mergeEntry(items, key, entry));
+            storeKeys.forEach(storeKey => {
+                Object.entries(readItems(gm.getValue(storeKey, null), now)).forEach(([key, entry]) => mergeEntry(items, key, entry));
             });
             return items;
         }
 
-        // GM_setValue returns nothing, so success is confirmed by reading every entry back.
-        function writeOutbox(storeKey, items, extra = {}) {
-            gm.setValue(storeKey, { last: Date.now(), ...extra, items });
-            const saved = gm.getValue(storeKey, null)?.items;
-            const keys = Object.keys(items);
-            if (!isPlainObject(saved) || Object.keys(saved).length !== keys.length
-                || keys.some(key => saved[key]?.s !== items[key].s || saved[key]?.m !== items[key].m || saved[key]?.mt !== items[key].mt)) {
-                throw new Error(`${storeKey} did not read back as written`);
+        function writeKey(storeKey, value) {
+            gm.setValue(storeKey, value);
+            noteStoreKey(storeKey, value, value.items);
+        }
+
+        // A batch key is written once and never changed (I2).
+        function writeBatch(items, reason) {
+            const storeKey = newKey(`${BATCH_PREFIX}${Date.now()}_`);
+            writeKey(storeKey, { items });
+            trace(`${reason}: wrote ${storeKey} with ${plural(Object.keys(items).length, 'entry')}`);
+            return storeKey;
+        }
+
+        function deleteKeys(storeKeys) {
+            storeKeys.forEach(storeKey => {
+                gm.deleteValue(storeKey);
+                readKeys.delete(storeKey);
+                batchItemKeys.delete(storeKey);
+                partInfos.delete(storeKey);
+            });
+            if (storeKeys.length > 0) trace(`deleted ${storeKeys.join(', ')}`);
+        }
+
+        // The union is written before the keys it holds are deleted, so every item stays in storage (I4).
+        function foldBatches(storeKeys, items = mergedItems(storeKeys)) {
+            if (Object.keys(items).length > 0) writeBatch(items, `fold of ${plural(storeKeys.length, 'batch key')}`);
+            deleteKeys(storeKeys);
+        }
+
+        // Items found by one scan, or one click, go to one new batch key; a failed write keeps them for the next scan.
+        function flush(reason = 'scan') {
+            if (pendingWrites.size === 0) return;
+            const items = Object.fromEntries(pendingWrites);
+            try {
+                writeBatch(items, reason);
+                pendingWrites.clear();
+                lastWriteError = '';
+            } catch (error) {
+                const errorKey = `${error?.name || 'Error'}: ${error?.message || error}`;
+                trace(`${reason}: writing ${plural(pendingWrites.size, 'entry')} failed (${errorKey}); kept for the next scan`);
+                if (errorKey !== lastWriteError) {
+                    console.error(`[Cross-Market Seen Item Highlighter] Saving ${pendingWrites.size} seen items failed; will retry at the next scan.`, error);
+                    lastWriteError = errorKey;
+                }
             }
         }
 
+        function partInfo(storeKey) {
+            if (!partInfos.has(storeKey)) readKey(storeKey);
+            return partInfos.get(storeKey);
+        }
+
+        // The cache is complete up to the highest cursor of its parts.
         function cacheCursor() {
-            const cursor = gm.getValue(CACHE_KEY, null)?.cursor;
-            return Number.isInteger(cursor) && cursor >= 0 ? cursor : 0;
+            return Math.max(0, ...cacheKeys().map(key => partInfo(key).cursor));
         }
 
-        // The id of the server database the cache was pulled from; null for a cache without one.
-        function cacheDatabase() {
-            const database = gm.getValue(CACHE_KEY, null)?.database;
-            return typeof database === 'string' && database ? database : null;
+        // True when a cache part holds anything from a server other than database.
+        function databaseMismatch(database) {
+            return cacheKeys().some(key => {
+                const info = partInfo(key);
+                return info.inUse && info.database !== database;
+            });
         }
 
-        // True when the cache holds anything from a server: a cursor, or items pulled or confirmed.
-        function cacheInUse() {
-            const stored = gm.getValue(CACHE_KEY, null);
-            return cacheCursor() > 0 || (isPlainObject(stored?.items) && Object.keys(stored.items).length > 0);
+        // A server row with a click time but no mark is a removed mark; "none" keeps it above older marks.
+        function serverEntry(row, now) {
+            const entry = normalizeEntry(row, now);
+            if (entry.m === undefined && row?.m === null && Number.isInteger(row?.mt) && row.mt > 0) {
+                entry.m = MARK_NONE;
+                entry.mt = row.mt;
+            }
+            return entry;
         }
 
-        // The base is the server change number this tab knew when its outbox started; a resend by another
-        // tab sends it so the server can drop marks that were changed after it.
-        function writeOwnOutbox(items) {
-            const stored = gm.getValue(ownOutboxKey, null);
-            writeOutbox(ownOutboxKey, items, { base: Number.isInteger(stored?.base) ? stored.base : cacheCursor() });
+        // The leader writes the rows as one new cache part; other tabs keep them in memory.
+        function applyServerRows(rows, cursor, database, persist) {
+            const now = nowMinute();
+            const received = {};
+            Object.entries(rows).forEach(([key, row]) => { if (isValidKey(key)) received[key] = serverEntry(row, now); });
+            const count = Object.keys(received).length;
+            if (!persist) {
+                Object.entries(received).forEach(([key, entry]) => mergeEntry(memoryItems, key, entry));
+                noteItems(received);
+                trace(`pull: ${plural(count, 'row')} kept in memory, cursor ${cursor}`);
+            } else if (count > 0 || cursor > cacheCursor()) {
+                const storeKey = newKey(`${CACHE_PREFIX}${String(cursor).padStart(9, '0')}_`);
+                writeKey(storeKey, { cursor, database, items: received });
+                trace(`pull: wrote ${storeKey} with ${plural(count, 'row')}`);
+            }
+            emit('serverItems', Object.keys(received));
+        }
+
+        function foldCacheParts(database) {
+            const keys = cacheKeys();
+            if (keys.length <= CACHE_FOLD_PARTS) return;
+            const cursor = Math.max(0, ...keys.map(key => partInfo(key).cursor));
+            const items = mergedItems(keys);
+            const storeKey = newKey(`${CACHE_PREFIX}${String(cursor).padStart(9, '0')}_`);
+            writeKey(storeKey, { cursor, database, items });
+            trace(`cache fold: wrote ${storeKey} with ${plural(Object.keys(items).length, 'item')} from ${plural(keys.length, 'part')}`);
+            deleteKeys(keys);
         }
 
         // One-time copy of the pre-sync registry; every item counts as seen at migration time.
@@ -357,7 +479,7 @@
             const now = nowMinute();
             const items = Object.fromEntries(Object.keys(clean).map(id => [itemKey(id), { s: now }]));
             try {
-                if (Object.keys(items).length > 0) writeOutbox(MIGRATED_OUTBOX_KEY, items);
+                if (Object.keys(items).length > 0) writeBatch(items, 'migration');
                 gm.setValue(STORAGE_MIGRATED_KEY, Date.now());
                 console.info(`[Cross-Market Seen Item Highlighter] Moved ${Object.keys(items).length} stored items to the new format (${fixed.length} legacy IDs fixed, ${invalid.length} invalid entries skipped); ${REGISTRY_KEY} is kept unchanged.`);
             } catch (error) {
@@ -365,304 +487,102 @@
             }
         }
 
-        function noteMark(key, entry) {
-            if (entry.m === undefined) return;
-            const current = currentMarks.get(key);
-            if (!current || (entry.mt ?? 0) >= current.mt) currentMarks.set(key, { m: entry.m, mt: entry.mt ?? 0 });
-        }
-
-        function addKnownKeys(value) {
-            Object.entries(readItems(value, nowMinute())).forEach(([key, entry]) => {
-                knownKeys.add(key);
-                noteMark(key, entry);
-            });
-        }
-
-        // Keys other tabs add or change after load count as stored; a remote change to this tab's own
-        // outbox can only be a restore in another tab, which replaces what this tab holds.
-        function subscribe(storeKey, readNow) {
-            if (subscribedKeys.has(storeKey)) return;
-            subscribedKeys.add(storeKey);
-            if (readNow) addKnownKeys(gm.getValue(storeKey, null));
-            gm.addValueChangeListener(storeKey, (changedKey, oldValue, newValue, remote) => {
-                if (!remote) return;
-                invalidateUnsentCount();
-                if (changedKey === ownOutboxKey) {
-                    ownItems = readItems(newValue, nowMinute());
-                    trace(`own queue replaced by another tab, now ${plural(Object.keys(ownItems).length, 'entry')}`);
-                } else {
-                    addKnownKeys(newValue);
-                }
-            });
-        }
-
-        // Only this tab writes its outbox, so nothing from other tabs needs merging.
-        function flush() {
-            if (pendingWrites.size === 0 || !ownOutboxKey || Date.now() < writeRetryAt) return;
-            const entries = [...pendingWrites];
-            const items = { ...ownItems };
-            entries.forEach(([key, entry]) => mergeEntry(items, key, entry));
-            try {
-                writeOwnOutbox(items);
-                ownItems = items;
-                entries.forEach(([key, entry]) => { if (pendingWrites.get(key) === entry) pendingWrites.delete(key); });
-                writeRetryAt = 0;
-                writeRetryDelay = 5000;
-                lastWriteError = '';
-                invalidateUnsentCount();
-                trace(`queue: wrote ${plural(entries.length, 'change')}, now ${plural(Object.keys(items).length, 'entry')}`);
-                emit('ownChange');
-            } catch (error) {
-                writeRetryAt = Date.now() + writeRetryDelay;
-                writeRetryDelay = Math.min(writeRetryDelay * 2, 60000);
-                const errorKey = `${error?.name || 'Error'}: ${error?.message || error}`;
-                trace(`queue: writing ${plural(entries.length, 'change')} failed (${errorKey}), retry in ${writeRetryAt - Date.now()} ms`);
-                if (errorKey !== lastWriteError) {
-                    console.error(`[Cross-Market Seen Item Highlighter] Saving ${entries.length} seen items failed; will retry.`, error);
-                    lastWriteError = errorKey;
-                }
-            }
-        }
-
-        // The tab object survives reloads, so a reloaded tab keeps its outbox.
-        function start() {
+        // The tab object holds the log id and the time this tab last got focus, which the leader rule reads.
+        function start(focused) {
             gm.getTab(tab => {
-                if (!tab.seenOutboxId) {
-                    tab.seenOutboxId = Math.random().toString(36).slice(2, 10);
-                    gm.saveTab(tab);
-                }
-                ownOutboxKey = OUTBOX_PREFIX + tab.seenOutboxId;
-                ownItems = readItems(gm.getValue(ownOutboxKey, null), nowMinute());
-                trace(`own queue ${ownOutboxKey}: ${plural(Object.keys(ownItems).length, 'entry')} at load`);
-                subscribe(ownOutboxKey, false);
-                flush();
+                tabObject = isPlainObject(tab) ? tab : {};
+                if (!tabObject.seenTabId) tabObject.seenTabId = `${randomText()}${Date.now().toString(36).slice(-4)}`;
+                if (focused) tabObject.focusedAt = Date.now();
+                gm.saveTab(tabObject);
                 emit('ready');
             });
         }
 
-        // Entries changed since they were sent stay for the next send.
-        function removeConfirmed(confirmed) {
-            const items = { ...ownItems };
-            let removed = 0;
-            confirmed.forEach(([key, sent]) => {
-                const current = items[key];
-                if (current && current.s === sent.s && current.m === sent.m && current.mt === sent.mt) {
-                    delete items[key];
-                    removed++;
-                }
-            });
-            const changed = confirmed.length - removed;
-            if (removed === 0) {
-                if (changed > 0) trace(`queue: kept ${plural(changed, 'entry')} changed while being sent`);
-                return;
-            }
-            invalidateUnsentCount();
-            try {
-                if (Object.keys(items).length === 0) gm.deleteValue(ownOutboxKey);
-                else writeOwnOutbox(items);
-                ownItems = items;
-                trace(`queue: removed ${removed} confirmed${changed > 0 ? `, kept ${changed} changed while being sent` : ''}, now ${plural(Object.keys(items).length, 'entry')}`);
-            } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Removing sent items from the outbox failed; they will be sent again.', error);
-            }
-        }
-
-        // Server rows replace cache entries; the cursor is the last change number the cache is complete up to.
-        function applyServerRows(rows, cursor, database) {
-            const now = nowMinute();
-            const items = readItems(gm.getValue(CACHE_KEY, null), now);
-            const received = Object.entries(rows).filter(([key]) => isValidKey(key)).map(([key, row]) => [key, normalizeEntry(row, now)]);
-            received.forEach(([key, entry]) => { items[key] = entry; });
-            writeOutbox(CACHE_KEY, items, { cursor, database });
-            trace(`cache: ${plural(received.length, 'row')} from the server, cursor ${cursor}, now ${plural(Object.keys(items).length, 'item')}`);
-            received.forEach(([key, entry]) => {
-                knownKeys.add(key);
-                if (entry.m !== undefined) noteMark(key, entry);
-                else if ((currentMarks.get(key)?.mt ?? 0) <= (rows[key]?.mt ?? 0)) currentMarks.delete(key);
-            });
-            emit('serverItems', received.map(([key]) => key));
-        }
-
-        // Entries the server confirmed are server data now; the cursor stays, so a later pull still returns them.
-        function mergeConfirmed(confirmed) {
-            const items = readItems(gm.getValue(CACHE_KEY, null), nowMinute());
-            confirmed.forEach(([key, entry]) => {
-                const current = items[key];
-                const merged = { s: Math.max(current?.s ?? 0, entry.s) };
-                const mark = entry.m !== undefined ? markOf(entry) : current?.m;
-                if (mark) merged.m = mark;
-                items[key] = merged;
-            });
-            writeOutbox(CACHE_KEY, items, { cursor: cacheCursor(), database: cacheDatabase() ?? undefined });
-            trace(`cache: merged ${confirmed.length} confirmed, now ${plural(Object.keys(items).length, 'item')}`);
-        }
-
-        // Replaces this tab's outbox. Result: 'ok', 'not-ready', 'restored-previous' (saving failed, the old
-        // outbox is back) or 'failed' (putting the old outbox back failed as well).
-        function commitOwnItems(items) {
-            if (!ownOutboxKey) return 'not-ready';
-            const previous = ownItems;
-            try {
-                writeOwnOutbox(items);
-                ownItems = items;
-                pendingWrites.clear();
-                Object.keys(items).forEach(key => knownKeys.add(key));
-                invalidateUnsentCount();
-                emit('ownChange');
-                return 'ok';
-            } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Saving failed; putting previous data back.', error);
-            }
-            try {
-                writeOwnOutbox(previous);
-                return 'restored-previous';
-            } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Putting previous data back failed.', error);
-                return 'failed';
-            }
-        }
-
-        function keepSnapshot(items) {
-            try {
-                writeOutbox(SNAPSHOT_KEY, items);
-                return true;
-            } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Could not keep a snapshot; stored data was not touched.', error);
-                return false;
-            }
-        }
-
-        // After a restore only this tab's outbox remains; the cache and other outboxes are removed.
-        function removeOtherStores() {
-            gm.listValues().filter(key => isItemStoreKey(key) && key !== ownOutboxKey).forEach(key => gm.deleteValue(key));
-            knownKeys.clear();
-            Object.keys(ownItems).forEach(key => knownKeys.add(key));
-            invalidateUnsentCount();
-        }
-
         migrateLegacyRegistry();
-        const loadedItems = readAllItems(true);
-        Object.entries(loadedItems).forEach(([key, entry]) => {
-            knownKeys.add(key);
-            noteMark(key, entry);
-        });
-        gm.listValues().filter(isItemStoreKey).forEach(key => subscribe(key, false));
+        refresh();
+        const loadedKeys = [...knownKeys];
 
         return {
             start,
             on: (name, listener) => listeners[name].push(listener),
-            loadedKeys: () => Object.keys(loadedItems),
+            isReady: () => tabObject !== null,
+            tabId: () => tabObject?.seenTabId ?? null,
+            focusedAt: () => (Number.isFinite(tabObject?.focusedAt) ? tabObject.focusedAt : 0),
+            noteFocus() {
+                if (!tabObject) return;
+                tabObject.focusedAt = Date.now();
+                gm.saveTab(tabObject);
+            },
+            loadedKeys: () => loadedKeys,
             size: () => knownKeys.size,
             has: key => knownKeys.has(key),
             isHideMarked: key => currentMarks.get(key)?.m === 'hide',
             hideMarkCount: () => [...currentMarks.values()].filter(mark => mark.m === 'hide').length,
-            // Picks up keys that other tabs created after this page loaded.
-            refresh: () => gm.listValues().filter(isItemStoreKey).forEach(key => subscribe(key, true)),
+            // Picks up keys that other tabs wrote after this page loaded.
+            refresh,
             recordEncounter(key) {
                 knownKeys.add(key);
-                pendingWrites.set(key, { s: nowMinute() });
+                if (!pendingWrites.has(key)) pendingWrites.set(key, { s: nowMinute() });
             },
-            // A click replaces any unsaved state of the item, so only the last of several clicks is stored.
+            // A click replaces any unsaved state of the item; its time is above the mark it changes, so it wins.
             recordMark(key, mark) {
                 knownKeys.add(key);
-                const entry = { s: nowMinute(), m: mark, mt: Date.now() };
+                lastClickTime = Math.max(Date.now(), lastClickTime + 1, (currentMarks.get(key)?.mt ?? 0) + 1);
+                const entry = { s: nowMinute(), m: mark, mt: lastClickTime };
                 pendingWrites.set(key, entry);
                 noteMark(key, entry);
             },
             flush,
             pendingCount: () => pendingWrites.size,
-            isReady: () => ownOutboxKey !== null,
-            hasUnsent: () => pendingWrites.size > 0 || Object.keys(ownItems).length > 0,
-            ownEntries: () => Object.entries(ownItems),
-            removeConfirmed,
-            otherOutboxes: () => gm.listValues().filter(key => isOutboxKey(key) && key !== ownOutboxKey)
-                .map(key => ({ key, id: key.slice(OUTBOX_PREFIX.length), last: gm.getValue(key, null)?.last ?? 0 })),
-            readOutbox(key) {
-                const stored = gm.getValue(key, null);
-                return {
-                    entries: Object.entries(readItems(stored, nowMinute())),
-                    base: Number.isInteger(stored?.base) ? stored.base : undefined,
-                    last: stored?.last
-                };
-            },
-            // With last given, the outbox is deleted only if nobody wrote it since it was read.
-            deleteOutbox(key, last) {
-                if (last !== undefined && gm.getValue(key, null)?.last !== last) {
-                    trace(`kept ${key}: written again while it was being sent`);
-                    return;
-                }
-                gm.deleteValue(key);
-                invalidateUnsentCount();
-                trace(`deleted ${key}`);
-            },
-            // Entries in every outbox of this browser, recomputed at most every few seconds (or now with fresh).
-            countUnsent(fresh = false) {
-                if (fresh) invalidateUnsentCount();
-                if (Date.now() - unsentCountAt > UNSENT_COUNT_MAX_AGE_MS) {
-                    const now = nowMinute();
-                    const counts = gm.listValues().filter(isOutboxKey)
-                        .map(key => [key, Object.keys(readItems(gm.getValue(key, null), now)).length]);
-                    const total = counts.reduce((sum, [, count]) => sum + count, 0);
-                    if (total !== unsentCount || unsentCountAt === 0) {
-                        trace(`unsent count ${total} (${counts.map(([key, count]) => `${key}${key === ownOutboxKey ? ' this tab' : ''}: ${count}`).join(', ') || 'no queues'})`);
-                    }
-                    unsentCount = total;
-                    ownUnsentCount = counts.find(([key]) => key === ownOutboxKey)?.[1] ?? 0;
-                    unsentCountAt = Date.now();
-                }
-                return unsentCount;
-            },
-            // Entries in this tab's own outbox, from the same scan as countUnsent.
-            countOwnUnsent() {
-                this.countUnsent();
-                return ownUnsentCount;
-            },
-            tabId: () => (ownOutboxKey ? ownOutboxKey.slice(OUTBOX_PREFIX.length) : null),
+            batchKeys,
+            hasBatchKeys: () => batchKeys().length > 0,
+            readBatches: mergedItems,
+            writeBatch,
+            foldBatches,
+            deleteKeys,
             cacheCursor,
-            cacheDatabase,
-            cacheInUse,
+            databaseMismatch,
             applyServerRows,
-            mergeConfirmed,
+            foldCacheParts,
+            // Entries in the batch keys of this browser; each new key is read once.
+            unsentCount() {
+                refresh();
+                const keys = new Set();
+                batchItemKeys.forEach(itemKeys => itemKeys.forEach(key => keys.add(key)));
+                return keys.size;
+            },
             allItems() {
-                const items = readAllItems();
+                const items = mergedItems(itemStoreKeys());
+                Object.entries(memoryItems).forEach(([key, entry]) => mergeEntry(items, key, entry));
                 pendingWrites.forEach((entry, key) => mergeEntry(items, key, entry));
                 return items;
             },
-            ownItemsWithPending() {
-                const items = { ...ownItems };
-                pendingWrites.forEach((entry, key) => mergeEntry(items, key, entry));
-                return items;
-            },
-            commitOwnItems,
-            keepSnapshot,
-            removeOtherStores,
-            // Deletes the cache, every queue (this tab's too) and the Restore snapshot. The caller makes sure no
-            // other tab is open: they would write their queues again.
+            // Deletes every cache part and batch key (7.42 keys too). The caller makes sure no other tab is open:
+            // a leader there would write its cache part again.
             resetLocalData() {
-                gm.listValues().filter(isItemStoreKey).forEach(key => gm.deleteValue(key));
-                gm.deleteValue(SNAPSHOT_KEY);
-                ownItems = {};
+                deleteKeys(itemStoreKeys());
+                gm.deleteValue(LEGACY_SNAPSHOT_KEY);
                 pendingWrites.clear();
                 knownKeys.clear();
                 currentMarks.clear();
-                writeRetryAt = 0;
-                invalidateUnsentCount();
+                Object.keys(memoryItems).forEach(key => delete memoryItems[key]);
                 trace('local data reset');
             },
             // Read-only overview of every stored key, for the panel's Storage view.
             describe() {
                 const now = nowMinute();
-                return gm.listValues().filter(isItemStoreKey).map(key => {
+                return itemStoreKeys().map(key => {
                     const stored = gm.getValue(key, null);
                     const entries = Object.values(readItems(stored, now));
+                    const kind = isCacheKey(key) ? 'cache' : key.startsWith(BATCH_PREFIX) ? 'batch' : 'queue';
+                    const written = kind === 'batch' ? Number(key.split('_')[1]) : stored?.last;
                     return {
                         key,
-                        own: key === ownOutboxKey,
-                        id: isOutboxKey(key) ? key.slice(OUTBOX_PREFIX.length) : null,
+                        kind,
                         items: entries.length,
                         marks: entries.filter(entry => markOf(entry)).length,
-                        last: Number.isFinite(stored?.last) ? stored.last : 0,
-                        cursor: key === CACHE_KEY ? cacheCursor() : undefined
+                        written: Number.isFinite(written) ? written : 0,
+                        cursor: kind === 'cache' ? partInfo(key).cursor : undefined
                     };
                 });
             }
@@ -670,10 +590,11 @@
     }
 
     class SyncError extends Error {
-        constructor(message, retry = true, status = 0) {
+        constructor(message, retry = true, status = 0, pause = false) {
             super(message);
             this.retry = retry;
             this.status = status;
+            this.pause = pause;
         }
     }
 
@@ -681,19 +602,19 @@
         return error instanceof SyncError ? error.message : `Unexpected error: ${error?.message || error}`;
     }
 
-    // Sync client: sends this browser's outboxes to the server and pulls server changes into the store. It uses
-    // only the store interface; gm holds the Tampermonkey request, tab list and settings functions it needs.
-    function createSync(store, gm, trace = () => {}) {
-        let sendTimerHandle = null;
-        let firstUnsentAt = 0;
-        let sendInFlight = false;
-        let sendAgain = false;
+    // Sync client (D67, D68): the leader sends the batch keys, pulls the server changes into a new cache part, and
+    // then deletes exactly the keys it sent. It uses only the store interface; gm holds the Tampermonkey request,
+    // tab list and settings functions; hasFocus tells whether this page is the focused tab.
+    function createSync(store, gm, trace = () => {}, hasFocus = () => false) {
+        let roundInFlight = false;
+        // A round asked for by the user or the browser while another runs; it runs right after (ticks just wait).
+        let queuedRound = null;
+        let leader = false;
+        // Batch keys left by a round that failed without a retry (sign-in, other 4xx): ticks wait for a new key.
+        let stalledKeys = null;
         let lastSyncWarning = '';
         let lastStatusText = '';
         let databaseBytes = 0;
-        let loadPull = Promise.resolve();
-        let pullsInFlight = 0;
-        const adoptingKeys = new Set();
         const changeListeners = [];
         const changed = () => changeListeners.forEach(listener => listener());
 
@@ -754,15 +675,13 @@
             throw new SyncError(`Session refresh failed (HTTP ${response.status})`);
         }
 
-        // A server clock more than 10 minutes away from this one pauses sending until a pull at load is within tolerance again.
+        // A server clock more than 10 minutes away from this one pauses sending until a pull is within tolerance again.
         function checkServerClock(headers) {
             const serverTime = Date.parse(/^date:\s*(.+?)\s*$/im.exec(headers)?.[1] ?? '');
             if (!Number.isFinite(serverTime)) return;
             const offsetMinutes = Math.round((Date.now() - serverTime) / MINUTE_MS);
             if (Math.abs(offsetMinutes) <= CLOCK_TOLERANCE_MINUTES) return;
-            const message = `Clock is off by ${Math.abs(offsetMinutes)} minutes. Sync paused`;
-            gm.setValue(SYNC_PAUSED_KEY, message);
-            throw new SyncError(message, false);
+            throw new SyncError(`Clock is off by ${Math.abs(offsetMinutes)} minutes. Sync paused`, false, 0, true);
         }
 
         async function callRpc(target, name, args) {
@@ -780,233 +699,198 @@
             return response.body;
         }
 
-        // Encounters go in batches; marks go one by one with the time of the click, so the server keeps the
-        // later click whatever order sends arrive in (D68).
-        async function pushEntries(target, entries, confirm) {
-            const encounters = entries.filter(([, entry]) => entry.m === undefined);
-            const marks = entries.filter(([, entry]) => entry.m !== undefined);
-            for (let start = 0; start < encounters.length; start += PUSH_CHUNK_SIZE) {
-                const chunk = encounters.slice(start, start + PUSH_CHUNK_SIZE);
+        // Repeats and late arrivals are intended to be harmless: push_seen keeps the earlier seen time and set_mark
+        // the later click, so two leaders or a batch sent again change nothing (I8).
+        async function pushEntries(target, entries) {
+            for (let start = 0; start < entries.length; start += PUSH_CHUNK_SIZE) {
+                const chunk = entries.slice(start, start + PUSH_CHUNK_SIZE);
                 await callRpc(target, 'push_seen', { entries: Object.fromEntries(chunk.map(([key, entry]) => [key, entry.s])) });
-                confirm(chunk);
             }
-            for (const [key, entry] of marks) {
+            for (const [key, entry] of entries.filter(([, entry]) => entry.m !== undefined)) {
                 await callRpc(target, 'set_mark', { item_key: key, new_mark: markOf(entry), click_time: entry.mt || Date.now() });
-                confirm([[key, entry]]);
             }
         }
 
-        function armSendTimer(delay) {
-            if (sendTimerHandle) clearTimeout(sendTimerHandle);
-            sendTimerHandle = setTimeout(runScheduledSend, delay);
+        // Changes since the cache cursor; a cache from another database or a cursor that went back stops the pull.
+        async function pullChanges(target) {
+            const cursor = store.cacheCursor();
+            trace(`pull since ${cursor}`);
+            const result = await callRpc(target, 'pull', { since: cursor });
+            if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
+                throw new SyncError('The server answered with an unexpected pull result', false);
+            }
+            const database = result.database?.id;
+            if (typeof database !== 'string' || !DATABASE_ID_PATTERN.test(database)) {
+                throw new SyncError('The server did not report a database id. Run the current supabase/schema.sql in the Supabase SQL editor', false);
+            }
+            if (store.databaseMismatch(database)) throw new SyncError(DATABASE_MISMATCH_MESSAGE, false, 0, true);
+            if (result.cursor < cursor) {
+                throw new SyncError('The server was reset or restored: its change number is lower than this browser\'s', false);
+            }
+            databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
+            return { items: result.items, cursor: result.cursor, database };
         }
 
-        // Debounced: 3 s after the last change, but at most 15 s after the first unsent one.
-        function scheduleSendAfterChange() {
-            if (!settings() || store.ownEntries().length === 0) return;
-            const now = Date.now();
-            if (!firstUnsentAt) firstUnsentAt = now;
-            armSendTimer(Math.max(0, Math.min(SEND_DELAY_MS, firstUnsentAt + SEND_MAX_DELAY_MS - now)));
-        }
-
-        function runScheduledSend() {
-            sendTimerHandle = null;
-            sendOwnOutbox();
+        // The focused tab leads; when no script tab has focus, the open tab that had focus last (D68).
+        function decideLeader(callback) {
+            if (hasFocus()) {
+                leader = true;
+                callback(true);
+                return;
+            }
+            const ownId = store.tabId();
+            gm.getTabs(tabs => {
+                let best = { id: ownId, at: store.focusedAt() };
+                Object.values(tabs || {}).forEach(tab => {
+                    const id = tab?.seenTabId;
+                    if (!id || id === ownId) return;
+                    const at = Number.isFinite(tab.focusedAt) ? tab.focusedAt : 0;
+                    if (at > best.at || (at === best.at && id < best.id)) best = { id, at };
+                });
+                leader = best.id === ownId;
+                callback(leader);
+            });
         }
 
         function recordSyncError(message) {
             gm.setValue(SYNC_LAST_ERROR_KEY, message);
             if (message !== lastSyncWarning) {
-                console.warn(`[Cross-Market Seen Item Highlighter] Sync problem: ${message}. Items not yet sent stay in the outboxes.`);
+                console.warn(`[Cross-Market Seen Item Highlighter] Sync problem: ${message}. Items not yet sent stay in storage.`);
                 lastSyncWarning = message;
             }
         }
 
-        // Every other open tab sends its own queue when this key changes (Tampermonkey delivers it to hidden tabs too).
-        function askOpenTabsToSend(reason) {
-            trace(`send request sent (${reason})`);
-            gm.setValue(SEND_REQUEST_KEY, `${Date.now()}-${Math.random()}`);
-        }
-
-        // After a failure, the first success also wakes the other tabs, whose retry timers may be slowed in the background.
-        function recordSendSuccess() {
-            const recovered = gm.getValue(SYNC_LAST_ERROR_KEY, null) !== null;
-            gm.setValue(SYNC_LAST_OK_KEY, Date.now());
-            if (recovered) gm.deleteValue(SYNC_LAST_ERROR_KEY);
-            if (gm.getValue(SYNC_RETRY_AT_KEY, null) !== null) gm.deleteValue(SYNC_RETRY_AT_KEY);
+        function recordRoundSuccess(sent) {
+            if (sent) gm.setValue(SYNC_LAST_OK_KEY, Date.now());
+            [SYNC_LAST_ERROR_KEY, SYNC_RETRY_AT_KEY].forEach(key => { if (gm.getValue(key, null) !== null) gm.deleteValue(key); });
+            if (gm.getValue(SYNC_PAUSED_KEY, '')) {
+                gm.deleteValue(SYNC_PAUSED_KEY);
+                trace('pause ended');
+            }
             lastSyncWarning = '';
-            if (recovered) askOpenTabsToSend('first success after a failure');
+            stalledKeys = null;
         }
 
-        function mergeIntoCache(confirmedEntries) {
-            if (confirmedEntries.length === 0) return;
+        // Nothing is deleted; the keys read become one key, so a long outage leaves few keys (task 34).
+        function failRound(message, error, keys, items) {
+            recordSyncError(message);
+            if (error?.pause) gm.setValue(SYNC_PAUSED_KEY, error.message);
+            if (keys.length > 1) {
+                try {
+                    store.foldBatches(keys, items);
+                } catch (foldError) {
+                    console.error('[Cross-Market Seen Item Highlighter] Folding unsent items failed; their keys are kept.', foldError);
+                }
+            }
+            const retry = error?.retry !== false;
+            const delay = error?.status === 429 ? SEND_RETRY_TOO_MANY_MS : Math.round(randomBetween(SEND_RETRY_MIN_MS, SEND_RETRY_MAX_MS));
+            if (retry) {
+                gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + delay);
+                stalledKeys = null;
+            } else {
+                if (gm.getValue(SYNC_RETRY_AT_KEY, null) !== null) gm.deleteValue(SYNC_RETRY_AT_KEY);
+                stalledKeys = new Set(store.batchKeys());
+            }
+            trace(`round failed: ${message}; ${retry ? `retry in ${Math.round(delay / 1000)} s` : 'no retry for this error'}`);
+        }
+
+        // One round (D67): read the batch keys, send them, pull, write a cache part, then delete exactly the keys
+        // read; keys written meanwhile wait for the next round. A paused sync only pulls.
+        async function runRound(reason, { pullAlways = false, send = true } = {}) {
+            const target = settings();
+            if (!target) return;
+            if (roundInFlight) {
+                trace(`round (${reason}) waits: a round is in flight`);
+                if (reason !== 'tick') queuedRound = [reason, { pullAlways, send }];
+                return;
+            }
+            const paused = Boolean(gm.getValue(SYNC_PAUSED_KEY, ''));
+            const keys = send && !paused ? store.batchKeys() : [];
+            if (keys.length === 0 && !pullAlways) return;
+            if (!leader) trace(`warning: round (${reason}) in a tab that is not the leader`);
+            roundInFlight = true;
+            const items = store.readBatches(keys);
+            const entries = Object.entries(items);
+            const marks = entries.filter(([, entry]) => entry.m !== undefined).length;
+            trace(`round (${reason}): ${plural(keys.length, 'batch key')}, ${plural(entries.length, 'entry')} (${plural(marks, 'mark')})${paused ? ', paused: pull only' : ''}`);
+            let step = 'send';
             try {
-                store.mergeConfirmed(confirmedEntries);
+                await pushEntries(target, entries);
+                step = 'pull';
+                const pulled = await pullChanges(target);
+                store.applyServerRows(pulled.items, pulled.cursor, pulled.database, true);
+                store.deleteKeys(keys);
+                store.foldCacheParts(pulled.database);
+                recordRoundSuccess(entries.length > 0);
+                trace(`round ok: ${plural(entries.length, 'entry')} sent, ${plural(Object.keys(pulled.items).length, 'row')} pulled, cursor ${pulled.cursor}`);
             } catch (error) {
-                console.error('[Cross-Market Seen Item Highlighter] Updating the cache after sending failed; the next pull restores it.', error);
+                const message = describeSyncError(error);
+                failRound(step === 'pull' ? `Pull failed: ${message}` : message, error, keys, items);
+            } finally {
+                roundInFlight = false;
+            }
+            changed();
+            if (queuedRound) {
+                const [nextReason, options] = queuedRound;
+                queuedRound = null;
+                runRound(nextReason, options);
             }
         }
 
-        // Once per page load: changes since the cached cursor. Sends wait for the latest pull (loadPull), so a
-        // database mismatch is found before anything is sent.
-        function pullAtLoad() {
-            pullsInFlight++;
-            loadPull = pullFromServer().finally(() => { pullsInFlight--; });
-            return loadPull;
-        }
-
-        async function pullFromServer() {
+        // A tab that is not the leader writes nothing (I1): pulled rows stay in memory, errors only go to the log.
+        async function pullIntoMemory() {
             const target = settings();
             if (!target) return;
             try {
-                const cursor = store.cacheCursor();
-                trace(`pull since ${cursor}`);
-                const result = await callRpc(target, 'pull', { since: cursor });
-                if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
-                    throw new SyncError('The server answered with an unexpected pull result', false);
-                }
-                const database = result.database?.id;
-                if (typeof database !== 'string' || !DATABASE_ID_PATTERN.test(database)) {
-                    throw new SyncError('The server did not report a database id. Run the current supabase/schema.sql in the Supabase SQL editor', false);
-                }
-                if (store.cacheInUse() && store.cacheDatabase() !== database) {
-                    gm.setValue(SYNC_PAUSED_KEY, DATABASE_MISMATCH_MESSAGE);
-                    throw new SyncError(DATABASE_MISMATCH_MESSAGE, false);
-                }
-                if (result.cursor < cursor) {
-                    throw new SyncError('The server was reset or restored: its change number is lower than this browser\'s', false);
-                }
-                store.applyServerRows(result.items, result.cursor, database);
-                databaseBytes = Number.isFinite(result.db_bytes) ? result.db_bytes : 0;
-                const pauseEnded = Boolean(gm.getValue(SYNC_PAUSED_KEY, ''));
-                gm.deleteValue(SYNC_PAUSED_KEY);
-                if (String(gm.getValue(SYNC_LAST_ERROR_KEY, '')).startsWith('Pull failed')) gm.deleteValue(SYNC_LAST_ERROR_KEY);
-                changed();
-                if (pauseEnded) {
-                    trace('pause ended');
-                    sendOwnOutbox();
-                    askOpenTabsToSend('pause ended');
-                }
+                const pulled = await pullChanges(target);
+                store.applyServerRows(pulled.items, pulled.cursor, pulled.database, false);
             } catch (error) {
-                trace(`pull failed: ${describeSyncError(error)}`);
-                recordSyncError(`Pull failed: ${describeSyncError(error)}`);
-            }
-        }
-
-        async function sendOwnOutbox() {
-            if (pullsInFlight > 0) await loadPull;
-            if (sendInFlight) {
-                if (!sendAgain) trace('send own queue: a send is in flight, will send again after it');
-                sendAgain = true;
-                return;
-            }
-            const target = settings();
-            if (!target || !store.isReady()) return;
-            if (gm.getValue(SYNC_PAUSED_KEY, '')) {
-                trace('send own queue: skipped, sync is paused');
-                return;
-            }
-            store.flush();
-            const entries = store.ownEntries();
-            if (entries.length === 0) return;
-            const marks = entries.filter(([, entry]) => entry.m !== undefined).length;
-            trace(`send own queue: ${plural(entries.length, 'entry')} (${entries.length - marks} encounters, ${plural(marks, 'mark')})`);
-            sendInFlight = true;
-            firstUnsentAt = 0;
-            const confirmedEntries = [];
-            let succeeded = false;
-            try {
-                await pushEntries(target, entries, confirmed => {
-                    store.removeConfirmed(confirmed);
-                    confirmedEntries.push(...confirmed);
-                });
-                trace(`send ok: ${confirmedEntries.length} confirmed`);
-                recordSendSuccess();
-                succeeded = true;
-            } catch (error) {
-                recordSyncError(describeSyncError(error));
-                const retry = error?.retry !== false && !sendTimerHandle;
-                const delay = error?.status === 429 ? SEND_RETRY_TOO_MANY_MS : Math.round(randomBetween(SEND_RETRY_MIN_MS, SEND_RETRY_MAX_MS));
-                if (retry) {
-                    armSendTimer(delay);
-                    gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + delay);
-                }
-                trace(`send failed: ${describeSyncError(error)}; ${confirmedEntries.length} confirmed before the failure; ${retry ? `retry in ${Math.round(delay / 1000)} s` : error?.retry === false ? 'no retry for this error' : 'a send timer is already armed'}`);
-            } finally {
-                sendInFlight = false;
+                trace(`pull at load failed: ${describeSyncError(error)}`);
             }
             changed();
-            mergeIntoCache(confirmedEntries);
-            if (sendAgain) {
-                sendAgain = false;
-                if (succeeded) armSendTimer(0);
-            }
         }
 
-        // A closed tab's outbox is sent by whichever tab finds it, then deleted unless its owner wrote it again meanwhile.
-        async function sendClosedOutbox(storeKey) {
-            if (pullsInFlight > 0) await loadPull;
-            const target = settings();
-            if (!target || adoptingKeys.has(storeKey) || gm.getValue(SYNC_PAUSED_KEY, '')) return;
-            const { entries, base, last } = store.readOutbox(storeKey);
-            if (entries.length === 0) {
-                store.deleteOutbox(storeKey);
-                return;
-            }
-            trace(`send closed queue ${storeKey}: ${plural(entries.length, 'entry')}, base ${base}`);
-            adoptingKeys.add(storeKey);
-            const confirmedEntries = [];
-            try {
-                await pushEntries(target, entries, confirmed => confirmedEntries.push(...confirmed));
-                trace(`send closed queue ${storeKey} ok: ${confirmedEntries.length} confirmed`);
-                recordSendSuccess();
-                store.deleteOutbox(storeKey, last);
-            } catch (error) {
-                trace(`send closed queue ${storeKey} failed: ${describeSyncError(error)}`);
-                recordSyncError(describeSyncError(error));
-            } finally {
-                adoptingKeys.delete(storeKey);
-            }
-            changed();
-            mergeIntoCache(confirmedEntries);
-        }
-
-        // Outboxes of tabs that are no longer open; a recent write may only mean the tab list lags.
-        function adoptClosedOutboxes(skipAgeGuard) {
-            if (!settings()) return;
-            gm.getTabs(tabs => {
-                const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
-                const now = Date.now();
-                const others = store.otherOutboxes();
-                const closed = others.filter(outbox => !openIds.has(outbox.id));
-                const ready = closed.filter(outbox => skipAgeGuard || now - outbox.last > ORPHAN_MIN_AGE_MS);
-                if (others.length > 0) {
-                    trace(`other queues: ${others.map(outbox => `${outbox.key} ${openIds.has(outbox.id) ? 'open' : 'closed'} ${Math.round((now - outbox.last) / 1000)} s`).join(', ')}; adopting ${ready.length}`);
-                }
-                ready.forEach(outbox => sendClosedOutbox(outbox.key));
+        // Every page pulls once at load (O-h); only the leader keeps what it pulled in storage.
+        function pullAtLoad() {
+            decideLeader(isLeader => {
+                if (!settings()) return;
+                if (isLeader) runRound('page load', { pullAlways: true, send: false });
+                else pullIntoMemory();
             });
         }
 
-        function runOrphanCheck() {
-            adoptClosedOutboxes(false);
-            setTimeout(runOrphanCheck, ORPHAN_CHECK_MS);
+        // Every 3 s: the leader sends while batch keys exist; without a server, or paused, it only folds many keys.
+        function syncTick() {
+            decideLeader(isLeader => {
+                if (!isLeader || roundInFlight) return;
+                const keys = store.batchKeys();
+                if (keys.length === 0) return;
+                if (!settings() || gm.getValue(SYNC_PAUSED_KEY, '')) {
+                    if (keys.length > LOCAL_FOLD_KEYS) store.foldBatches(keys);
+                    return;
+                }
+                if (Date.now() < gm.getValue(SYNC_RETRY_AT_KEY, 0)) return;
+                if (stalledKeys && keys.every(key => stalledKeys.has(key))) return;
+                runRound('tick');
+            });
         }
 
-        // Sends this tab's outbox and the closed tabs' at once, and asks every other open tab to send its own.
+        function focused() {
+            store.noteFocus();
+            leader = true;
+            trace('tab got focus');
+            runRound('focus', { pullAlways: true });
+        }
+
+        function online() {
+            trace('browser online');
+            decideLeader(isLeader => { if (isLeader) runRound('online'); });
+        }
+
         function sendAll() {
             trace('send all pressed');
-            store.flush();
-            sendOwnOutbox();
-            adoptClosedOutboxes(true);
-            askOpenTabsToSend('send all');
-        }
-
-        // The browser is online again: send at once; a failure here arms a new retry.
-        function sendWhenOnline() {
-            trace('browser online');
-            if (sendTimerHandle) clearTimeout(sendTimerHandle);
-            sendTimerHandle = null;
-            sendOwnOutbox();
+            store.flush('send all');
+            runRound('send all', { pullAlways: true });
         }
 
         function clockText(ms) {
@@ -1014,7 +898,7 @@
             return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
         }
 
-        // ", retry in m:ss" while a retry of a failed send is due; empty otherwise.
+        // ", retry in m:ss" while a retry of a failed round is due; empty otherwise.
         function retryText() {
             const left = gm.getValue(SYNC_RETRY_AT_KEY, 0) - Date.now();
             if (!(left > 0)) return '';
@@ -1022,13 +906,12 @@
             return `, retry in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
         }
 
+        // From storage only, so every tab shows the same line (I6).
         function statusLine() {
-            const count = store.countUnsent();
-            const own = store.countOwnUnsent();
-            const notSent = `Sync: ${own} not sent${count > own ? ` (+${count - own} in other tabs)` : ''}`;
+            const count = store.unsentCount();
             const error = gm.getValue(SYNC_LAST_ERROR_KEY, '');
-            if (error) return { text: `${count > 0 ? `${notSent} - ${error}` : `Sync: ${error}`}${retryText()}`, className: 'pending' };
-            if (count > 0) return { text: notSent, className: 'sync-warn' };
+            if (error) return { text: `${count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`}${retryText()}`, className: 'pending' };
+            if (count > 0) return { text: `Sync: sending ${count}`, className: 'sync-wait' };
             const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
             if (!lastOk) return { text: 'Sync: up to date', className: 'sync-ok' };
             return { text: `Sync: all sent ${clockText(lastOk)}`, className: 'sync-ok' };
@@ -1062,11 +945,9 @@
                 gm.setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
                 gm.deleteValue(SYNC_LAST_ERROR_KEY);
                 gm.deleteValue(SYNC_PAUSED_KEY);
-                pullAtLoad();
-                scheduleSendAfterChange();
-                adoptClosedOutboxes(false);
-                askOpenTabsToSend('sign-in');
                 trace(`signed in to ${url}`);
+                // A pull first: a cache from another database pauses sync before anything is sent.
+                runRound('sign-in', { pullAlways: true, send: false });
                 return { ok: true, message: 'Signed in.' };
             } catch (error) {
                 trace(`sign-in failed: ${describeSyncError(error)}`);
@@ -1074,12 +955,10 @@
             }
         }
 
-        // After Reset local data: forget errors, the pause, the retry time and any pending send.
+        // After Reset local data: forget errors, the pause and the retry time.
         function resetState() {
             [SYNC_LAST_ERROR_KEY, SYNC_PAUSED_KEY, SYNC_RETRY_AT_KEY, SYNC_LAST_OK_KEY].forEach(key => gm.deleteValue(key));
-            if (sendTimerHandle) clearTimeout(sendTimerHandle);
-            sendTimerHandle = null;
-            firstUnsentAt = 0;
+            stalledKeys = null;
             lastSyncWarning = '';
             trace('sync state reset');
         }
@@ -1090,30 +969,22 @@
             gm.deleteValue(SYNC_LAST_ERROR_KEY);
             gm.deleteValue(SYNC_PAUSED_KEY);
             gm.deleteValue(SYNC_RETRY_AT_KEY);
-            if (sendTimerHandle) clearTimeout(sendTimerHandle);
-            sendTimerHandle = null;
         }
-
-        store.on('ready', () => {
-            scheduleSendAfterChange();
-            runOrphanCheck();
-        });
-        store.on('ownChange', scheduleSendAfterChange);
-        gm.addValueChangeListener(SEND_REQUEST_KEY, (key, oldValue, newValue, remote) => {
-            if (!remote) return;
-            trace('send request received');
-            sendOwnOutbox();
-        });
 
         return {
             isSetUp: () => Boolean(settings()),
+            isLeader: () => leader,
             pullAtLoad,
-            sendOwn: sendOwnOutbox,
+            pullAfterReset: () => runRound('reset', { pullAlways: true, send: false }),
+            tick: syncTick,
+            focused,
+            online,
             sendAll,
-            sendWhenOnline,
             signIn,
             signOut,
             resetState,
+            // Only the leader asks, and only while its last round failed and items are unsent (O-f).
+            shouldPromptOnLeave: () => Boolean(settings()) && leader && Boolean(gm.getValue(SYNC_LAST_ERROR_KEY, '')) && store.hasBatchKeys(),
             savedSetup: () => ({
                 url: gm.getValue(SYNC_URL_KEY, ''),
                 key: gm.getValue(SYNC_PUBLISHABLE_KEY_KEY, ''),
@@ -1146,17 +1017,23 @@
         setValue: (key, value) => GM_setValue(key, value),
         deleteValue: key => GM_deleteValue(key),
         listValues: () => GM_listValues(),
-        addValueChangeListener: (key, listener) => GM_addValueChangeListener(key, listener),
         getTab: callback => GM_getTab(callback),
         saveTab: tab => GM_saveTab(tab),
         getTabs: callback => GM_getTabs(callback),
         xmlhttpRequest: details => GM_xmlhttpRequest(details),
         setClipboard: text => GM_setClipboard(text, 'text')
     };
+    // Only one page in the browser has focus; it leads (D68).
+    function pageHasFocus() {
+        return document.visibilityState === 'visible' && typeof document.hasFocus === 'function' && document.hasFocus();
+    }
     const trace = createTrace(gm);
     const store = createStore(gm, trace);
-    const sync = createSync(store, gm, trace);
-    store.on('ready', () => trace.setTab(store.tabId()));
+    const sync = createSync(store, gm, trace, pageHasFocus);
+    store.on('ready', () => {
+        trace.setTab(store.tabId());
+        sync.pullAtLoad();
+    });
     trace(`page loaded: ${location.pathname}${location.search}`);
     // Load-time snapshot: search pages hide these; fixed so cards do not vanish mid-visit.
     const seenAtPageLoad = new Set(store.loadedKeys());
@@ -1185,7 +1062,6 @@
         updatePanel();
     });
     sync.onChange(updatePanel);
-    store.start();
 
     function formatReloadCountdown(msRemaining) {
         const totalSeconds = Math.max(0, Math.ceil(msRemaining / 1000));
@@ -1326,16 +1202,14 @@
         recordEncounter(itemKey(itemId));
     }
 
-    // Chrome delivers requests started when the tab becomes hidden or just before it unloads, but not from pagehide.
-    // The prompt appears only while sync is set up and something is unsent; the script's own reload never asks.
-    function sendBeforeLeaving(event) {
-        if (!sync.isSetUp() || !store.hasUnsent()) {
-            trace('leaving: nothing unsent in this tab');
+    // Nothing is sent at close (D49). Only the leader asks, and only while its last round failed and batch keys
+    // exist, so a browser close asks at most once (O-f); the script's own reload never asks.
+    function promptBeforeLeaving(event) {
+        if (leavingByScript || !sync.shouldPromptOnLeave()) {
+            trace(`leaving${leavingByScript ? ' by script reload' : ''}, no prompt`);
             return;
         }
-        trace(`leaving with unsent entries${leavingByScript ? ' (script reload, no prompt)' : ', prompting'}`);
-        sync.sendOwn();
-        if (leavingByScript) return;
+        trace('leaving while unsent items wait and sync fails, prompting');
         event.preventDefault();
         event.returnValue = '';
     }
@@ -1452,61 +1326,36 @@
         return { items, fixed, invalid: invalid.map(([id, value]) => describeInvalidEntry(id, value)) };
     }
 
-    function importBackup(text, mode) {
+    // Restore merges (D68): the file's items become one new batch key, which the leader sends. Nothing else is
+    // written, so other tabs may stay open; dropping items not in the file needs a server delete (task 35).
+    function importBackup(text) {
         const backup = parseBackup(text);
         if (!backup) return;
         const { items: incoming, fixed, invalid } = readBackupItems(backup);
-        const action = mode === 'merge' ? 'merge' : 'restore';
-        if (invalid.length > 0 && !window.confirm(`${invalid.length} entries in the file are invalid and cannot be fixed:\n\n${listInvalidEntries(invalid, 'the backup file')}\n\nSkip them and continue the ${action}?`)) {
+        if (invalid.length > 0 && !window.confirm(`${invalid.length} entries in the file are invalid and cannot be fixed:\n\n${listInvalidEntries(invalid, 'the backup file')}\n\nSkip them and continue the restore?`)) {
             return;
         }
         const current = store.allItems();
         const currentCount = Object.keys(current).length;
         const incomingKeys = Object.keys(incoming);
         const matching = incomingKeys.filter(key => Object.hasOwn(current, key)).length;
-        const candidate = mode === 'merge' ? store.ownItemsWithPending() : {};
-        incomingKeys.forEach(key => mergeEntry(candidate, key, incoming[key]));
-        const preview = mode === 'merge'
-            ? `Add ${incomingKeys.length - matching} new items. ${matching} incoming items already stored. ${currentCount - matching} existing items are not in the file and will be kept.`
-            : `Replace all ${currentCount} stored items with the ${incomingKeys.length} items from the file. ${currentCount - matching} stored items are not in the file and will be lost.`;
-        const notes = [preview];
+        const notes = [`Add ${incomingKeys.length - matching} new items. ${matching} incoming items already stored. ${currentCount - matching} existing items are not in the file and will be kept.`];
         if (fixed.length > 0) notes.push(`${fixed.length} legacy IDs will be fixed${fixExample(fixed)}.`);
         if (!window.confirm(notes.join('\n\n'))) return;
-        const saved = mode === 'merge' ? commitOwnItems(candidate, current) : replaceAllItems(candidate, current);
-        if (saved) {
-            const label = mode === 'merge' ? 'Merge' : 'Restore';
-            window.alert(`${label} complete: ${Object.keys(store.allItems()).length} items stored. Reload to hide imported items on this page.`);
+        if (incomingKeys.length > 0) {
+            try {
+                store.writeBatch(incoming, 'restore');
+            } catch (error) {
+                console.error('[Cross-Market Seen Item Highlighter] Saving the restored items failed.', error);
+                window.alert('Failed: the data could not be saved. Stored data was not changed.');
+                return;
+            }
         }
+        window.alert(`Restore complete: ${Object.keys(store.allItems()).length} items stored. Reload to hide imported items on this page.`);
         updatePanel();
     }
 
-    // Writes this tab's outbox; on failure the store puts the previous outbox back, or the data is offered as a download.
-    function commitOwnItems(items, current) {
-        const result = store.commitOwnItems(items);
-        if (result === 'ok') return true;
-        if (result === 'not-ready') {
-            window.alert('Failed: this tab is not ready yet. Stored data was not changed.');
-        } else if (result === 'restored-previous') {
-            window.alert('Failed: the data could not be saved. Previous data was put back.');
-        } else if (window.confirm('Failed: the data could not be saved, and putting the previous data back also failed.\n\nOK = download the previous data as a backup file. Restore it later with "Restore data".')) {
-            downloadItems(current);
-        }
-        return false;
-    }
-
-    // Keeps a snapshot, writes the file's items to this tab's outbox, then removes the cache and other outboxes.
-    function replaceAllItems(items, current) {
-        if (!store.keepSnapshot(current)) {
-            window.alert('Failed: the new data could not be saved. Stored data was not changed.');
-            return false;
-        }
-        if (!commitOwnItems(items, current)) return false;
-        store.removeOtherStores();
-        console.info(`[Cross-Market Seen Item Highlighter] Restore saved. Previous items kept in ${SNAPSHOT_KEY} until the next restore.`);
-        return true;
-    }
-
-    function chooseBackupFile(mode) {
+    function chooseBackupFile() {
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = 'application/json,.json';
@@ -1517,25 +1366,25 @@
                 window.alert('Import failed: the file is too large to be a seen-items backup.');
                 return;
             }
-            importBackup(await file.text(), mode);
+            importBackup(await file.text());
         });
         input.click();
     }
 
-    // Other tabs would write their queues and known items again, so this works only in the one open tab.
+    // Another tab may be the leader and write its cache part again, so this works only in the one open tab (D64).
     function resetLocalData() {
         if (!store.isReady()) {
             window.alert('This tab is not ready yet. Try again in a moment.');
             return;
         }
         gm.getTabs(tabs => {
-            const others = Object.values(tabs || {}).filter(tab => tab?.seenOutboxId !== store.tabId()).length;
+            const others = Object.values(tabs || {}).filter(tab => tab?.seenTabId !== store.tabId()).length;
             if (others > 0) {
                 window.alert(`Close all other tabs and windows of the sites first (${others} other ${others === 1 ? 'tab is' : 'tabs are'} open), then press Reset local data again.`);
                 return;
             }
             store.flush();
-            const unsent = store.countUnsent(true);
+            const unsent = store.unsentCount();
             const setUp = sync.isSetUp();
             const question = [`Delete the ${plural(store.size(), 'item')} stored in this browser?`];
             if (!setUp) {
@@ -1548,7 +1397,7 @@
             store.resetLocalData();
             sync.resetState();
             seenAtPageLoad.clear();
-            if (setUp) sync.pullAtLoad();
+            if (setUp) sync.pullAfterReset();
             window.alert(`Local data deleted.${setUp ? ' The items are loaded from the server now.' : ''}`);
             updatePanel();
         });
@@ -1635,7 +1484,7 @@
             section { box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; width: 210px; padding: 10px; border: 1px solid #777; border-radius: 4px; background: #fff; color: #202020; box-shadow: 0 2px 8px #0003; font: 13px/1.4 Verdana, sans-serif; }
             p { margin: 0; }
             .pending { color: #b00020; }
-            .sync-warn { color: #8a5a00; }
+            .sync-wait { color: #555; }
             .sync-ok { color: #14652c; }
             button { min-height: 32px; padding: 5px 8px; border: 1px solid #777; border-radius: 3px; background: #f5f5f5; color: #202020; font: inherit; cursor: pointer; }
             button:hover { background: #e5f3e8; }
@@ -1664,8 +1513,7 @@
         sendAllButton.hidden = true;
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
         const backup = createButton('Back up data', 'backup', downloadBackup);
-        const restore = createButton('Restore data', 'restore', () => chooseBackupFile('replace'));
-        const merge = createButton('Merge data', 'merge', () => chooseBackupFile('merge'));
+        const restore = createButton('Restore data', 'restore', chooseBackupFile);
         const resetLocal = createButton('Reset local data', 'reset-local', resetLocalData);
         const move = createButton('Move panel right', 'move-panel', movePanel);
         const dataMenu = document.createElement('details');
@@ -1673,7 +1521,7 @@
         dataSummary.textContent = 'Locally';
         const dataActions = document.createElement('div');
         dataActions.className = 'data-actions';
-        dataActions.append(backup, restore, merge, resetLocal);
+        dataActions.append(backup, restore, resetLocal);
         dataMenu.append(dataSummary, dataActions);
         const dbWarning = document.createElement('p');
         dbWarning.className = 'pending';
@@ -1750,19 +1598,20 @@
 
     const countText = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-    // The cache, then this tab's outbox, open tabs, closed tabs; reads every stored key.
+    // Cache parts, then batch keys in time order, then 7.42 queues; reads every stored key.
     function readStorageLines(callback) {
         gm.getTabs(tabs => {
-            const openIds = new Set(Object.values(tabs || {}).map(tab => tab?.seenOutboxId).filter(Boolean));
             const now = Date.now();
-            const rank = entry => (entry.id === null ? 0 : entry.own ? 1 : openIds.has(entry.id) ? 2 : 3);
-            const lines = store.describe().sort((a, b) => rank(a) - rank(b) || a.key.localeCompare(b.key)).map(entry => {
+            const rank = { cache: 0, batch: 1, queue: 2 };
+            const lines = store.describe().sort((a, b) => rank[a.kind] - rank[b.kind] || a.key.localeCompare(b.key)).map(entry => {
                 const marks = entry.marks > 0 ? `, ${countText(entry.marks, 'mark')}` : '';
-                if (entry.id === null) return `${entry.key}: ${countText(entry.items, 'item')}${marks}, cursor ${entry.cursor}`;
-                const role = entry.own ? 'this tab' : openIds.has(entry.id) ? 'open tab' : 'closed tab';
-                return `${entry.key} (${role}): ${countText(entry.items, 'item')}${marks}, written ${ageText(now - entry.last)} ago`;
+                if (entry.kind === 'cache') return `${entry.key}: ${countText(entry.items, 'item')}${marks}, cursor ${entry.cursor}`;
+                const label = entry.kind === 'queue' ? ' (7.42 queue)' : '';
+                return `${entry.key}${label}: ${countText(entry.items, 'item')}${marks}, written ${ageText(now - entry.written)} ago`;
             });
             if (store.pendingCount() > 0) lines.push(`not yet written: ${store.pendingCount()}`);
+            const open = Object.keys(tabs || {}).length;
+            lines.push(`this tab ${store.tabId()}: ${sync.isLeader() ? 'leader' : 'not leader'}, ${countText(open, 'open tab')}`);
             callback(lines);
         });
     }
@@ -2001,7 +1850,7 @@
         const marked = store.isHideMarked(key);
         recordMark(key, marked ? MARK_NONE : 'hide');
         hideSeenItem(card, !marked);
-        store.flush();
+        store.flush('click');
         updatePanel();
     }
 
@@ -2170,13 +2019,12 @@
     setTimeout(runStateEngineSafely, 800);
     window.addEventListener('scroll', () => { lastScrollAt = Date.now(); });
     window.addEventListener('scroll', runStateEngineSafely);
-    window.addEventListener('beforeunload', sendBeforeLeaving);
-    window.addEventListener('online', () => sync.sendWhenOnline());
-    document.addEventListener('visibilitychange', () => {
-        trace(`tab ${document.visibilityState}`);
-        if (document.visibilityState === 'hidden') sync.sendOwn();
-    });
+    window.addEventListener('beforeunload', promptBeforeLeaving);
+    window.addEventListener('online', () => sync.online());
+    window.addEventListener('focus', () => sync.focused());
+    document.addEventListener('visibilitychange', () => trace(`tab ${document.visibilityState}`));
     setInterval(runStateEngineSafely, 1500);
-    sync.pullAtLoad();
+    setInterval(sync.tick, SYNC_TICK_MS);
+    store.start(pageHasFocus());
     if (isSearchPage() && (!isEbaySearch() || ebayAutoReload)) scheduleAutoReload(randomBetween(RELOAD_MIN_MS, RELOAD_MAX_MS));
 })();

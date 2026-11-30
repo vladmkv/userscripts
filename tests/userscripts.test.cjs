@@ -132,7 +132,10 @@ function panelText(body) {
 const MINUTE_MS = 60000;
 const DAY_MINUTES = 1440;
 const minuteNow = () => Math.floor(Date.now() / MINUTE_MS);
-const isOutboxKey = key => key === 'cache' || key.startsWith('outbox_');
+// Storage keys that hold items: cache parts (and the 7.42 cache) and batch keys (and 7.42 queues).
+const isCachePart = key => key === 'cache' || key.startsWith('cache_');
+const isBatchKey = key => key.startsWith('batch_') || key.startsWith('outbox_');
+const isOutboxKey = key => isCachePart(key) || isBatchKey(key);
 
 // Tabs created with the same fakeBrowser share change notifications and list each other in GM_getTabs.
 const fakeBrowser = () => ({ members: [] });
@@ -190,21 +193,34 @@ function fakeGm(storage, writes, options = {}) {
     };
 }
 
-// All items in the cache and every outbox, newest time per key.
-function storedItems(storage) {
+// All items of the given keys merged like the script does: the earlier seen time, the mark of the later click.
+function mergeItems(storage, keys) {
     const items = {};
-    for (const [key, value] of Object.entries(storage)) {
-        if (!isOutboxKey(key)) continue;
-        for (const [itemKey, entry] of Object.entries(value.items)) {
-            if (!items[itemKey] || entry.s > items[itemKey].s) items[itemKey] = entry;
+    for (const key of keys) {
+        for (const [itemKey, entry] of Object.entries(storage[key].items)) {
+            const current = items[itemKey];
+            if (!current) {
+                items[itemKey] = { ...entry };
+                continue;
+            }
+            current.s = Math.min(current.s, entry.s);
+            if (entry.m !== undefined && (current.m === undefined || (entry.mt ?? 0) > (current.mt ?? 0))) {
+                current.m = entry.m;
+                current.mt = entry.mt;
+            }
         }
     }
     return items;
 }
 
+const batchKeys = storage => Object.keys(storage).filter(isBatchKey).sort();
+const cacheKeys = storage => Object.keys(storage).filter(isCachePart).sort();
+const storedItems = storage => mergeItems(storage, Object.keys(storage).filter(isOutboxKey));
+const unsentItems = storage => mergeItems(storage, batchKeys(storage));
+const cacheItems = storage => mergeItems(storage, cacheKeys(storage));
+const cacheCursor = storage => Math.max(0, ...cacheKeys(storage).map(key => storage[key].cursor ?? 0));
 const stored = (storage, id) => storedItems(storage)[`/${id}`];
-const ownOutboxKey = result => `outbox_${result.tab().seenOutboxId}`;
-const ownWrites = result => result.writes.filter(key => key === ownOutboxKey(result));
+const batchWrites = result => result.writes.filter(key => key.startsWith('batch_'));
 const outbox = items => ({ last: 1, items });
 const migrated = extra => ({ seen_storage_migrated_at: 1, ...extra });
 
@@ -255,6 +271,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         static revokeObjectURL() {}
     };
     const gm = fakeGm(storage, writes, options);
+    const focus = { value: options.hasFocus ?? true };
     const context = {
         URL: TestURL, Blob, location,
         console: { info() {}, log() {}, warn() {}, error(...args) { if (!options.allowErrors) throw args.at(-1); errors.push(args); } },
@@ -264,6 +281,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
             title: 'Item results',
             body,
             visibilityState: 'visible',
+            hasFocus: () => focus.value,
             addEventListener(type, listener) { (documentListeners[type] ||= []).push(listener); },
             createElement: tag => { const element = fakeElement(tag); created.push(element); return element; },
             createElementNS: (namespace, tag) => fakeElement(tag),
@@ -301,11 +319,16 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         await input.listeners.change();
     };
     const restore = text => importFile('restore', text);
-    const merge = text => importFile('merge', text);
+    // The window gets focus (the focus event follows) or loses it to another window or app.
+    const gainFocus = () => {
+        focus.value = true;
+        (windowListeners.focus || []).forEach(listener => listener());
+    };
+    const loseFocus = () => { focus.value = false; };
     return {
-        card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore, merge,
+        card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore,
         timers, intervals, windowListeners, documentListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
-        gm: gm.api, close: gm.close, clipboard: gm.clipboard
+        gm: gm.api, close: gm.close, clipboard: gm.clipboard, gainFocus, loseFocus
     };
 }
 
@@ -413,11 +436,11 @@ test('tabs of one browser share storage, notify each other as remote, and list o
     second.api.GM_addValueChangeListener('k', (key, oldValue, newValue, remote) => heard.push(['second', newValue, remote]));
     first.api.GM_setValue('k', 1);
     assert.deepEqual(heard, [['first', 1, false], ['second', 1, true]]);
-    first.api.GM_saveTab({ seenOutboxId: 'abc' });
+    first.api.GM_saveTab({ seenTabId: 'abc' });
     let tabs;
     second.api.GM_getTabs(all => { tabs = all; });
     assert.equal(Object.keys(tabs).length, 2);
-    assert.ok(Object.values(tabs).some(tab => tab.seenOutboxId === 'abc'));
+    assert.ok(Object.values(tabs).some(tab => tab.seenTabId === 'abc'));
     first.close();
     second.api.GM_getTabs(all => { tabs = all; });
     assert.equal(Object.keys(tabs).length, 1, 'a closed tab disappears from GM_getTabs');
@@ -431,14 +454,15 @@ test('a script instance gets the browser and the server from the harness', async
     const browser = fakeBrowser();
     const first = scan(EBAY_SEARCH, EBAY_ITEM, false, true, migrated(), false, { browser, server });
     const second = scan(EBAY_SEARCH, EBAY_ITEM, false, false, first.storage, false, { browser, server });
-    assert.notEqual(first.tab().seenOutboxId, second.tab().seenOutboxId);
+    assert.ok(first.tab().seenTabId);
+    assert.notEqual(first.tab().seenTabId, second.tab().seenTabId);
     let tabs;
     first.gm.GM_getTabs(all => { tabs = all; });
     assert.equal(Object.keys(tabs).length, 2);
     const minute = Math.floor(Date.now() / MINUTE_MS);
-    const outboxItems = Object.fromEntries(Object.entries(first.storage[ownOutboxKey(first)].items).map(([key, entry]) => [key, entry.s]));
-    assert.ok(outboxItems[`/${first.id}`] >= minute - 1);
-    const pushed = await rpc(first.gm, server, server.session().access_token, 'push_seen', { entries: outboxItems });
+    const entries = Object.fromEntries(Object.entries(unsentItems(first.storage)).map(([key, entry]) => [key, entry.s]));
+    assert.ok(entries[`/${first.id}`] >= minute - 1);
+    const pushed = await rpc(first.gm, server, server.session().access_token, 'push_seen', { entries });
     assert.equal(pushed.status, 200);
     assert.deepEqual(await serverKeys(server), [`/${first.id}`]);
     first.close();
@@ -446,7 +470,24 @@ test('a script instance gets the browser and the server from the harness', async
     assert.equal(Object.keys(tabs).length, 1);
 });
 
-test('S1 one tab: an encountered item is sent after 3 s and still hidden after a reload', async t => {
+const SYNC_TICK_MS = 3000;
+const syncStorage = (server, extra) =>
+    migrated({ sync_url: server.url, sync_publishable_key: server.key, sync_session: server.session(), ...extra });
+const syncTicks = result => pendingIntervals(result, 'syncTick');
+// Fires the 3 s sync tick of a tab and waits until every request it started is answered.
+async function sendNow(result, server) {
+    syncTicks(result)[0].callback();
+    await server.idle();
+}
+// Opens a tab, waits for its load-time pull, and clears the request log so tests see only what they trigger.
+async function syncScan(server, storage, options = {}) {
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server, ...options });
+    await server.idle();
+    server.requests.length = 0;
+    return tab;
+}
+
+test('S1 one tab: an encountered item is sent at the next tick and still hidden after a reload', async t => {
     const server = await newServer(t);
     const browser = fakeBrowser();
     const storage = syncStorage(server);
@@ -459,54 +500,34 @@ test('S1 one tab: an encountered item is sent after 3 s and still hidden after a
     assert.equal(reloaded.card.style.display, 'none');
 });
 
-const SEND_DELAY_MS = 3000;
-const syncStorage = (server, extra) =>
-    migrated({ sync_url: server.url, sync_publishable_key: server.key, sync_session: server.session(), ...extra });
-const sendTimers = result => pendingTimers(result, 'runScheduledSend');
-async function sendNow(result, server) {
-    sendTimers(result).at(-1).callback();
-    await server.idle();
-}
-// Opens a tab, waits for its load-time pull, and clears the request log so tests see only what they trigger.
-async function syncScan(server, storage, options = {}) {
-    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server, ...options });
-    await server.idle();
-    server.requests.length = 0;
-    return tab;
-}
-
-test('sending: the own outbox goes to the server 3 s after the change and is then removed', async t => {
+test('round: the leader sends the batch keys at its 3 s tick, writes the pulled rows as a cache part, then deletes the keys it read', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
-    assert.ok(stored(storage, 'm42470092884'));
-    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
-    assert.equal(server.requests.length, 0, 'nothing is sent before the timer fires');
+    assert.equal(batchKeys(storage).length, 1);
+    assert.equal(syncTicks(tab)[0].ms, SYNC_TICK_MS);
+    assert.equal(server.requests.length, 0, 'nothing is sent before the tick');
+    assert.deepEqual(cacheKeys(storage), [], 'an empty pull at load writes no cache part');
     await sendNow(tab, server);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
-    const [push] = server.requests;
-    assert.equal(push.name, 'push_seen');
+    assert.deepEqual(server.requests.map(request => request.name), ['push_seen', 'pull']);
+    const [push, pull] = server.requests;
     assert.ok(push.args.entries['/m42470092884'] >= minuteNow() - 1);
-    assert.equal(storage[ownOutboxKey(tab)], undefined, 'a confirmed outbox is deleted');
+    assert.deepEqual(pull.args, { since: 0 });
+    assert.deepEqual(batchKeys(storage), [], 'the confirmed batch key is deleted');
+    const [part] = cacheKeys(storage);
+    assert.match(part, /^cache_\d{9}_\w+$/);
+    assert.equal(part.slice(6, 15), String(storage[part].cursor).padStart(9, '0'));
+    assert.equal(storage[part].database, await databaseId(server));
+    assert.deepEqual(Object.keys(storage[part].items), ['/m42470092884']);
     assert.ok(storage.sync_last_ok_at > 0);
     assert.equal(storage.sync_last_error, undefined);
+    server.requests.length = 0;
+    await sendNow(tab, server);
+    assert.deepEqual(server.requests, [], 'without batch keys a tick sends nothing');
 });
 
-test('sending: every change restarts the 3 s timer, but the first unsent change is sent within 15 s', async t => {
-    const server = await newServer(t);
-    const clock = { ms: Date.now() };
-    const tab = await syncScan(server, syncStorage(server), { now: () => clock.ms });
-    assert.equal(sendTimers(tab).at(-1).ms, 3000);
-    clock.ms += 10000;
-    clickEye(tab);
-    assert.equal(sendTimers(tab).at(-1).ms, 3000, '10 s after the first change a full 3 s still fits');
-    clock.ms += 4000;
-    clickEye(tab);
-    assert.equal(sendTimers(tab).at(-1).ms, 1000, '14 s after the first change only 1 s is left');
-    assert.equal(sendTimers(tab).length, 1, 'earlier send timers were cleared');
-});
-
-test('sending: a hide click goes out as set_mark with its click time, an unmark as a null mark', async t => {
+test('round: a hide click goes out as set_mark with its click time, an unmark as a null mark', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
@@ -520,76 +541,108 @@ test('sending: a hide click goes out as set_mark with its click time, an unmark 
         { item_key: '/m42470092884', new_mark: null }
     ]);
     assert.ok(marks.every(({ args }) => Number.isInteger(args.click_time) && args.click_time > Date.now() - 60000));
-    assert.ok(marks[1].args.click_time >= marks[0].args.click_time);
+    assert.ok(marks[1].args.click_time > marks[0].args.click_time);
     assert.equal((await server.db.query(`select mark from public.sync_item where key = '/m42470092884'`)).rows[0].mark, null);
-    assert.equal(storage[ownOutboxKey(tab)], undefined);
+    assert.deepEqual(batchKeys(storage), []);
+    assert.equal(cacheItems(storage)['/m42470092884'].m, 'none', 'a removed mark keeps its click time in the cache');
 });
 
-test('sending: an entry that changes while the request is in flight is kept and sent next', async t => {
+test('round: a batch key written while the round waits for the server is kept and goes in the next round', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
-    sendTimers(tab).at(-1).callback();
+    syncTicks(tab)[0].callback();
     clickEye(tab);
     await server.idle();
-    assert.equal(ownOutbox(tab).items['/m42470092884'].m, 'hide', 'the click is not lost');
-    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
+    assert.equal(batchKeys(storage).length, 1, 'only the key read by the round was deleted');
+    assert.equal(unsentItems(storage)['/m42470092884'].m, 'hide', 'the click is not lost');
     await sendNow(tab, server);
-    assert.equal(storage[ownOutboxKey(tab)], undefined);
+    assert.deepEqual(batchKeys(storage), []);
     assert.equal((await server.db.query(`select mark from public.sync_item`)).rows[0].mark, 'hide');
 });
 
-test('sending: a failed send keeps the entries, records the error, and retries after a new random 10-20 s each time', async t => {
+test('round: a failed round deletes nothing, records the error, and retries after a new random 10-20 s each time', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
+    const clock = { ms: Date.now() };
     const random = { value: 0 };
-    const tab = await syncScan(server, storage, { random: () => random.value });
+    const tab = await syncScan(server, storage, { now: () => clock.ms, random: () => random.value });
+    const [key] = batchKeys(storage);
     server.offline = true;
     await sendNow(tab, server);
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.deepEqual(batchKeys(storage), [key]);
     assert.match(storage.sync_last_error, /network/i);
-    assert.equal(sendTimers(tab).at(-1).ms, 10000);
-    random.value = 0.999999;
-    await sendNow(tab, server);
-    assert.equal(sendTimers(tab).at(-1).ms, 20000, 'the second failure draws a new delay');
+    assert.equal(storage.sync_retry_at, clock.ms + 10000);
     server.offline = false;
+    clock.ms += 9000;
     await sendNow(tab, server);
-    assert.equal(storage[ownOutboxKey(tab)], undefined);
+    assert.deepEqual(server.requests, [], 'no round before the retry time');
+    clock.ms += 1000;
+    random.value = 0.999999;
+    server.offline = true;
+    await sendNow(tab, server);
+    assert.equal(storage.sync_retry_at, clock.ms + 20000, 'the second failure draws a new delay');
+    server.offline = false;
+    clock.ms += 20000;
+    await sendNow(tab, server);
+    assert.deepEqual(batchKeys(storage), []);
     assert.equal(storage.sync_last_error, undefined);
+    assert.equal(storage.sync_retry_at, undefined);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
-test('sending: a server error (5xx) is retried after 10-20 s, a 429 (too many requests) after 60 s', async t => {
+test('round: a failure folds the keys it read into one new key and deletes them; the next round sends every entry', async t => {
+    const server = await newServer(t);
+    const now = minuteNow();
+    const old = Object.fromEntries(Array.from({ length: 200 }, (value, index) => [`batch_${1000 + index}_k${index}`, { items: { [`/f${index}`]: { s: now } } }]));
+    const storage = syncStorage(server, old);
+    const clock = { ms: Date.now() };
+    const tab = await syncScan(server, storage, { now: () => clock.ms });
+    server.offline = true;
+    await sendNow(tab, server);
+    const keys = batchKeys(storage);
+    assert.equal(keys.length, 1, '201 keys became one');
+    assert.ok(!Object.hasOwn(old, keys[0]), 'the fold wrote a new key');
+    assert.equal(Object.keys(storage[keys[0]].items).length, 201);
+    server.offline = false;
+    clock.ms += 20000;
+    await sendNow(tab, server);
+    assert.equal((await serverKeys(server)).length, 201);
+    assert.deepEqual(batchKeys(storage), []);
+});
+
+test('round: a server error (5xx) is retried after 10-20 s, a 429 (too many requests) after 60 s', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
-    const tab = await syncScan(server, storage, { random: () => 0.5 });
+    const clock = { ms: Date.now() };
+    const tab = await syncScan(server, storage, { now: () => clock.ms, random: () => 0.5 });
     server.failStatus = 503;
     await sendNow(tab, server);
     assert.match(storage.sync_last_error, /HTTP 503/);
-    assert.equal(sendTimers(tab).at(-1).ms, 15000);
+    assert.equal(storage.sync_retry_at, clock.ms + 15000);
+    clock.ms += 15000;
     server.failStatus = 429;
     await sendNow(tab, server);
     assert.match(storage.sync_last_error, /HTTP 429/);
-    assert.equal(sendTimers(tab).at(-1).ms, 60000);
+    assert.equal(storage.sync_retry_at, clock.ms + 60000);
 });
 
-test('sending: the online event sends the own queue at once and cancels the retry timer', async t => {
+test('round: the online event runs a round at once in the leader, before the retry time', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage, { random: () => 0.5 });
     server.offline = true;
     await sendNow(tab, server);
-    const retryTimer = sendTimers(tab).at(-1);
-    assert.equal(retryTimer.ms, 15000);
+    assert.ok(storage.sync_retry_at > Date.now());
     server.offline = false;
     tab.windowListeners.online.forEach(listener => listener());
     await server.idle();
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
-    assert.equal(storage[ownOutboxKey(tab)], undefined);
-    assert.ok(!sendTimers(tab).includes(retryTimer), 'the retry timer was cleared');
+    assert.deepEqual(batchKeys(storage), []);
+    assert.equal(storage.sync_retry_at, undefined);
 });
 
-test('sending: requests have a 30 s timeout and a timeout counts as a failed send', async t => {
+test('round: requests have a 30 s timeout and a timeout counts as a failed round', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
@@ -597,18 +650,19 @@ test('sending: requests have a 30 s timeout and a timeout counts as a failed sen
     await sendNow(tab, server);
     assert.equal(server.requests[0].timeout, 30000);
     assert.match(storage.sync_last_error, /timed out/i);
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.ok(unsentItems(storage)['/m42470092884']);
 });
 
-test('sending: without setup nothing is sent and the outbox keeps its entries', async t => {
+test('round: without setup nothing is sent and the batch keys stay', async t => {
     const server = await newServer(t);
-    const tab = await syncScan(server, migrated());
-    assert.equal(sendTimers(tab).length, 0);
+    const storage = migrated();
+    const tab = await syncScan(server, storage);
+    await sendNow(tab, server);
     assert.equal(server.requests.length, 0);
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.ok(unsentItems(storage)['/m42470092884']);
 });
 
-test('sending: an expired session is refreshed once and the new session is shared by other tabs', async t => {
+test('round: an expired session is refreshed once and the new session is shared by other tabs', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const browser = fakeBrowser();
@@ -617,39 +671,46 @@ test('sending: an expired session is refreshed once and the new session is share
     storage.sync_session = { ...storage.sync_session, expires_at: 1 };
     await sendNow(first, server);
     assert.ok(storage.sync_session.expires_at > Math.floor(Date.now() / 1000));
+    clickEye(second);
     await sendNow(second, server);
     assert.equal(server.requests.filter(request => request.name === 'auth:refresh_token').length, 1);
+    assert.equal(server.requests.filter(request => request.name === 'set_mark').length, 1);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
-test('sending: a token the server rejects is refreshed and the request is repeated once', async t => {
+test('round: a token the server rejects is refreshed and the request is repeated once', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
     storage.sync_session = { ...storage.sync_session, access_token: 'revoked' };
     await sendNow(tab, server);
-    assert.deepEqual(server.requests.map(request => request.name), ['push_seen', 'auth:refresh_token', 'push_seen']);
+    assert.deepEqual(server.requests.map(request => request.name), ['push_seen', 'auth:refresh_token', 'push_seen', 'pull']);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
-test('sending: a session that cannot be refreshed stops sending and asks to sign in again', async t => {
+test('round: a session that cannot be refreshed stops sending until a new batch key is written', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
     storage.sync_session = { access_token: 'a', refresh_token: 'unknown', expires_at: 1 };
     await sendNow(tab, server);
     assert.match(storage.sync_last_error, /sign in/i);
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
-    assert.equal(sendTimers(tab).length, 1, 'no retry is scheduled');
+    assert.ok(unsentItems(storage)['/m42470092884']);
+    assert.equal(storage.sync_retry_at, undefined, 'no retry is scheduled');
+    server.requests.length = 0;
+    await sendNow(tab, server);
+    assert.deepEqual(server.requests, [], 'the same keys are not tried again');
+    clickEye(tab);
+    await sendNow(tab, server);
+    assert.deepEqual(server.requests.map(request => request.name), ['auth:refresh_token']);
 });
 
-test('sending: a leftover outbox of a reloaded tab is sent at load, in chunks of 5,000 entries', async t => {
+test('round: a 7.42 queue left in storage is sent like a batch key, in chunks of 5,000 entries, and deleted', async t => {
     const server = await newServer(t);
     const now = minuteNow();
     const items = Object.fromEntries(Array.from({ length: 5001 }, (value, index) => [`/bulk${index}`, { s: now }]));
     const storage = syncStorage(server, { outbox_mine: outbox(items) });
-    const tab = await syncScan(server, storage, { tab: { seenOutboxId: 'mine' } });
-    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS);
+    const tab = await syncScan(server, storage);
     await sendNow(tab, server);
     const pushes = server.requests.filter(request => request.name === 'push_seen');
     assert.deepEqual(pushes.map(request => Object.keys(request.args.entries).length), [5000, 2], '5,001 stored plus this page\'s own item');
@@ -668,8 +729,9 @@ async function seedServer(server, entries, marks = {}) {
 const pullRequests = server => server.requests.filter(request => request.name === 'pull');
 const databaseId = async server => (await server.db.query('select id from public.sync_meta')).rows[0].id;
 const ANOTHER_DATABASE = /belongs to another database/;
+const closedOutbox = (items, extra = {}) => ({ last: Date.now() - 120000, base: 0, items, ...extra });
 
-test('pull at load: server items go to the cache with the cursor and hide the card without a reload', async t => {
+test('pull at load: the leader writes the server items as a cache part with the cursor and hides the card without a reload', async t => {
     const server = await newServer(t);
     await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60, '/other': minuteNow() - 400 * DAY_MINUTES });
     const storage = syncStorage(server);
@@ -677,37 +739,43 @@ test('pull at load: server items go to the cache with the cursor and hide the ca
     assert.equal(tab.wrapper.style.display, undefined, 'the card is shown until the answer arrives');
     await server.idle();
     assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: 0 }]);
-    assert.deepEqual(Object.keys(storage.cache.items).sort(), [`/${MARKED_ITEM}`, '/other']);
-    assert.ok(storage.cache.cursor > 0);
+    assert.equal(cacheKeys(storage).length, 1);
+    assert.deepEqual(Object.keys(cacheItems(storage)).sort(), [`/${MARKED_ITEM}`, '/other']);
+    assert.ok(cacheCursor(storage) > 0);
+    assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'the load pull sends nothing');
     tab.tick();
     assert.equal(tab.wrapper.style.display, 'none');
     assert.equal(panelText(tab.body)[0], 'Stored items: 2');
 });
 
-test('pull at load: the next load asks only for changes since the cached cursor', async t => {
+test('pull at load: the next load asks only for changes since the highest cursor of the cache parts', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/first': minuteNow() - 60 });
     const storage = syncStorage(server);
     const browser = fakeBrowser();
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
     await server.idle();
-    const cursor = storage.cache.cursor;
+    const cursor = cacheCursor(storage);
     await seedServer(server, { '/second': minuteNow() - 30 });
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
     await server.idle();
     assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: cursor }]);
-    assert.deepEqual(Object.keys(storage.cache.items).sort(), ['/first', '/second']);
-    assert.ok(storage.cache.cursor > cursor);
+    assert.equal(cacheKeys(storage).length, 2, 'each pull writes a new part');
+    assert.deepEqual(Object.keys(cacheItems(storage)).sort(), ['/first', '/second']);
+    assert.ok(cacheCursor(storage) > cursor);
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
+    await server.idle();
+    assert.equal(cacheKeys(storage).length, 2, 'a pull without rows writes nothing');
 });
 
-test('pull at load: a mark removed on another PC is removed from the cache and the page', async t => {
+test('pull at load: a mark removed on another PC is removed from the view and the page', async t => {
     const server = await newServer(t);
     await seedServer(server, { [`/${MARKED_ITEM}`]: minuteNow() - 60 }, { [`/${MARKED_ITEM}`]: 'hide' });
     const storage = syncStorage(server);
     const browser = fakeBrowser();
     const first = scan(neokyoUrl, neokyoItem(MARKED_ITEM), false, false, storage, false, { browser, server });
     await server.idle();
-    assert.equal(storage.cache.items[`/${MARKED_ITEM}`].m, 'hide');
+    assert.equal(cacheItems(storage)[`/${MARKED_ITEM}`].m, 'hide');
     assert.equal(first.card.style.border, undefined);
     const gm = fakeGm({}, [], { server }).api;
     await rpc(gm, server, server.session().access_token, 'set_mark', { item_key: `/${MARKED_ITEM}`, new_mark: null, click_time: Date.now() + 1 });
@@ -716,7 +784,7 @@ test('pull at load: a mark removed on another PC is removed from the cache and t
     assert.equal(second.card.style.border, MARKED_BORDER, 'marked until the answer arrives');
     await server.idle();
     second.tick();
-    assert.equal(storage.cache.items[`/${MARKED_ITEM}`].m, undefined);
+    assert.equal(cacheItems(storage)[`/${MARKED_ITEM}`].m, 'none');
     assert.equal(second.card.style.border, SEEN_BORDER);
 });
 
@@ -733,24 +801,25 @@ test('pull at load: an item this tab already met during the visit stays visible'
 test('pull at load: a cursor that went backwards means the server was reset; the cache is left alone', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/only': minuteNow() - 60 });
-    const cache = { last: 1, cursor: 999, database: await databaseId(server), items: { '/kept': { s: minuteNow() } } };
-    const storage = syncStorage(server, { cache: structuredClone(cache) });
+    const part = { cursor: 999, database: await databaseId(server), items: { '/kept': { s: minuteNow() } } };
+    const storage = syncStorage(server, { cache_000000999_a: structuredClone(part) });
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
     await server.idle();
-    assert.deepEqual(storage.cache, cache);
+    assert.deepEqual(cacheKeys(storage), ['cache_000000999_a']);
+    assert.deepEqual(storage.cache_000000999_a, part);
     assert.match(storage.sync_last_error, /reset/i);
 });
 
-test('database id: the cache remembers the id of the database it was pulled from', async t => {
+test('database id: every cache part remembers the id of the database it was pulled from', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/only': minuteNow() - 60 });
     const storage = syncStorage(server);
-    await syncScan(server, storage);
-    assert.equal(storage.cache.database, await databaseId(server));
-    const sent = await syncScan(server, storage);
-    clickEye(sent);
-    await sendNow(sent, server);
-    assert.equal(storage.cache.database, await databaseId(server), 'a send that updates the cache keeps the id');
+    const tab = await syncScan(server, storage);
+    clickEye(tab);
+    await sendNow(tab, server);
+    assert.equal(cacheKeys(storage).length, 2);
+    const id = await databaseId(server);
+    assert.deepEqual(cacheKeys(storage).map(key => storage[key].database), [id, id]);
 });
 
 test('database id: a cache from an older version (cursor above 0, no id) pauses sync and nothing is sent', async t => {
@@ -762,68 +831,56 @@ test('database id: a cache from an older version (cursor above 0, no id) pauses 
     assert.match(storage.sync_last_error, /^Pull failed: This browser's data belongs to another database/);
     assert.match(storage.sync_paused, ANOTHER_DATABASE);
     assert.deepEqual(storage.cache, cache, 'the cache is left alone');
+    assert.deepEqual(cacheKeys(storage), ['cache']);
     tab.tick();
     assert.match(syncStatus(tab), ANOTHER_DATABASE);
     await sendNow(tab, server);
     assert.deepEqual(server.requests.map(request => request.name), [], 'nothing is sent');
-    assert.ok(ownOutbox(tab).items['/m42470092884'], 'the entry stays in the queue');
+    assert.ok(unsentItems(storage)['/m42470092884'], 'the entry stays in its batch key');
 });
 
-test('database id: a cache from another database pauses sync; with no cache it works, and an empty cache takes the new id', async t => {
+test('database id: a cache from another database pauses sync; with no cache it works, and an empty cache is no obstacle', async t => {
     const db1 = await newServer(t, { url: 'https://db1.supabase.co' });
     const db2 = await newServer(t, { url: 'https://db2.supabase.co' });
     const network = fakeNetwork(db1, db2);
     await seedServer(db1, { '/one': minuteNow() - 60 });
     const x = offlineBrowser(network, 'mx');
     await signInThroughPanel(visit(x.storage, x.browser, network, 'mx3'), db1, network);
-    assert.equal(x.storage.cache.database, await databaseId(db1));
+    const db1Id = await databaseId(db1);
+    assert.ok(cacheKeys(x.storage).every(key => x.storage[key].database === db1Id));
 
     const switched = visit(x.storage, x.browser, network, 'mx4');
     await signInThroughPanel(switched, db2, network);
     assert.match(x.storage.sync_paused, ANOTHER_DATABASE);
     assert.deepEqual(await serverRows(db2), {}, 'nothing from database 1 reaches database 2');
-    assert.equal(x.storage.cache.database, await databaseId(db1), 'the cache is untouched');
+    assert.ok(cacheKeys(x.storage).every(key => x.storage[key].database === db1Id), 'the cache is untouched');
 
-    for (const key of Object.keys(x.storage)) if (key === 'cache' || isOutboxKey(key)) delete x.storage[key];
+    for (const key of Object.keys(x.storage)) if (isOutboxKey(key)) delete x.storage[key];
     visit(x.storage, x.browser, network, 'mx5');
     await network.idle();
     assert.equal(x.storage.sync_paused, undefined);
-    assert.equal(x.storage.cache.database, await databaseId(db2));
     assert.equal(x.storage.sync_last_error, undefined);
 
     const empty = await newServer(t, { url: 'https://db3.supabase.co' });
-    const storage = syncStorage(empty, { cache: { last: 1, cursor: 0, database: await databaseId(db1), items: {} } });
-    await syncScan(empty, storage);
-    assert.equal(storage.sync_paused, undefined, 'a cache with cursor 0 holds nothing from a database');
-    assert.equal(storage.cache.database, await databaseId(empty));
+    const storage = syncStorage(empty, { cache_000000000_a: { cursor: 0, database: db1Id, items: {} } });
+    const tab = await syncScan(empty, storage);
+    assert.equal(storage.sync_paused, undefined, 'a part with cursor 0 and no items holds nothing from a database');
+    await sendNow(tab, empty);
+    assert.deepEqual(await serverKeys(empty), ['/m42470092884']);
 });
 
-test('database id: sends wait for the page-load pull, so a mismatch is found before anything is sent', async t => {
+test('database id: the load pull runs before anything is sent, so a mismatch pauses sync before a send', async t => {
     const server = await newServer(t);
     const storage = syncStorage(server, { cache: { last: 1, cursor: 1, items: {} } });
     const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server });
-    sendTimers(tab).at(-1).callback();
+    syncTicks(tab)[0].callback();
     await server.idle();
+    await sendNow(tab, server);
     assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'only the pull went out');
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
+    assert.ok(unsentItems(storage)['/m42470092884']);
 });
 
-test('database id: a closed queue is not sent before the page-load pull has checked the database', async t => {
-    const server = await newServer(t);
-    const clock = { ms: Date.now() };
-    const storage = syncStorage(server, {
-        cache: { last: 1, cursor: 1, items: {} },
-        outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }, { last: clock.ms - 1000 })
-    });
-    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server, now: () => clock.ms });
-    clock.ms += 31000;
-    orphanChecks(tab).at(-1).callback();
-    await server.idle();
-    assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'only the pull went out');
-    assert.ok(storage.outbox_gone, 'the closed queue is kept');
-});
-
-test('database id: a cache that holds only confirmed items (cursor 0) from another database pauses sync too', async t => {
+test('database id: a cache part that holds only sent items (cursor 0) from another database pauses sync too', async t => {
     const server = await newServer(t);
     const other = '00000000-0000-4000-8000-000000000001';
     const cache = { last: 1, cursor: 0, database: other, items: { '/kept': { s: minuteNow() } } };
@@ -836,27 +893,28 @@ test('database id: a cache that holds only confirmed items (cursor 0) from anoth
 test('database id: an answer without a database id is an error that names schema.sql', async t => {
     const server = await newServer(t);
     server.omitDatabase = true;
+    await seedServer(server, { '/only': minuteNow() - 60 });
     const storage = syncStorage(server);
     await syncScan(server, storage);
     assert.match(storage.sync_last_error, /^Pull failed: .*schema\.sql/);
-    assert.equal(storage.cache, undefined);
+    assert.deepEqual(cacheKeys(storage), []);
 });
 
 test('pull at load: a failed pull keeps the cache, records the error, and a later successful pull clears it', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/only': minuteNow() - 60 });
-    const storage = syncStorage(server, { cache: { last: 1, cursor: 0, database: await databaseId(server), items: { '/kept': { s: minuteNow() } } } });
+    const storage = syncStorage(server, { cache_000000000_a: { cursor: 0, database: await databaseId(server), items: { '/kept': { s: minuteNow() } } } });
     const browser = fakeBrowser();
     server.offline = true;
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
     await server.idle();
-    assert.deepEqual(Object.keys(storage.cache.items), ['/kept']);
+    assert.deepEqual(Object.keys(cacheItems(storage)), ['/kept']);
     assert.match(storage.sync_last_error, /pull failed.*network/i);
     server.offline = false;
     scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server });
     await server.idle();
     assert.equal(storage.sync_last_error, undefined);
-    assert.deepEqual(Object.keys(storage.cache.items).sort(), ['/kept', '/only']);
+    assert.deepEqual(Object.keys(cacheItems(storage)).sort(), ['/kept', '/only']);
 });
 
 test('pull at load: nothing is requested without setup', async t => {
@@ -866,66 +924,24 @@ test('pull at load: nothing is requested without setup', async t => {
     assert.equal(server.requests.length, 0);
 });
 
-test('sending: confirmed entries are merged into the cache without moving its cursor', async t => {
-    const server = await newServer(t);
-    await seedServer(server, { '/seeded': minuteNow() - 60 });
-    const storage = syncStorage(server, { cache: { last: 1, cursor: 1, database: await databaseId(server), items: {} } });
-    const tab = await syncScan(server, storage);
-    clickEye(tab);
-    await sendNow(tab, server);
-    assert.equal(storage.cache.cursor, 1);
-    assert.equal(storage.cache.items['/m42470092884'].m, 'hide');
-    assert.ok(storage.cache.items['/m42470092884'].s >= minuteNow() - 1);
-    clickEye(tab);
-    await sendNow(tab, server);
-    assert.equal(storage.cache.items['/m42470092884'].m, undefined, 'a confirmed unmark clears the cached mark');
-    assert.equal(storage.cache.cursor, 1);
-});
-
-const closedOutbox = (items, extra = {}) => ({ last: Date.now() - 120000, base: 0, items, ...extra });
-const orphanChecks = result => pendingTimers(result, 'runOrphanCheck');
-
-test('closed tabs: an outbox whose tab is gone is sent at load, merged into the cache, and deleted', async t => {
+test('7.42 keys: the cache is read as a cache part, the queues are sent by the leader and deleted', async t => {
     const server = await newServer(t);
     const now = minuteNow();
-    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: now }, '/g2': { s: now } }) });
-    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
-    await server.idle();
-    assert.deepEqual(await serverKeys(server), ['/g1', '/g2']);
+    const storage = syncStorage(server, {
+        cache: { last: 1, cursor: 0, database: await databaseId(server), items: { '/c1': { s: now - 10, m: 'hide' } } },
+        outbox_gone: closedOutbox({ '/g1': { s: now }, '/g2': { s: now } })
+    });
+    const tab = await syncScan(server, storage);
+    tab.tick();
+    assert.equal(panelText(tab.body)[0], 'Stored items: 4');
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/g1', '/g2', '/m42470092884']);
     assert.equal(storage.outbox_gone, undefined);
-    assert.ok(storage.cache.items['/g1']);
+    assert.equal(storage.cache.items['/c1'].m, 'hide', 'the 7.42 cache stays until a cache fold');
+    assert.ok(cacheItems(storage)['/g1']);
 });
 
-test('closed tabs: the outbox of a tab that is still open is left to its owner', async t => {
-    const server = await newServer(t);
-    const browser = fakeBrowser();
-    const storage = syncStorage(server);
-    const owner = await syncScan(server, storage, { browser });
-    const ownerOutbox = structuredClone(ownOutbox(owner));
-    ownerOutbox.last = Date.now() - 120000;
-    storage[ownOutboxKey(owner)] = ownerOutbox;
-    await syncScan(server, storage, { browser, tab: { seenOutboxId: 'second' } });
-    assert.deepEqual(await serverKeys(server), []);
-    assert.ok(storage[ownOutboxKey(owner)]);
-});
-
-test('closed tabs: a recently written outbox waits for the 30 s age guard and the 60 s check picks it up', async t => {
-    const server = await newServer(t);
-    const clock = { ms: Date.now() };
-    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }, { last: clock.ms - 5000 }) });
-    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server, now: () => clock.ms });
-    await server.idle();
-    assert.deepEqual(await serverKeys(server), []);
-    assert.equal(orphanChecks(tab).at(-1).ms, 60000);
-    clock.ms += 31000;
-    orphanChecks(tab).at(-1).callback();
-    await server.idle();
-    assert.deepEqual(await serverKeys(server), ['/g1']);
-    assert.equal(storage.outbox_gone, undefined);
-    assert.equal(orphanChecks(tab).at(-1).ms, 60000, 'the check keeps running');
-});
-
-test('closed tabs: marks are resent with their click times, so a newer click on the server wins', async t => {
+test('7.42 keys: queued marks are sent with their click times, so a newer click on the server wins', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/x': minuteNow() - 60 }, { '/x': 'hide' });
     const now = minuteNow();
@@ -933,60 +949,150 @@ test('closed tabs: marks are resent with their click times, so a newer click on 
     const storage = syncStorage(server, {
         outbox_gone: closedOutbox({ '/x': { s: now, m: 'none', mt: older }, '/y': { s: now, m: 'hide', mt: older } })
     });
-    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
-    await server.idle();
+    const tab = await syncScan(server, storage);
+    await sendNow(tab, server);
     const marks = server.requests.filter(request => request.name === 'set_mark');
     assert.deepEqual(marks.map(request => request.args.click_time), [older, older]);
-    const rows = (await server.db.query(`select key, mark from public.sync_item order by key`)).rows;
+    const rows = (await server.db.query(`select key, mark from public.sync_item where key in ('/x', '/y') order by key`)).rows;
     assert.deepEqual(rows, [{ key: '/x', mark: 'hide' }, { key: '/y', mark: 'hide' }], 'the stale unmark of /x was dropped');
     assert.equal(storage.outbox_gone, undefined);
 });
 
-test('closed tabs: a tab stores the cursor it had loaded as the base of a new outbox and keeps it while entries remain', async t => {
+test('cache fold: above 8 parts the leader writes their union as one part first, then deletes them', async t => {
+    const server = await newServer(t);
+    for (let change = 1; change <= 7; change++) await seedServer(server, { [`/s${change}`]: minuteNow() - 60 });
+    const id = await databaseId(server);
+    const now = minuteNow();
+    const parts = Object.fromEntries(Array.from({ length: 8 }, (value, index) => [`cache_${String(index).padStart(9, '0')}_p`,
+        { cursor: index, database: id, items: { [`/p${index}`]: { s: now - index }, '/shared': { s: now - index, m: index % 2 ? 'hide' : 'none', mt: 1000 + index } } }]));
+    const storage = syncStorage(server, parts);
+    const tab = await syncScan(server, storage);
+    assert.equal(cacheKeys(storage).length, 8, 'eight parts are not folded');
+    const before = cacheItems(storage);
+    const writes = tab.writes.length;
+    await sendNow(tab, server);
+    const keys = cacheKeys(storage);
+    assert.equal(keys.length, 1);
+    const folded = storage[keys[0]];
+    assert.ok(folded.cursor > 7);
+    assert.equal(folded.database, id);
+    assert.deepEqual(folded.items['/shared'], { s: now - 7, m: 'hide', mt: 1007 }, 'the first seen time and the latest click');
+    for (const key of Object.keys(before)) assert.ok(folded.items[key], key);
+    assert.ok(folded.items['/m42470092884']);
+    const newWrites = tab.writes.slice(writes).filter(isCachePart);
+    assert.equal(newWrites.length, 2, 'the round part, then the fold');
+    assert.equal(newWrites[1], keys[0]);
+});
+
+test('local fold: without a server the leader folds more than 50 batch keys into one, and leaves 50 alone', async t => {
+    const now = minuteNow();
+    const keys = count => Object.fromEntries(Array.from({ length: count }, (value, index) => [`batch_${1000 + index}_k${index}`, { items: { [`/f${index}`]: { s: now } } }]));
+    const few = scan(neokyoUrl, neokyoItem('m1'), false, false, migrated(keys(50)), false, { browser: fakeBrowser() });
+    syncTicks(few)[0].callback();
+    assert.equal(batchKeys(few.storage).length, 50);
+    const many = scan(neokyoUrl, neokyoItem('m1'), false, false, migrated(keys(51)), false, { browser: fakeBrowser() });
+    const before = storedItems(many.storage);
+    syncTicks(many)[0].callback();
+    assert.equal(batchKeys(many.storage).length, 1);
+    assert.deepEqual(storedItems(many.storage), before);
+    const browser = fakeBrowser();
+    fakeGm({}, [], { browser, tab: { seenTabId: 'a', focusedAt: 2 } });
+    const notLeader = scan(neokyoUrl, neokyoItem('m1'), false, false, migrated(keys(51)), false,
+        { browser, hasFocus: false, tab: { seenTabId: 'b', focusedAt: 1 } });
+    syncTicks(notLeader)[0].callback();
+    assert.equal(batchKeys(notLeader.storage).length, 51, 'a tab that is not the leader folds nothing');
+});
+
+test('leader: the focused tab leads; another tab sends nothing, writes no cache part, and leads once it gets focus', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/seeded': minuteNow() - 60 });
+    const browser = fakeBrowser();
     const storage = syncStorage(server);
-    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, storage, false, { browser: fakeBrowser(), server });
+    const clock = { ms: Date.now() };
+    const first = await syncScan(server, storage, { browser, now: () => clock.ms });
+    assert.equal(cacheKeys(storage).length, 1);
+    clock.ms += 1000;
+    const second = scan(neokyoUrl, neokyoItem('mSecond'), false, true, storage, false, { browser, server, hasFocus: false, now: () => clock.ms });
     await server.idle();
-    assert.equal(storage.cache.cursor, 1);
-    clickEye(tab);
-    assert.equal(ownOutbox(tab).base, 1);
-    storage.cache = { ...storage.cache, cursor: 5 };
-    clickEye(tab);
-    assert.equal(ownOutbox(tab).base, 1, 'older entries keep the older base');
+    assert.equal(batchKeys(storage).length, 2, 'a tab without focus still records new items');
+    assert.deepEqual(second.writes.filter(key => !key.startsWith('batch_')), [], 'and writes nothing else');
+    await sendNow(second, server);
+    assert.deepEqual(server.requests.filter(request => request.name !== 'pull'), [], 'it sends nothing');
+    first.loseFocus();
+    await sendNow(second, server);
+    assert.deepEqual(server.requests.filter(request => request.name !== 'pull'), [], 'without focus anywhere the tab focused last leads');
+    await sendNow(first, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mSecond', '/seeded']);
+    assert.deepEqual(batchKeys(storage), []);
+
+    clock.ms += 1000;
+    second.gainFocus();
+    await server.idle();
+    assert.equal(second.tab().focusedAt, clock.ms);
+    second.link.href = neokyoItem('mThird');
+    second.tick();
+    second.loseFocus();
+    const parts = cacheKeys(storage).length;
+    await sendNow(first, server);
+    assert.equal(cacheKeys(storage).length, parts, 'the tab that lost leadership writes no cache part');
+    await sendNow(second, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mSecond', '/mThird', '/seeded']);
 });
 
-test('closed tabs: a failed adoption keeps the outbox for the next check', async t => {
+test('leader: with no script tab focused, the open tab focused last leads; when it closes, the next one does', async t => {
     const server = await newServer(t);
-    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }) });
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const older = await syncScan(server, storage, { browser, hasFocus: false, tab: { seenTabId: 'older', focusedAt: 100 } });
+    const newer = await syncScan(server, storage, { browser, hasFocus: false, tab: { seenTabId: 'newer', focusedAt: 200 } });
+    await sendNow(older, server);
+    assert.deepEqual(server.requests, []);
+    await sendNow(newer, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+    newer.close();
+    storage.batch_1_x = { items: { '/x1': { s: minuteNow() } } };
+    await sendNow(older, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/x1']);
+});
+
+test('leader: a tab that is not the leader keeps the rows of its load pull in memory only', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/first': minuteNow() - 60 });
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    await syncScan(server, storage, { browser });
+    const parts = structuredClone(cacheKeys(storage).map(key => storage[key]));
+    await seedServer(server, { '/mSecond': minuteNow() - 30 });
+    const other = scan(neokyoUrl, neokyoItem('mSecond'), false, false, storage, false, { browser, server, hasFocus: false });
+    assert.equal(other.wrapper.style.display, undefined);
+    await server.idle();
+    assert.deepEqual(cacheKeys(storage).map(key => storage[key]), parts, 'no cache part was written');
+    assert.deepEqual(other.writes, []);
+    other.tick();
+    assert.equal(other.wrapper.style.display, 'none', 'the pulled row hides its card');
+    assert.equal(panelText(other.body)[0], 'Stored items: 3');
+    findByAction(other.body, 'backup').listeners.click();
+    const backup = JSON.parse(await other.blobs.at(-1).text());
+    assert.ok(backup.items['/mSecond'], 'rows in memory are part of the view');
+});
+
+test('write-once: scans, clicks and folds each write a new batch key and no batch key is written twice', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server);
+    const clock = { ms: Date.now() };
+    const tab = await syncScan(server, storage, { now: () => clock.ms, random: () => 0.5 });
+    clickEye(tab);
+    clickEye(tab);
+    tab.link.href = neokyoItem('mNext');
+    tab.tick();
+    tab.tick();
+    assert.equal(batchWrites(tab).length, 4, 'scan, click, click, scan; nothing for scans without new items');
     server.offline = true;
-    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
-    await server.idle();
-    assert.ok(storage.outbox_gone);
-    server.offline = false;
-    orphanChecks(tab).at(-1).callback();
-    await server.idle();
-    assert.equal(storage.outbox_gone, undefined);
-    assert.deepEqual(await serverKeys(server), ['/g1']);
-});
-
-test('closed tabs: an outbox written again while it was being sent is not deleted', async t => {
-    const server = await newServer(t);
-    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }) });
-    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
-    storage.outbox_gone = closedOutbox({ '/g1': { s: minuteNow() }, '/g2': { s: minuteNow() } }, { last: Date.now() });
-    await server.idle();
-    assert.ok(storage.outbox_gone, 'the owner was alive after all and keeps its outbox');
-    assert.ok(Object.keys(storage.outbox_gone.items).includes('/g2'));
-});
-
-test('closed tabs: nothing is adopted without setup', async t => {
-    const server = await newServer(t);
-    const storage = migrated({ outbox_gone: closedOutbox({ '/g1': { s: minuteNow() } }) });
-    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server });
-    await server.idle();
-    assert.equal(server.requests.length, 0);
-    assert.ok(storage.outbox_gone);
+    await sendNow(tab, server);
+    const written = batchWrites(tab);
+    assert.equal(written.length, 5, 'the fold wrote one more');
+    assert.equal(new Set(written).size, written.length, 'every batch key was written once');
+    assert.equal(unsentItems(storage)['/m42470092884'].m, 'none', 'the later click wins');
 });
 
 const leaveEvent = () => ({ prevented: 0, returnValue: undefined, preventDefault() { this.prevented++; } });
@@ -995,102 +1101,82 @@ const fireLeave = (tab, event = leaveEvent()) => {
     return event;
 };
 
-test('leaving: becoming hidden sends the own outbox at once, becoming visible does not', async t => {
+test('leaving: no prompt while sending works; the leader asks only while its last round failed and batch keys exist', async t => {
     const server = await newServer(t);
-    const tab = await syncScan(server, syncStorage(server));
-    tab.document.visibilityState = 'visible';
-    tab.documentListeners.visibilitychange.forEach(listener => listener());
-    await server.idle();
-    assert.equal(server.requests.length, 0);
-    tab.document.visibilityState = 'hidden';
-    tab.documentListeners.visibilitychange.forEach(listener => listener());
-    await server.idle();
-    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
-});
-
-test('leaving: unsent entries make beforeunload ask for confirmation and try one more send', async t => {
-    const server = await newServer(t);
-    const tab = await syncScan(server, syncStorage(server));
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { browser });
+    assert.equal(fireLeave(tab).prevented, 0, 'unsent items alone do not ask');
+    server.offline = true;
+    await sendNow(tab, server);
     const event = fireLeave(tab);
     assert.equal(event.prevented, 1);
     assert.equal(event.returnValue, '');
-    await server.idle();
-    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
-    assert.equal(fireLeave(tab).prevented, 0, 'nothing is left to lose once everything is sent');
-});
-
-test('leaving: an unreachable server keeps the prompt because the entries are still unsent', async t => {
-    const server = await newServer(t);
-    const tab = await syncScan(server, syncStorage(server));
-    server.offline = true;
+    const other = await syncScan(server, storage, { browser, hasFocus: false });
+    assert.equal(fireLeave(other).prevented, 0, 'a tab that is not the leader never asks');
+    server.offline = false;
     fireLeave(tab);
     await server.idle();
-    assert.equal(fireLeave(tab).prevented, 1);
+    assert.deepEqual(server.requests, [], 'leaving sends nothing');
+    storage.sync_retry_at = 0;
+    await sendNow(tab, server);
+    assert.equal(fireLeave(tab).prevented, 0, 'nothing is asked once everything is sent');
 });
 
-test('leaving: there is no prompt without setup', async t => {
-    const server = await newServer(t);
-    const tab = await syncScan(server, migrated());
-    assert.equal(fireLeave(tab).prevented, 0);
-    assert.equal(server.requests.length, 0);
-});
-
-test('leaving: the script\'s own auto reload does not prompt but still tries to send', async t => {
+test('leaving: becoming hidden sends nothing', async t => {
     const server = await newServer(t);
     const tab = await syncScan(server, syncStorage(server));
+    tab.document.visibilityState = 'hidden';
+    tab.documentListeners.visibilitychange.forEach(listener => listener());
+    await server.idle();
+    assert.deepEqual(server.requests, []);
+});
+
+test('leaving: there is no prompt without setup, and the script\'s own auto reload never asks', async t => {
+    const server = await newServer(t);
+    const unset = await syncScan(server, migrated({ sync_last_error: 'Network error' }));
+    assert.equal(fireLeave(unset).prevented, 0);
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage);
+    server.offline = true;
+    await sendNow(tab, server);
     pendingTimers(tab, 'tryAutoReload').at(-1).callback();
     assert.equal(tab.reloads(), 1);
     assert.equal(fireLeave(tab).prevented, 0);
-    await server.idle();
-    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
 const syncStatus = tab => panelText(tab.body).find(text => text.startsWith('Sync:'));
+const syncStatusNode = tab => tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section').children
+    .find(node => node.tag === 'p' && node.textContent.startsWith('Sync:'));
 
-test('status line: counts this tab\'s unsent entries, the other queues\' in brackets, and shows when all are sent', async t => {
-    const server = await newServer(t);
-    const clock = { ms: Date.now() };
-    const storage = syncStorage(server, { outbox_other: closedOutbox({ '/o1': { s: minuteNow() }, '/o2': { s: minuteNow() } }, { last: clock.ms }) });
-    const tab = await syncScan(server, storage, { now: () => clock.ms });
-    tab.tick();
-    assert.equal(syncStatus(tab), 'Sync: 1 not sent (+2 in other tabs)');
-    await sendNow(tab, server);
-    assert.equal(syncStatus(tab), 'Sync: 0 not sent (+2 in other tabs)');
-    const statusNode = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section').children
-        .find(node => node.tag === 'p' && node.textContent.startsWith('Sync:'));
-    assert.equal(statusNode.className, 'sync-warn', 'still amber: other queues have entries');
-    clock.ms += 31000;
-    orphanChecks(tab).at(-1).callback();
-    await server.idle();
-    assert.match(syncStatus(tab), /^Sync: all sent \d\d:\d\d$/);
-});
-
-test('status line: an error is shown with the number of unsent entries; no sync line without setup', async t => {
-    const server = await newServer(t);
-    const tab = await syncScan(server, syncStorage(server), { random: () => 0.5 });
-    server.offline = true;
-    await sendNow(tab, server);
-    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error, retry in 0:15');
-    const unset = await syncScan(server, migrated());
-    unset.tick();
-    assert.equal(syncStatus(unset), undefined);
-    assert.equal(findByAction(unset.body, 'send-all').hidden, true);
-});
-
-test('status line: after a failed send the status line and the Sync title count down to the retry, in every tab', async t => {
+test('status line: from storage only and the same in every tab: sending N, all sent HH:MM, or red with the error and the retry countdown', async t => {
     const server = await newServer(t);
     const clock = { ms: Date.now() };
     const browser = fakeBrowser();
     const storage = syncStorage(server);
-    const tab = await syncScan(server, storage, { browser, now: () => clock.ms, random: () => 0.5 });
-    const other = await syncScan(server, storage, { browser, now: () => clock.ms, tab: { seenOutboxId: 'other' } });
-    server.offline = true;
-    await sendNow(tab, server);
-    clock.ms += 5000;
+    const fresh = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, server, now: () => clock.ms });
+    await server.idle();
+    assert.equal(syncStatus(fresh), 'Sync: up to date');
+    const tab = await syncScan(server, storage, { browser, now: () => clock.ms, random: () => 0.5, tab: { seenTabId: 'tab' } });
+    const other = await syncScan(server, storage, { browser, now: () => clock.ms, hasFocus: false, tab: { seenTabId: 'other' } });
     tab.tick();
     other.tick();
-    assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 0:10');
-    assert.match(syncStatus(other), /- Network error, retry in 0:10$/, 'other tabs show the same retry time');
+    assert.equal(syncStatus(tab), 'Sync: sending 1');
+    assert.equal(syncStatusNode(tab).className, 'sync-wait');
+    assert.equal(syncStatus(other), 'Sync: sending 1', 'one entry in two batch keys counts once');
+    await sendNow(tab, server);
+    other.tick();
+    assert.match(syncStatus(other), /^Sync: all sent \d\d:\d\d$/);
+    assert.equal(syncStatusNode(other).className, 'sync-ok');
+    clickEye(tab);
+    server.offline = true;
+    await sendNow(tab, server);
+    assert.equal(syncStatus(tab), 'Sync: 1 not sent - Network error, retry in 0:15');
+    assert.equal(syncStatusNode(tab).className, 'pending');
+    clock.ms += 5000;
+    other.tick();
+    assert.equal(syncStatus(other), 'Sync: 1 not sent - Network error, retry in 0:10');
+    assert.equal(syncSummary(other).textContent, 'Sync - failed, retry in 0:10');
     server.offline = false;
     clock.ms += 10000;
     await sendNow(tab, server);
@@ -1099,64 +1185,44 @@ test('status line: after a failed send the status line and the Sync title count 
     assert.equal(storage.sync_retry_at, undefined);
 });
 
-test('send all: signing in asks every open tab, also ones opened before, to send its queue', async t => {
+test('status line: no sync line and no Send all without setup', async t => {
     const server = await newServer(t);
-    const browser = fakeBrowser();
-    const storage = migrated();
-    const before = scan(neokyoUrl, neokyoItem('mBefore'), false, true, storage, false, { browser, server });
-    assert.ok(ownOutbox(before).items['/mBefore']);
-    const signing = scan(neokyoUrl, neokyoItem('mSigning'), false, true, storage, false, { browser, server });
-    await signInThroughPanel(signing, server, server);
-    assert.deepEqual(await serverKeys(server), ['/mBefore', '/mSigning']);
-    assert.equal(storage[ownOutboxKey(before)], undefined, 'the background tab emptied its queue');
+    const unset = await syncScan(server, migrated());
+    unset.tick();
+    assert.equal(syncStatus(unset), undefined);
+    assert.equal(findByAction(unset.body, 'send-all').hidden, true);
 });
 
-test('send all: the first successful send after a failure asks every open tab to send its queue', async t => {
+test('send all: the pressing tab runs a round at once, also before the retry time, with every tab\'s batch keys', async t => {
     const server = await newServer(t);
     const browser = fakeBrowser();
-    const storage = syncStorage(server);
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/gone': { s: minuteNow() } }) });
     const first = await syncScan(server, storage, { browser });
-    scan(neokyoUrl, neokyoItem('mSecond'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'second' } });
+    scan(neokyoUrl, neokyoItem('m2'), false, true, storage, false, { browser, server, hasFocus: false });
     await server.idle();
     server.offline = true;
     await sendNow(first, server);
+    assert.ok(storage.sync_retry_at > Date.now());
     server.offline = false;
-    await sendNow(first, server);
-    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mSecond']);
-    assert.equal(storage.outbox_second, undefined, 'the other tab sent without waiting for its own timer');
-});
-
-test('send all: sends this tab, adopts closed tabs at once, and asks the other open tabs to send theirs', async t => {
-    const server = await newServer(t);
-    const browser = fakeBrowser();
-    const clock = { ms: Date.now() };
-    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/gone': { s: minuteNow() } }, { last: clock.ms }) });
-    const first = await syncScan(server, storage, { browser, now: () => clock.ms });
-    const second = scan(neokyoUrl, neokyoItem('m2'), false, true, storage, false, { browser, server });
-    await server.idle();
-    server.requests.length = 0;
     assert.equal(findByAction(first.body, 'send-all').hidden, false);
     findByAction(first.body, 'send-all').listeners.click();
     await server.idle();
     assert.deepEqual(await serverKeys(server), ['/gone', '/m2', '/m42470092884']);
-    assert.equal(storage.outbox_gone, undefined);
-    assert.equal(storage[ownOutboxKey(second)], undefined, 'the other tab sent its own outbox');
-    assert.equal(storage[ownOutboxKey(first)], undefined);
-    clock.ms += 6000;
+    assert.deepEqual(batchKeys(storage), []);
     first.tick();
     assert.match(syncStatus(first), /^Sync: all sent/);
 });
 
-test('send all: while the server is unreachable nothing is lost and the status stays red', async t => {
+test('send all: while the server is unreachable nothing is lost, the keys fold into one and the status stays red', async t => {
     const server = await newServer(t);
-    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/gone': { s: minuteNow() } }, { last: Date.now() }) });
+    const storage = syncStorage(server, { outbox_gone: closedOutbox({ '/gone': { s: minuteNow() } }) });
     const tab = await syncScan(server, storage);
     server.offline = true;
     findByAction(tab.body, 'send-all').listeners.click();
     await server.idle();
-    assert.ok(storage.outbox_gone);
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
-    assert.match(syncStatus(tab), /^Sync: 1 not sent \(\+1 in other tabs\) - /);
+    assert.equal(batchKeys(storage).length, 1);
+    assert.deepEqual(Object.keys(unsentItems(storage)).sort(), ['/gone', '/m42470092884']);
+    assert.match(syncStatus(tab), /^Sync: 2 not sent - Network error/);
 });
 
 const setupField = (tab, name) => findByAction(tab.body, `setup-${name}`);
@@ -1170,11 +1236,13 @@ const syncSummary = tab => {
 };
 const setupMessage = tab => findByAction(tab.body, 'setup-message').textContent;
 
-test('setup: signing in stores the settings and session, clears the password, and starts syncing', async t => {
+test('setup: signing in stores the settings and session, clears the password, pulls first and sends at the next tick', async t => {
     const server = await newServer(t);
     await seedServer(server, { '/other': minuteNow() - 60 });
+    const browser = fakeBrowser();
     const storage = migrated();
-    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser: fakeBrowser(), server });
+    const before = scan(neokyoUrl, neokyoItem('mBefore'), false, true, storage, false, { browser, server, hasFocus: false });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser, server });
     assert.equal(syncSummary(tab).textContent, 'Sync - not set up');
     assert.equal(syncStatus(tab), undefined);
     fillSetup(tab, server, { url: `${server.url}/` });
@@ -1186,8 +1254,12 @@ test('setup: signing in stores the settings and session, clears the password, an
     assert.ok(storage.sync_session.access_token && storage.sync_session.refresh_token);
     assert.equal(setupField(tab, 'password').value, '', 'the password is not kept');
     assert.deepEqual(Object.values(storage).filter(value => value === server.password), []);
-    assert.deepEqual(Object.keys(storage.cache.items), ['/other'], 'the first pull ran');
-    assert.equal(sendTimers(tab).at(-1).ms, SEND_DELAY_MS, 'entries waiting in the outbox are scheduled');
+    assert.deepEqual(server.requests.map(request => request.name), ['auth:password', 'pull'], 'only a pull before the tick');
+    assert.deepEqual(Object.keys(cacheItems(storage)), ['/other']);
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mBefore', '/other'], 'items recorded before the sign-in are sent too');
+    assert.deepEqual(batchKeys(storage), []);
+    assert.equal(before.writes.filter(key => !key.startsWith('batch_')).length, 0);
     tab.tick();
     assert.match(syncSummary(tab).textContent, /^Sync - /);
     assert.equal(findByAction(tab.body, 'sign-out').hidden, false);
@@ -1236,7 +1308,7 @@ test('setup: the form is prefilled after a reload and signing out keeps URL, key
     assert.equal(storage.sync_session, undefined);
     assert.equal(storage.sync_url, server.url);
     assert.equal(storage.sync_email, server.email);
-    assert.ok(ownOutbox(tab).items['/m42470092884'], 'unsent entries stay');
+    assert.ok(unsentItems(storage)['/m42470092884'], 'unsent entries stay');
     tab.tick();
     assert.equal(syncStatus(tab), undefined);
     assert.equal(syncSummary(tab).textContent, 'Sync - not set up');
@@ -1257,37 +1329,38 @@ test('panel: the Sync group title shows the last send time or a failure, and Man
     assert.deepEqual(titles, ['Sync - failed, retry in 0:15', 'Locally', 'Storage']);
 });
 
-test('clock check: a server clock more than 10 minutes off stops sending until a pull at load succeeds again', async t => {
+test('clock check: a server clock more than 10 minutes off pauses sending until a pull is within tolerance again', async t => {
     const clock = { offsetMs: 20 * 60000 };
     const server = await newServer(t, { now: () => Date.now() + clock.offsetMs });
     const storage = syncStorage(server);
     const tab = await syncScan(server, storage);
     assert.match(storage.sync_last_error, /^Pull failed: Clock is off by 20 minutes/);
+    assert.match(storage.sync_paused, /^Clock is off by 20 minutes/);
     await sendNow(tab, server);
     assert.equal(server.requests.length, 0, 'sending is paused without a request');
-    assert.ok(ownOutbox(tab).items['/m42470092884']);
-    assert.equal(sendTimers(tab).length, 1, 'no retry is scheduled');
+    assert.ok(unsentItems(storage)['/m42470092884']);
+    assert.equal(storage.sync_retry_at, undefined, 'no retry is scheduled');
     clock.offsetMs = 5 * 60000;
     const reloaded = await syncScan(server, storage, { tab: tab.tab() });
     assert.equal(storage.sync_last_error, undefined, 'a pull within 10 minutes clears the pause');
+    assert.equal(storage.sync_paused, undefined);
     await sendNow(reloaded, server);
     assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
-test('clock check: the pull at load that ends a pause sends this tab\'s queue at once and asks the other open tabs to send theirs', async t => {
+test('clock check: a tab that gets focus pulls while paused, ends the pause, and its next tick sends', async t => {
     const clock = { offsetMs: 20 * 60000 };
     const server = await newServer(t, { now: () => Date.now() + clock.offsetMs });
-    const browser = fakeBrowser();
     const storage = syncStorage(server);
-    await syncScan(server, storage, { browser });
-    scan(neokyoUrl, neokyoItem('mB'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'b' } });
-    await server.idle();
-    assert.match(storage.sync_paused, /^Clock is off by 20 minutes/);
+    const tab = await syncScan(server, storage);
+    assert.ok(storage.sync_paused);
     clock.offsetMs = 5 * 60000;
-    scan(neokyoUrl, neokyoItem('mC'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'c' } });
+    tab.gainFocus();
     await server.idle();
+    assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'a paused round only pulls');
     assert.equal(storage.sync_paused, undefined);
-    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mB', '/mC'], 'no send timer had to fire');
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
 });
 
 // A tab that records what it is asked and answers every confirmation with `answer`.
@@ -1327,12 +1400,18 @@ test('reset local data: cancelling keeps everything', () => {
     assert.deepEqual(storage, before);
 });
 
-test('reset local data: without a server it deletes everything and says the items are gone for good', () => {
-    const storage = migrated({ outbox_old: closedOutbox({ '/o1': { s: minuteNow() } }), cache: { last: 1, cursor: 0, items: { '/c1': { s: minuteNow() } } }, seen_items_previous: { last: 1, items: {} } });
+test('reset local data: without a server it deletes every cache part and batch key and says the items are gone for good', () => {
+    const storage = migrated({
+        outbox_old: closedOutbox({ '/o1': { s: minuteNow() } }),
+        cache: { last: 1, cursor: 0, items: { '/c1': { s: minuteNow() } } },
+        cache_000000003_a: { cursor: 3, items: { '/c2': { s: minuteNow() } } },
+        batch_1_a: { items: { '/b1': { s: minuteNow() } } },
+        seen_items_previous: { last: 1, items: {} }
+    });
     const { tab, prompts, alerts } = resetTab(storage);
     pressReset(tab);
-    assert.match(prompts[0], /^Delete the 3 items stored in this browser\? No server is set up, so they are lost for good unless you made a backup\./);
-    assert.deepEqual(Object.keys(storage).filter(key => key === 'cache' || key === 'seen_items_previous' || key.startsWith('outbox_')), []);
+    assert.match(prompts[0], /^Delete the 5 items stored in this browser\? No server is set up, so they are lost for good unless you made a backup\./);
+    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) || key === 'seen_items_previous'), []);
     assert.deepEqual(alerts, ['Local data deleted.']);
     tab.tick();
     assert.equal(panelText(tab.body)[0], 'Stored items: 0');
@@ -1355,13 +1434,12 @@ test('reset local data: with a server it keeps the sign-in, clears errors, sends
     assert.match(prompts[0], /The server keeps its data/);
     await server.idle();
     assert.equal(alerts.at(-1), 'Local data deleted. The items are loaded from the server now.');
-    assert.deepEqual(Object.keys(storage).filter(key => key === 'seen_items_previous' || key.startsWith('outbox_')), []);
-    assert.deepEqual(Object.keys(storage.cache.items).sort(), ['/s1', '/s2'], 'the cache holds only what the server sent');
+    assert.deepEqual(Object.keys(storage).filter(key => key === 'seen_items_previous' || isBatchKey(key)), []);
+    assert.deepEqual(Object.keys(cacheItems(storage)).sort(), ['/s1', '/s2'], 'the cache holds only what the server sent');
     for (const key of ['sync_url', 'sync_publishable_key', 'sync_session', 'sync_email']) assert.ok(storage[key], `${key} is kept`);
     for (const key of ['sync_last_error', 'sync_paused', 'sync_retry_at']) assert.equal(storage[key], undefined, `${key} is cleared`);
     assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'nothing is sent');
     assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: 0 }]);
-    assert.equal(sendTimers(tab).length, 0, 'the send timer is cancelled');
     tab.tick();
     assert.equal(panelText(tab.body)[0], 'Stored items: 2');
 });
@@ -1380,6 +1458,7 @@ test('backup, reset local data, restore: the restored items are exactly the back
     assert.deepEqual(storedItems(storage), {}, 'nothing is left');
     await tab.restore(JSON.stringify(backup));
     assert.deepEqual(storedItems(storage), backup.items);
+    assert.equal(batchKeys(storage).length, 1);
 });
 
 test('database size: the panel warns above 400 MB', async t => {
@@ -1459,11 +1538,12 @@ function visit(storage, browser, network, id, options = {}) {
     return scan(neokyoUrl, neokyoItem(id), false, true, storage, false, { browser, server: network, ...options });
 }
 
+// Signs in, waits for the pull, then fires the tab's next tick.
 async function signInThroughPanel(tab, server, network) {
     fillSetup(tab, server);
     await findByAction(tab.body, 'sign-in').listeners.click();
     await network.idle();
-    if (sendTimers(tab).length > 0) await sendNow(tab, network);
+    await sendNow(tab, network);
 }
 
 // A browser that worked offline for weeks: two closed tabs, one hide mark.
@@ -1520,12 +1600,14 @@ test('switching database: the browser pauses, and after Reset local data it work
     await network.idle();
     assert.equal(x.storage.sync_paused, undefined);
     assert.equal(x.storage.sync_last_error, undefined);
-    assert.equal(x.storage.cache.database, await databaseId(db2));
     assert.deepEqual(viewKeys(x.storage), [], 'the second database is empty, so the view is');
     const onDb2 = visit(x.storage, x.browser, network, 'mx5');
+    await network.idle();
     await sendNow(onDb2, network);
     assert.deepEqual(await serverRows(db2), { '/mx5': null });
     assert.deepEqual(await serverRows(db1), rowsOnDb1, 'database 1 is unchanged');
+    const db2Id = await databaseId(db2);
+    assert.ok(cacheKeys(x.storage).length > 0 && cacheKeys(x.storage).every(key => x.storage[key].database === db2Id));
     onDb2.close();
     switched.close();
 
@@ -1552,8 +1634,7 @@ function loadModules(timers = []) {
 
 const gmOf = fake => ({
     getValue: fake.api.GM_getValue, setValue: fake.api.GM_setValue, deleteValue: fake.api.GM_deleteValue,
-    listValues: fake.api.GM_listValues, addValueChangeListener: fake.api.GM_addValueChangeListener,
-    getTab: fake.api.GM_getTab, saveTab: fake.api.GM_saveTab, getTabs: fake.api.GM_getTabs,
+    listValues: fake.api.GM_listValues, getTab: fake.api.GM_getTab, saveTab: fake.api.GM_saveTab, getTabs: fake.api.GM_getTabs,
     xmlhttpRequest: fake.api.GM_xmlhttpRequest
 });
 
@@ -1563,25 +1644,26 @@ test('store: works without a page; two tabs share items through storage', () => 
     const browser = fakeBrowser();
     const first = createStore(gmOf(fakeGm(storage, [], { browser })));
     const second = createStore(gmOf(fakeGm(storage, [], { browser })));
-    first.start();
-    second.start();
+    first.start(true);
+    second.start(false);
     first.recordEncounter('/a1');
     first.recordMark('/a2', 'hide');
     first.flush();
+    assert.equal(second.has('/a1'), false, 'known after the next refresh');
     second.refresh();
     assert.equal(second.has('/a1'), true);
     assert.equal(second.isHideMarked('/a2'), true);
-    assert.equal(second.countUnsent(), 2);
+    assert.equal(second.unsentCount(), 2);
     assert.deepEqual(Object.keys(second.allItems()).sort(), ['/a1', '/a2']);
 });
 
-test('sync client: works without a page; signs in, sends, and empties the outbox', async t => {
+test('sync client: works without a page; signs in, sends, and deletes the batch keys', async t => {
     const server = await newServer(t);
     const { createStore, createSync } = loadModules();
     const gm = gmOf(fakeGm(migrated(), [], { server }));
     const store = createStore(gm);
     const sync = createSync(store, gm);
-    store.start();
+    store.start(true);
     store.recordEncounter('/s1');
     store.flush();
     const signedIn = await sync.signIn({ url: server.url, key: server.key, email: server.email, password: server.password });
@@ -1589,7 +1671,7 @@ test('sync client: works without a page; signs in, sends, and empties the outbox
     sync.sendAll();
     await server.idle();
     assert.deepEqual(await serverKeys(server), ['/s1']);
-    assert.equal(store.hasUnsent(), false);
+    assert.equal(store.hasBatchKeys(), false);
     assert.match(sync.status().line.text, /^Sync: all sent/);
 });
 
@@ -1598,31 +1680,37 @@ const storageMenu = tab => {
     return section.children.find(node => node.tag === 'details' && node.children[0].textContent === 'Storage');
 };
 const storageLines = tab => findByAction(tab.body, 'storage-view').textContent.split('\n').filter(Boolean);
+// Batch keys written now get random names; the view lists them in time order.
+const keyShape = line => line.replace(/^batch_\d+_\w+:/, 'batch:');
 
-test('storage view: a closed Storage group lists the cache and each outbox with its tab, items, marks and age', () => {
+test('storage view: a closed Storage group lists cache parts, batch keys and 7.42 queues with items, marks and age, and this tab\'s role', () => {
     const browser = fakeBrowser();
+    const twoDaysAgo = Date.now() - 2 * DAY_MS;
     const storage = migrated({
-        cache: { last: Date.now(), cursor: 7, items: { '/c1': { s: minuteNow() }, '/c2': { s: minuteNow(), m: 'hide' } } },
-        outbox_gone: { last: Date.now() - 2 * DAY_MS, items: { '/g1': { s: minuteNow() } } }
+        cache_000000007_ab: { cursor: 7, database: null, items: { '/c1': { s: minuteNow() }, '/c2': { s: minuteNow(), m: 'hide', mt: 5 } } },
+        [`batch_${twoDaysAgo}_old`]: { items: { '/b1': { s: minuteNow() } } },
+        outbox_gone: { last: twoDaysAgo, items: { '/g1': { s: minuteNow() } } }
     });
-    const other = scan(neokyoUrl, neokyoItem('mOther'), false, true, storage, false, { browser });
-    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser });
+    scan(neokyoUrl, neokyoItem('mOther'), false, true, storage, false, { browser, hasFocus: false });
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, storage, false, { browser, tab: { seenTabId: 'me' } });
     clickEye(tab);
     const menu = storageMenu(tab);
     assert.equal(menu.open, undefined, 'closed by default');
     assert.deepEqual(storageLines(tab), [], 'nothing is read while closed');
     menu.open = true;
     menu.listeners.toggle();
-    assert.deepEqual(storageLines(tab), [
-        'cache: 2 items, 1 mark, cursor 7',
-        `${ownOutboxKey(tab)} (this tab): 1 item, 1 mark, written 0 s ago`,
-        `${ownOutboxKey(other)} (open tab): 1 item, written 0 s ago`,
-        'outbox_gone (closed tab): 1 item, written 2 days ago'
+    const lines = storageLines(tab);
+    assert.deepEqual(lines.slice(0, 2), ['cache_000000007_ab: 2 items, 1 mark, cursor 7', `batch_${twoDaysAgo}_old: 1 item, written 2 days ago`]);
+    assert.deepEqual(lines.slice(2, 5).map(keyShape).sort(), [
+        'batch: 1 item, 1 mark, written 0 s ago',
+        'batch: 1 item, written 0 s ago',
+        'batch: 1 item, written 0 s ago'
     ]);
+    assert.deepEqual(lines.slice(5), ['outbox_gone (7.42 queue): 1 item, written 2 days ago', 'this tab me: leader, 2 open tabs']);
     tab.link.href = neokyoItem('mSecond');
     tab.card.getBoundingClientRect = () => ({ top: -200, bottom: -10 });
     tab.tick();
-    assert.equal(storageLines(tab)[1], `${ownOutboxKey(tab)} (this tab): 2 items, 1 mark, written 0 s ago`, 'refreshed with the panel');
+    assert.equal(storageLines(tab).length, lines.length + 1, 'refreshed with the panel');
 });
 
 test('storage view: Copy puts the version, the time, the total and every storage line on the clipboard', () => {
@@ -1675,28 +1763,33 @@ test('verbose log: off by default; when on, each tab logs its own lines and Down
     findByAction(first.body, 'verbose-toggle').listeners.click();
     assert.equal(storage.debug_verbose, true);
     assert.equal(findByAction(first.body, 'verbose-toggle').textContent, 'Verbose log: on');
-    scan(neokyoUrl, neokyoItem('mSecond'), false, true, storage, false, { browser, server, tab: { seenOutboxId: 'second' } });
+    scan(neokyoUrl, neokyoItem('mSecond'), false, true, storage, false, { browser, server, hasFocus: false, tab: { seenTabId: 'second' } });
     await server.idle();
+    clickEye(first);
     server.offline = true;
     findByAction(first.body, 'send-all').listeners.click();
     await server.idle();
     server.offline = false;
     findByAction(first.body, 'send-all').listeners.click();
     await server.idle();
-    assert.deepEqual(logKeys(storage), [`debug_log_${first.tab().seenOutboxId}`, 'debug_log_second'].sort(), 'one log per tab');
+    assert.deepEqual(logKeys(storage), [`debug_log_${first.tab().seenTabId}`, 'debug_log_second'].sort(), 'one log per tab');
     findByAction(first.body, 'log-download').listeners.click();
     const text = await first.blobs.at(-1).text();
     assert.match(text, /^# Cross-Market Seen Item Highlighter \d+\.\d+ verbose log/);
+    assert.match(text, new RegExp(`^# This tab: ${first.tab().seenTabId},`, 'm'));
     const lines = logLines(text);
     const times = lines.map(line => line.slice(0, 12));
     assert.deepEqual(times, [...times].sort(), 'merged in time order');
     assert.ok(lines.some(line => line.includes('[second] page loaded')));
+    assert.ok(lines.some(line => line.includes('[second]') && /scan: wrote batch_\d+_\w+ with 1 entry/.test(line)));
+    assert.ok(lines.some(line => line.includes('[second]') && /pull: 0 rows kept in memory/.test(line)));
     assert.ok(lines.some(line => /send all pressed/.test(line)));
-    assert.ok(lines.some(line => line.includes('[second]') && /send request received/.test(line)));
-    assert.ok(lines.some(line => line.includes('[second]') && /send own queue: 1 entry/.test(line)));
-    assert.ok(lines.some(line => line.includes('[second]') && /send failed: Network error/.test(line)));
-    assert.ok(lines.some(line => line.includes('[second]') && /send ok: 1 confirmed/.test(line)));
-    assert.ok(lines.some(line => /unsent count \d+ \(/.test(line)));
+    assert.ok(lines.some(line => /round \(send all\): 2 batch keys, 2 entries \(1 mark\)/.test(line)));
+    assert.ok(lines.some(line => /round failed: Network error; retry in \d+ s/.test(line)));
+    assert.ok(lines.some(line => /fold of 2 batch keys: wrote batch_/.test(line)));
+    assert.ok(lines.some(line => /round \(send all\): 1 batch key, 2 entries/.test(line)));
+    assert.ok(lines.some(line => /round ok: 2 entries sent/.test(line)));
+    assert.ok(lines.some(line => /status: Sync: 2 not sent - Network error/.test(line)));
 });
 
 test('verbose log: Copy puts the merged log on the clipboard and Clear removes every tab\'s log', () => {
@@ -1706,7 +1799,7 @@ test('verbose log: Copy puts the merged log on the clipboard and Clear removes e
     findByAction(tab.body, 'log-copy').listeners.click();
     const lines = logLines(tab.clipboard.at(-1));
     assert.match(lines[0], /\[old\] from a closed tab$/);
-    assert.ok(lines.some(line => /queue: wrote 1 change/.test(line)));
+    assert.ok(lines.some(line => /click: wrote batch_\d+_\w+ with 1 entry/.test(line)));
     findByAction(tab.body, 'log-clear').listeners.click();
     assert.deepEqual(logKeys(storage), []);
     findByAction(tab.body, 'verbose-toggle').listeners.click();
@@ -1772,6 +1865,7 @@ function scanBuyeeDetailRecommendations(pageUrl, cards, existingStorage, options
             title: 'Item results',
             body,
             visibilityState: 'visible',
+            hasFocus: () => true,
             addEventListener() {},
             createElement: fakeElement,
             documentElement: { scrollHeight },
@@ -1792,7 +1886,7 @@ function scanBuyeeDetailRecommendations(pageUrl, cards, existingStorage, options
         },
         setTimeout: (callback, ms) => timers.push({ callback, ms }),
         clearTimeout: id => { if (id) timers[id - 1] = null; },
-        setInterval: callback => { tick = callback; }
+        setInterval: callback => { if (!tick) tick = callback; }
     };
 
     vm.runInNewContext(highlighter, context);
@@ -1989,8 +2083,9 @@ for (const pageUrl of [
             assert.equal(card.style.display, undefined);
         }
 
-        assert.equal(ownWrites(result).length, 1);
-        assert.deepEqual(Object.keys(ownOutbox(result).items).sort(), ['/1248800526', '/2JYT9KEfHQbS7hkiqhqnLD', '/x1248934501', '/z708672664']);
+        const written = batchWrites(result);
+        assert.equal(written.length, 2, 'the migration, then the re-encounters of this visit');
+        assert.deepEqual(Object.keys(result.storage[written[1]].items).sort(), ['/1248800526', '/2JYT9KEfHQbS7hkiqhqnLD', '/x1248934501', '/z708672664']);
         assert.equal(result.events.length, 0);
         assert.equal(result.body.children.length, 0);
         assert.equal(result.document.title, 'Item results');
@@ -2014,13 +2109,13 @@ test('Buyee detail recommendations frame IDs saved by another tab after page loa
     firstVisit.tick();
     assert.equal(cards[0].style.border, '4px dashed #e74c3c');
     assert.equal(cards[0].style.display, undefined);
-    assert.deepEqual(ownWrites(firstVisit), []);
+    assert.deepEqual(batchWrites(firstVisit), []);
     assert.equal(firstVisit.events.length, 0);
 
     const afterReloadCards = [createRecommendationCard(pageUrl, ['/mercari/item/mLateJoin'])];
     const afterReload = scanBuyeeDetailRecommendations(pageUrl, afterReloadCards, storage);
     assert.equal(afterReloadCards[0].style.border, '4px dashed #e74c3c');
-    assert.equal(ownWrites(afterReload).length, 1);
+    assert.equal(batchWrites(afterReload).length, 1);
     assert.equal(afterReload.events.length, 0);
 });
 
@@ -2050,10 +2145,10 @@ test('Buyee detail recommendations mark unseen cards only after scroll-past and 
     assert.equal(cards[1].style.display, undefined);
     assert.equal(result.events.length, 0);
 
-    const writesAfterFirstMark = ownWrites(result).length;
+    const writesAfterFirstMark = batchWrites(result).length;
     result.tick();
     result.windowListeners.scroll.forEach(listener => listener());
-    assert.equal(ownWrites(result).length, writesAfterFirstMark);
+    assert.equal(batchWrites(result).length, writesAfterFirstMark);
 });
 
 test('Buyee detail recommendations mark visible unseen cards during bottom sweep', () => {
@@ -2071,11 +2166,11 @@ test('Buyee detail recommendations mark visible unseen cards during bottom sweep
     assert.equal(cards[0].style.border, '4px dashed #e74c3c');
     assert.equal(cards[0].style.display, undefined);
     assert.equal(result.events.length, 0);
-    assert.ok(ownWrites(result).length > 0);
+    assert.ok(batchWrites(result).length > 0);
 
-    const writesAfterFirstMark = ownWrites(result).length;
+    const writesAfterFirstMark = batchWrites(result).length;
     result.tick();
-    assert.equal(ownWrites(result).length, writesAfterFirstMark);
+    assert.equal(batchWrites(result).length, writesAfterFirstMark);
 });
 
 test('legacy Buyee localStorage is removed only after migration and shared data is kept', () => {
@@ -2128,41 +2223,40 @@ test('detail pages do not show the panel', () => {
     assert.equal(scan(item, item, false).body.children.length, 0);
 });
 
-test('newly seen items are saved once per scan, only to this tab\'s outbox', () => {
+test('newly seen items go to one new batch key per scan; other keys are left alone', () => {
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
-    const otherTab = outbox({ '/fromOtherTab': { s: minuteNow() } });
-    const result = scan(url, item, false, true, migrated({ outbox_other: structuredClone(otherTab) }));
-    assert.deepEqual(result.writes, [ownOutboxKey(result)]);
+    const otherTab = { items: { '/fromOtherTab': { s: minuteNow() } } };
+    const result = scan(url, item, false, true, migrated({ batch_1_other: structuredClone(otherTab) }));
+    assert.equal(result.writes.length, 1);
+    assert.match(result.writes[0], /^batch_/);
     result.tick();
-    assert.deepEqual(result.writes, [ownOutboxKey(result)]);
-    assert.deepEqual(result.storage.outbox_other, otherTab);
+    assert.equal(result.writes.length, 1, 'a scan without new items writes nothing');
+    assert.deepEqual(result.storage.batch_1_other, otherTab);
 });
 
-test('failed read-back keeps items pending and retries after backoff', () => {
-    let now = Date.now();
+test('a storage write that fails keeps the items in memory and writes them at the next scan', () => {
     let failing = true;
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
     const result = scan(url, item, false, true, migrated(), false, {
         allowErrors: true,
-        now: () => now,
-        setValue(key, value, storage) { if (!failing) storage[key] = structuredClone(value); }
+        setValue(key, value, storage) {
+            if (failing && key.startsWith('batch_')) throw new Error('quota exceeded');
+            storage[key] = structuredClone(value);
+        }
     });
     assert.equal(stored(result.storage, result.id), undefined);
     assert.equal(result.errors.length, 1);
     assert.ok(panelText(result.body).includes('Not yet saved: 1'));
-
     result.tick();
-    assert.equal(result.writes.length, 1);
+    assert.equal(result.errors.length, 1, 'the same failure is reported once');
     failing = false;
-    now += 5000;
     result.tick();
-    assert.equal(result.writes.length, 2);
     assert.ok(stored(result.storage, result.id));
-    assert.equal(result.errors.length, 1);
     assert.equal(panelText(result.body).some(text => text.startsWith('Not yet saved')), false);
 });
+
 test('highlighter panel starts lower-left and remembers a move to the right', () => {
     const url = 'https://neokyo.com/en/search/mercari';
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
@@ -2197,51 +2291,42 @@ const legacyId = 'c1236272384,conversionType=jdirectitems_auction_DirectSearch';
 
 const storedKeys = storage => Object.keys(storedItems(storage)).sort();
 
-test('restore replaces stored data after a preview of the loss', async () => {
+test('restore adds the file\'s items as one new batch key after a preview; stored items are kept', async () => {
     const { result, alerts, prompts, text } = restoreFrom({ restored: 'hide', current: 'kept' }, [true],
         { storage: { buyee_item_registry: { current: 'hide', old: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] } });
+    const before = structuredClone(result.storage);
     await result.restore(text);
-    assert.equal(prompts[0], 'Replace all 2 stored items with the 2 items from the file. 1 stored items are not in the file and will be lost.');
-    assert.deepEqual(storedKeys(result.storage), ['/current', '/restored']);
-    assert.deepEqual(Object.keys(ownOutbox(result).items).sort(), ['/current', '/restored']);
-    assert.equal('outbox_migrated' in result.storage, false);
-    assert.deepEqual(Object.keys(result.storage.seen_items_previous.items).sort(), ['/current', '/old']);
+    assert.equal(prompts[0], 'Add 1 new items. 1 incoming items already stored. 1 existing items are not in the file and will be kept.');
+    assert.deepEqual(storedKeys(result.storage), ['/current', '/old', '/restored']);
+    const added = batchKeys(result.storage).filter(key => !Object.hasOwn(before, key));
+    assert.equal(added.length, 1);
+    assert.deepEqual(Object.keys(result.storage[added[0]].items).sort(), ['/current', '/restored']);
+    for (const key of batchKeys(before)) assert.deepEqual(result.storage[key], before[key], 'existing keys are untouched');
+    assert.equal('seen_items_previous' in result.storage, false);
+    assert.match(alerts[0], /^Restore complete: 3 items stored/);
+});
+
+test('restore works while other tabs are open and writes nothing but its new batch key', async () => {
+    const browser = fakeBrowser();
+    const storage = migrated({ outbox_other: outbox({ '/fromOtherTab': { s: minuteNow() } }) });
+    scan(neokyoUrl, neokyoItem('mOther'), false, false, storage, false, { browser });
+    const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [true], { storage, browser });
+    const writes = result.writes.length;
+    await result.restore(text);
+    const added = result.writes.slice(writes);
+    assert.equal(added.length, 1);
+    assert.match(added[0], /^batch_/);
+    assert.deepEqual(storedKeys(storage), ['/fromOtherTab', '/restored']);
     assert.match(alerts[0], /^Restore complete: 2 items stored/);
 });
 
-test('restore removes outboxes of other tabs and they do not write old items back', async () => {
-    const { result, text } = restoreFrom({ restored: 'hide' }, [true],
-        { storage: migrated({ outbox_other: outbox({ '/fromOtherTab': { s: minuteNow() } }) }) });
+test('restore preview cancel changes nothing', async () => {
+    const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [false]);
+    const before = structuredClone(result.storage);
     await result.restore(text);
-    assert.deepEqual(storedKeys(result.storage), ['/restored']);
+    assert.deepEqual(result.storage, before);
+    assert.equal(alerts.length, 0);
 });
-
-test('items on the page that a restore removed are not written back during the visit', async () => {
-    const { result, text } = restoreFrom({ restored: 'hide' }, [true],
-        { storage: migrated({ outbox_other: outbox({ '/m42470092884': { s: minuteNow() } }) }) });
-    await result.restore(text);
-    result.tick();
-    assert.deepEqual(storedKeys(result.storage), ['/restored']);
-});
-
-test('merge adds new incoming IDs and keeps existing items', async () => {
-    const storage = { buyee_item_registry: { a: 'kept', b: 'hide' }, buyee_item_registry_migrated_origins: ['https://neokyo.com'] };
-    const { result, alerts, prompts, text } = restoreFrom({ c: 'hide', a: 'hide', d: 'hide' }, [true], { storage });
-    await result.merge(text);
-    assert.equal(prompts[0], 'Add 2 new items. 1 incoming items already stored. 1 existing items are not in the file and will be kept.');
-    assert.deepEqual(storedKeys(result.storage), ['/a', '/b', '/c', '/d']);
-    assert.match(alerts[0], /^Merge complete: 4 items stored/);
-});
-
-for (const action of ['restore', 'merge']) {
-    test(`${action} preview cancel changes nothing`, async () => {
-        const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [false]);
-        await result[action](text);
-        assert.deepEqual(storedKeys(result.storage), ['/current']);
-        assert.equal('seen_items_previous' in result.storage, false);
-        assert.equal(alerts.length, 0);
-    });
-}
 
 test('backups are written as version 2 with times and imported with them, however old', async () => {
     const seenAt = minuteNow() - 2 * DAY_MINUTES;
@@ -2249,7 +2334,7 @@ test('backups are written as version 2 with times and imported with them, howeve
     const file = JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2,
         items: { '/kept': { s: seenAt }, '/badTime': { s: 'x' }, '/old': { s: oldAt }, 'no-slash': { s: seenAt }, '/notObject': 5 } });
     const { result, prompts } = restoreFrom(file, [true, true]);
-    await result.merge(file);
+    await result.restore(file);
     assert.match(prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"no-slash": not a valid item entry\n"\/notObject": not a valid item entry\n\n/);
     assert.doesNotMatch(prompts[1], /skipped|removed/);
     const items = storedItems(result.storage);
@@ -2267,7 +2352,7 @@ test('backups are written as version 2 with times and imported with them, howeve
 
 test('import accepts colon IDs and fixes legacy IDs in the preview', async () => {
     const { result, prompts, text } = restoreFrom({ 'matsucame:10074308': 'hide', [legacyId]: 'hide' }, [true]);
-    await result.merge(text);
+    await result.restore(text);
     assert.match(prompts[0], /\n\n1 legacy IDs will be fixed \(e\.g\. "c1236272384,conversionType=jdirectitems_auction_DirectSearch" -> "c1236272384"\)\.$/);
     assert.deepEqual(storedKeys(result.storage), ['/c1236272384', '/current', '/matsucame:10074308']);
 });
@@ -2275,8 +2360,8 @@ test('import accepts colon IDs and fixes legacy IDs in the preview', async () =>
 test('import lists unfixable entries and skips them only when confirmed', async () => {
     const backup = { good: 'hide', 'bad id': 'hide', num: 5 };
     const skipped = restoreFrom(backup, [true, true]);
-    await skipped.result.merge(skipped.text);
-    assert.match(skipped.prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"bad id": character " " not allowed\n"num": value is a number, not text\n\nSkip them and continue the merge\?$/);
+    await skipped.result.restore(skipped.text);
+    assert.match(skipped.prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"bad id": character " " not allowed\n"num": value is a number, not text\n\nSkip them and continue the restore\?$/);
     assert.deepEqual(storedKeys(skipped.result.storage), ['/current', '/good']);
 
     const cancelled = restoreFrom(backup, [false]);
@@ -2289,7 +2374,7 @@ test('import lists unfixable entries and skips them only when confirmed', async 
 test('import lists at most ten invalid entries in the dialog', async () => {
     const backup = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`bad.${i}`, 'hide']));
     const { result, prompts, text } = restoreFrom(backup, [false]);
-    await result.merge(text);
+    await result.restore(text);
     assert.match(prompts[0], /"bad\.9": character "\." not allowed\n\.\.\.and 2 more \(see console\)/);
 });
 
@@ -2304,59 +2389,31 @@ test('import rejects files that are not seen-item backups', async () => {
     }
 });
 
-test('merge keeps every item, also above 60,000', async () => {
+test('restore keeps every item, also above 60,000', async () => {
     const now = minuteNow();
     const items = { '/old1': { s: now - 9000 }, '/old2': { s: now - 8999 } };
     for (let i = 0; i < 60000; i++) items[`/n${i}`] = { s: now };
     const file = JSON.stringify({ format: 'cross-market-seen-items-backup', version: 2, items });
     const { result, prompts } = restoreFrom(file, [true], { storage: migrated() });
-    await result.merge(file);
+    await result.restore(file);
     assert.doesNotMatch(prompts[0], /removed/);
-    const saved = ownOutbox(result).items;
+    const saved = unsentItems(result.storage);
     assert.equal(Object.keys(saved).length, 60002);
     assert.ok(saved['/old1'] && saved['/old2'] && saved['/n59999']);
 });
 
-test('a failed snapshot leaves stored data untouched', async () => {
-    const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [true], {
-        allowErrors: true,
-        setValue(key, value, storage) { if (key !== 'seen_items_previous') storage[key] = structuredClone(value); }
-    });
-    await result.restore(text);
-    assert.deepEqual(storedKeys(result.storage), ['/current']);
-    assert.equal(ownWrites(result).length, 0);
-    assert.match(alerts[0], /Stored data was not changed/);
-});
-
-const isOwnOutboxWrite = key => key.startsWith('outbox_') && key !== 'outbox_migrated';
-
-test('a failed outbox write puts the previous data back', async () => {
-    let ownWritesSoFar = 0;
+test('a restore whose write fails changes nothing and says so', async () => {
     const { result, alerts, text } = restoreFrom({ restored: 'hide' }, [true], {
         allowErrors: true,
         setValue(key, value, storage) {
-            if (isOwnOutboxWrite(key) && ++ownWritesSoFar === 1) { storage[key] = outbox({ '/partial': { s: minuteNow() } }); return; }
+            if (key.startsWith('batch_') && value.items['/restored']) throw new Error('quota exceeded');
             storage[key] = structuredClone(value);
         }
     });
+    const before = structuredClone(result.storage);
     await result.restore(text);
-    assert.deepEqual(storedKeys(result.storage), ['/current']);
-    assert.match(alerts[0], /Previous data was put back/);
-});
-
-test('a failed put-back offers the previous data as a download', async () => {
-    const { result, prompts, text } = restoreFrom({ restored: 'hide' }, [true, true], {
-        allowErrors: true,
-        setValue(key, value, storage) {
-            if (isOwnOutboxWrite(key)) { storage[key] = outbox({ '/broken': { s: minuteNow() } }); return; }
-            storage[key] = structuredClone(value);
-        }
-    });
-    await result.restore(text);
-    assert.match(prompts[1], /putting the previous data back also failed/);
-    assert.equal(result.blobs.length, 1);
-    const downloaded = JSON.parse(await result.blobs[0].text());
-    assert.deepEqual(Object.keys(downloaded.items), ['/current']);
+    assert.deepEqual(result.storage, before);
+    assert.match(alerts[0], /^Failed: the data could not be saved\. Stored data was not changed\.$/);
 });
 
 test('data management buttons are grouped in a collapsed submenu', () => {
@@ -2366,14 +2423,14 @@ test('data management buttons are grouped in a collapsed submenu', () => {
     assert.equal(menu.open, undefined);
     assert.equal(menu.children[0].tag, 'summary');
     assert.equal(menu.children[0].textContent, 'Locally');
-    assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'merge', 'reset-local']);
+    assert.deepEqual(menu.children[1].children.map(node => node.attributes['data-action']), ['backup', 'restore', 'reset-local']);
     assert.deepEqual(section.children.filter(node => node.tag === 'button').map(node => node.attributes['data-action']), ['backup-now', 'send-all', 'toggle-hidden', 'move-panel']);
 });
 
 test('invalid item IDs are not recorded', () => {
     const result = scan('https://zenmarket.jp/en/search.aspx', 'https://zenmarket.jp/product.aspx?itemCode=bad%20id', false, true);
     assert.deepEqual(storedItems(result.storage), {});
-    assert.deepEqual(ownWrites(result), []);
+    assert.deepEqual(batchWrites(result), []);
 });
 
 test('item IDs longer than 100 characters are not recorded', () => {
@@ -2386,7 +2443,7 @@ test('item IDs longer than 100 characters are not recorded', () => {
 test('import treats IDs longer than 100 characters as invalid', async () => {
     const tooLong = 'a'.repeat(101);
     const skipped = restoreFrom({ good: 'hide', [tooLong]: 'hide', [`${tooLong},conversionType=x`]: 'hide' }, [true, true]);
-    await skipped.result.merge(skipped.text);
+    await skipped.result.restore(skipped.text);
     assert.match(skipped.prompts[0], /^2 entries in the file are invalid and cannot be fixed:\n\n"a{101}": longer than 100 characters\n"a{101},conversionType=x": longer than 100 characters\n\n/);
     assert.deepEqual(storedKeys(skipped.result.storage), ['/current', '/good']);
 });
@@ -2402,35 +2459,33 @@ const neokyoUrl = 'https://neokyo.com/en/search/mercari';
 const neokyoItem = id => `https://neokyo.com/en/product/mercari/${id}`;
 const hiddenAtLoad = (id, storage) => scan(neokyoUrl, neokyoItem(id), false, false, structuredClone(storage)).wrapper.style.display === 'none';
 
-test('seen items are written to this tab\'s own outbox with minute timestamps', () => {
+test('seen items are written to a new batch key with minute timestamps', () => {
     const before = minuteNow();
     const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, migrated());
-    const own = ownOutbox(result);
-    assert.ok(result.tab().seenOutboxId);
-    assert.deepEqual(Object.keys(own.items), ['/m42470092884']);
-    assert.ok(own.items['/m42470092884'].s >= before && own.items['/m42470092884'].s <= minuteNow());
-    assert.equal(typeof own.last, 'number');
+    const [key] = batchKeys(result.storage);
+    assert.match(key, /^batch_\d{13}_\w+$/);
+    assert.deepEqual(Object.keys(result.storage[key].items), ['/m42470092884']);
+    const { s } = result.storage[key].items['/m42470092884'];
+    assert.ok(s >= before && s <= minuteNow());
+    assert.ok(result.tab().seenTabId);
     assert.equal(result.writes.includes('buyee_item_registry'), false);
 });
 
-function ownOutbox(result) {
-    return result.storage[ownOutboxKey(result)];
-}
-
-test('the legacy registry is copied once into outbox_migrated and kept for a downgrade', () => {
+test('the legacy registry is copied once into a batch key and kept for a downgrade', () => {
     const legacy = { x1248934501: 'hide', [legacyId]: 'hide', 'bad id': 'hide' };
     const storage = { buyee_item_registry: structuredClone(legacy), buyee_item_registry_migrated_origins: ['https://neokyo.com'] };
     const first = scan(neokyoUrl, neokyoItem('x1248934501'), false, false, storage);
     assert.equal(first.wrapper.style.display, 'none');
-    assert.deepEqual(Object.keys(storage.outbox_migrated.items).sort(), ['/c1236272384', '/x1248934501']);
-    assert.ok(storage.outbox_migrated.items['/x1248934501'].s >= minuteNow() - 1);
+    const migratedKey = batchKeys(storage).find(key => storage[key].items['/c1236272384']);
+    assert.deepEqual(Object.keys(storage[migratedKey].items).sort(), ['/c1236272384', '/x1248934501']);
+    assert.ok(storage[migratedKey].items['/x1248934501'].s >= minuteNow() - 1);
     assert.deepEqual(storage.buyee_item_registry, legacy);
     assert.equal(typeof storage.seen_storage_migrated_at, 'number');
 
     storage.buyee_item_registry.x999 = 'hide';
-    const migratedCopy = structuredClone(storage.outbox_migrated);
+    const keys = batchKeys(storage);
     scan(neokyoUrl, neokyoItem('x999'), false, false, storage);
-    assert.deepEqual(storage.outbox_migrated, migratedCopy);
+    assert.deepEqual(batchKeys(storage), keys);
 });
 
 test('items are kept however long ago they were seen, marked or not', () => {
@@ -2451,53 +2506,24 @@ test('stored times outside 2020 to now plus 10 minutes count as seen now', () =>
     for (const id of ['mText', 'mFuture', 'mAncient', 'mMissing']) assert.equal(hiddenAtLoad(id, storage), true, id);
 });
 
-test('an item hidden at load is refreshed once per visit in this tab\'s outbox', () => {
+test('an item hidden at load is recorded again once per visit and keeps its earlier seen time', () => {
     const old = minuteNow() - 3 * DAY_MINUTES;
     const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated({ outbox_other: outbox({ '/m42470092884': { s: old } }) }));
     assert.equal(result.wrapper.style.display, 'none');
-    assert.ok(ownOutbox(result).items['/m42470092884'].s >= minuteNow() - 1);
-    assert.equal(result.storage.outbox_other.items['/m42470092884'].s, old);
-    const writes = ownWrites(result).length;
+    assert.equal(batchWrites(result).length, 1);
+    assert.equal(storedItems(result.storage)['/m42470092884'].s, old, 'the earlier seen time wins');
     result.tick();
     result.tick();
-    assert.equal(ownWrites(result).length, writes);
-});
-
-test('a reloaded tab keeps writing to the same outbox', () => {
-    const first = scan(neokyoUrl, neokyoItem('mFirst'), false, true, migrated());
-    const second = scan(neokyoUrl, neokyoItem('mSecond'), false, true, first.storage, false, { tab: first.tab() });
-    assert.equal(ownOutboxKey(second), ownOutboxKey(first));
-    assert.deepEqual(Object.keys(ownOutbox(second).items).sort(), ['/mFirst', '/mSecond']);
-    assert.deepEqual(Object.keys(second.storage).filter(isOutboxKey), [ownOutboxKey(first)]);
-});
-
-test('an outbox removed by another tab is not written back with old items', () => {
-    const result = scan(neokyoUrl, neokyoItem('mFirst'), false, true, migrated());
-    result.fromOtherTab(ownOutboxKey(result), undefined);
-    result.link.href = neokyoItem('mSecond');
-    result.tick();
-    assert.deepEqual(Object.keys(ownOutbox(result).items), ['/mSecond']);
-});
-
-test('only empty outboxes are deleted at page load; old entries keep theirs', () => {
-    const now = minuteNow();
-    const storage = migrated({
-        outbox_old: outbox({ '/mOld': { s: now - 400 * DAY_MINUTES } }),
-        outbox_empty: outbox({}),
-        outbox_live: outbox({ '/mFresh': { s: now } }),
-        cache: { cursor: 0, items: {} }
-    });
-    const result = scan(neokyoUrl, neokyoItem('mFresh'), false, false, storage);
-    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) && key !== ownOutboxKey(result)).sort(), ['cache', 'outbox_live', 'outbox_old']);
+    assert.equal(batchWrites(result).length, 1);
 });
 
 test('items written by another tab after load count as stored and are not marked again', () => {
     const result = scan(neokyoUrl, neokyoItem('m42470092884'), false, false, migrated());
-    result.fromOtherTab('outbox_other', outbox({ '/m42470092884': { s: minuteNow() }, '/mOther': { s: minuteNow() } }));
+    result.fromOtherTab('batch_1_other', { items: { '/m42470092884': { s: minuteNow() }, '/mOther': { s: minuteNow() } } });
     result.card.getBoundingClientRect = () => ({ top: -200, bottom: -10 });
     result.tick();
     assert.equal(result.card.style.border, undefined);
-    assert.equal(result.storage[ownOutboxKey(result)], undefined);
+    assert.deepEqual(batchWrites(result), []);
     assert.equal(panelText(result.body)[0], 'Stored items: 2');
 });
 
@@ -2528,7 +2554,7 @@ test('clicking the eye hides the card at once and stores a hide mark', () => {
     clickEye(result);
     assert.equal(result.wrapper.style.display, 'none');
     assert.equal(result.card.style.border, MARKED_BORDER);
-    const entry = ownOutbox(result).items['/m42470092884'];
+    const entry = unsentItems(result.storage)['/m42470092884'];
     assert.equal(entry.m, 'hide');
     assert.ok(entry.mt >= before);
     assert.ok(entry.s >= minuteNow() - 1);
@@ -2547,7 +2573,7 @@ test('show hidden items shows marked cards in brown and the eye unmarks them', (
     assert.equal(result.card.style.border, MARKED_BORDER);
     assert.equal(result.card.style.backgroundColor, '#f3e9dc');
     clickEye(result);
-    assert.equal(ownOutbox(result).items['/m42470092884'].m, 'none');
+    assert.equal(unsentItems(result.storage)['/m42470092884'].m, 'none');
     assert.equal(result.card.style.border, SEEN_BORDER);
     result.tick();
     assert.equal(result.card.style.border, SEEN_BORDER);
@@ -2558,8 +2584,9 @@ test('repeated clicks keep only the last mark state', () => {
     clickEye(result);
     clickEye(result);
     clickEye(result);
-    assert.deepEqual(Object.keys(ownOutbox(result).items), ['/m42470092884']);
-    assert.equal(ownOutbox(result).items['/m42470092884'].m, 'hide');
+    assert.equal(batchWrites(result).length, 3, 'one batch key per click');
+    assert.deepEqual(Object.keys(unsentItems(result.storage)), ['/m42470092884']);
+    assert.equal(unsentItems(result.storage)['/m42470092884'].m, 'hide');
 });
 
 test('the newest mark change wins across outboxes of one browser', () => {
@@ -2680,7 +2707,7 @@ test('reload countdown ticks and resets when a reload is postponed', () => {
 test('auto-reload waits while seen items are not saved', () => {
     const result = scan('https://neokyo.com/en/search/mercari', 'https://neokyo.com/en/product/mercari/m42470092884', false, true, undefined, false, {
         allowErrors: true,
-        setValue() {}
+        setValue() { throw new Error('quota exceeded'); }
     });
     fireTimer(result, 'tryAutoReload');
     assert.equal(result.reloads(), 0);
