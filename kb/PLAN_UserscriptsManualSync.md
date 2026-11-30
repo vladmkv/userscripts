@@ -1392,6 +1392,21 @@ token, and network-error cases.
     against a small model of B (riskiest part first), then the same scenarios against the real code in task
     28. Check: zero lost items over many seeds; mutation checks (one rewritten cache key, delete before
     confirm, no click time) each produce lost items or broken invariants.
+    Model part DONE 2026-12-01: `tools/batch-model-sim/sim.mjs` (CLI: `--seeds --minutes --profile normal|stress
+    --mutation name`), test `tests/batch-model-sim.test.mjs` (7 tests, about 17 s). The server is a JavaScript
+    model with the target rules (earlier seen time, later click time), not the PGlite stand-in: the stand-in SQL
+    still has today's rules until task 28 step 1. Checked: storage per tab with delivery delay, tab list lag, the
+    leader rule, rounds, folds, write-once cache keys, page-load pulls (O-h); I2 and I4 at every storage write,
+    and after a quiet phase: no batch key left, server seen time = first seen, server mark = latest click, each
+    PC's local cache = server. Results: 20 normal + 10 stress seeds x 15 min: 0 violations; every hard case
+    occurs (two-leader rounds, aborted rounds, folds, crashes, reloads, lost answers, offline). Broken variants
+    caught (stress profile): delete before confirm (seed 1), last-seen rule (seed 1), no click time (seed 1;
+    normal profile never, because the two PCs rarely click the same item), one rewritten cache key (seed 6 of
+    stress; never in 10 normal seeds - real but rare, as predicted for O-b). Finding on O-i (2026-12-01): the
+    focus check is not needed for correctness (0 violations without it) and does not clearly cut traffic:
+    10 seeds x 15 min, with / without it: normal 3,105 / 2,887 requests and 9,377 / 14,010 entries the server
+    already had; stress 10,622 / 10,058 requests and 231,035 / 143,813 entries; aborted rounds leave their batch
+    keys for the next leader to send again. Open for the user: keep or drop the focus check.
 29. [TODO] **low** Client counters and a way to analyze them (user, 2026-11-29): new ids met, re-encounters,
     entries sent and confirmed, per page and per day. Idea: an item's age measured as the number of new items
     met since it was last met, instead of days. Needed before any "forget old items" feature.
