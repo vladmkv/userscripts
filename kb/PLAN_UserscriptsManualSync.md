@@ -1340,6 +1340,35 @@ token, and network-error cases.
     section); (6) scroll restoration preference (task 33); (7) one test per invariant I1-I9, each with a
     mutation check. Check: full suite green; scenario tests: two tabs, tab switch during a slow round, offline
     hour, browser restart with leftovers, Send all.
+    Build notes (2026-12-01, user: "go as far as you can"; survive context compaction - read these first):
+    - Steps: S1 server rules (commit) -> S2 client store and sync rewrite, version 7.43 (commit) -> S3 tasks
+      27, 33, 31 (commit) -> S4 full suite, mutation checks, user test steps. Local commits only, no push.
+    - Server API: `set_mark(item_key, new_mark, click_time bigint)`, the later click wins (`sync_item.mark_time`
+      replaces `mark_changed`; `click_time` must lie between 2020 and now + 10 min); an existing row keeps its
+      seen time; `push_seen` keeps the EARLIER seen time; `pull` items are `{ s, m, mt }`. The real project is
+      clean: drop the objects and run `schema.sql` again (no migration).
+    - Storage keys: `batch_<ms>_<random>` `{ items }`; cache parts `cache` (7.42 key, read as a part) and
+      `cache_<cursor 9 digits>_<random>` `{ cursor, database, items }`; 7.42 `outbox_*` keys are treated like
+      batch keys (read, sent, deleted by the leader). Mixed versions: reload all tabs after the update.
+    - Merge rule everywhere (view, backup, round): smaller `s` (first seen), mark with the larger `mt`.
+    - Leader: `visibilityState === 'visible' && document.hasFocus()`, else the open tab with the latest
+      `focusedAt` (tab object `{ seenTabId, focusedAt }`, `GM_getTabs`); the last answer is kept for
+      `beforeunload`. Tick every 3 s: leader, set up, not paused, retry time passed, batch keys exist -> round;
+      leader not set up or paused with more than 50 batch keys -> local fold.
+    - Round: read batch keys, merge, `push_seen` in chunks of 5,000, `set_mark` per click with `click_time` = `mt`,
+      `pull(since cursor)`, database id check, write a cache part, delete exactly the keys read, fold cache parts
+      above 8. Failure: fold the keys read (if more than 1), error, retry 10-20 s (429: 60 s).
+    - Every page pulls at load; the leader writes a cache part, other tabs keep the rows in memory. Focus: save
+      `focusedAt`, run a round with a pull. Each scan lists the keys and reads only keys it has not read yet
+      (write-once), so other tabs' items count as known without listeners.
+    - Status line: no batch keys = `Sync: all sent HH:MM`; batch keys = `Sync: sending N`; `sync_last_error` =
+      red `Sync: N not sent - <error>`. `beforeunload` prompts only in the leader, only while red and batch keys
+      exist. Send all = a round now; `online` = a round if leader.
+    - Restore = merge as one batch key (Merge button removed; replace later, task 35). Reset local data keeps
+      its rule. Tasks 27 (no re-encounters), 33 (`history.scrollRestoration = 'manual'`, panel preference, on by
+      default, guarded when `history` is missing), 31 (no read-back) go into S3.
+    - Test harness (`tests/userscripts.test.cjs` `scan`, `fakeGm`): add `document.hasFocus`; sync tests of 7.42
+      queues (outbox, adoption, send request, leave prompt, status) are rewritten for the new behaviour.
 31. [TODO] **medium** Storage-write failure (user, 2026-11-29 and 11-30; open question O-d): with D67 every
     write is a small new batch key, or the cache by the leader. Proposal: no read-back (it likely compares only
     Tampermonkey's in-page copy; not verified), no backoff, no put-back; catch the exception, keep the scan's
