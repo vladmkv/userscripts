@@ -40,8 +40,9 @@ Data
   (C9: about 70 ms each way at 35,000 items; C1: delivery at most 75 ms; together about 0.2 s).
 
 Tabs
-- **tab**: one open page where the script runs. **Tab id**: random id kept in the tab object
-  (`seenOutboxId`); it survives a reload of that tab.
+- **tab**: one open page where the script runs. **Tab id**: random id in the tab object (`seenOutboxId`,
+  used only by the 7.42 queues). Tampermonkey documents the tab object only as "persistent as long as this
+  tab is open"; treat tab ids as short-lived.
 - **tab object**: Tampermonkey's per-tab value (`GM_getTab`/`GM_saveTab`); every tab can read all open
   tabs' objects with `GM_getTabs`.
 - **open tab / closed tab**: in / not in `GM_getTabs`.
@@ -50,25 +51,25 @@ Tabs
   Chrome stops a background tab's script entirely / unloads the tab to save memory. **Minimized**: the
   whole browser window is minimized; all its tabs are hidden and throttled harder (C6: a 60 s timer fired
   after 47-73 s).
-- **most recently used tab**: the open tab with the latest last-shown time (D60). **Last-shown time**: when
-  the tab last became visible, saved in its tab object (D60, not built).
-- **single-writer rule**: every storage key has exactly one tab that writes it (D43). Exceptions:
-  adoption of closed tabs' queues, deletion of empty queues at load, Restore.
+- **focused tab**: the one visible document with `document.hasFocus()`; at most one exists. **Focus time**
+  (`focusedAt`): when the tab last got focus, kept in its own tab object.
+- **leader** (D67, D68): the focused script tab; when no script tab has focus, the open tab with the latest
+  focus time. Every tab decides for itself. Only the leader sends, pulls, writes the cache and deletes
+  batch keys.
+- **write-once rule** (D67): a batch key is written once and never changed. The cache has one writer, the
+  leader. Together they replace the 7.42 single-writer rule (one queue per tab).
 
 Local store
-- **queue** (code: outbox): storage key `outbox_<tab id>`: `{ last, base, items }`, the tab's entries not
-  yet confirmed by the server. **Own queue**: the queue of this tab; only this tab writes it. **Closed
-  queue**: a queue whose tab is closed. **Migrated queue**: `outbox_migrated`, the items moved from the
-  pre-sync registry (7.33 and older).
-- **last write time** (`last`): time the owner last wrote its queue. **base**: the cache cursor when the
-  queue was created; sent with marks from closed queues so the server can refuse a mark older than its own
-  (D50).
-- **cache**: storage key `cache`: entries received from the server (all browsers' items) plus the cursor;
-  today also this browser's own confirmed entries merged in after each send (`mergeConfirmed`, to be
-  removed by D60).
+- **batch key**: storage key `batch_<time>_<random>`, value `{ items }`: the new items of one scan, an eye
+  click, a restored file, or a fold. Key = batch id; the item keys are inside the value (D67).
+- **cache**: storage key `cache`: `{ cursor, database, items }`, the entries received from the server;
+  written only by the leader.
 - **cursor**: the highest change number the cache is complete up to.
-- **view**: what the page shows: cache plus all queues merged (larger `s`; later mark time wins).
-- **unsent**: entries in queues. The status line counts them.
+- **view**: what the page shows: cache plus all batch keys merged (larger `s`; later click time wins).
+- **unsent**: entries in batch keys. **Fold**: after a failed round the leader writes the entries of the
+  batch keys it read as one new batch key, then deletes those keys.
+- 7.42 terms (queue `outbox_<tab id>`, own, closed and migrated queue, `last`, `base`, pending): only in the
+  section "7.42 as built".
 
 Server
 - **server**: the Supabase project, or the local stand-in. **Database**: the server's data; a database
@@ -79,47 +80,35 @@ Server
   (D64). **Database mismatch**: the cache has a cursor above 0 and no id, or another id; sync is paused with
   a message until Reset local data.
 
-Sending and pulling (all done by the tabs)
+Sending and pulling (done by the leader, D67, D68)
 - **set up**: URL, publishable key and session are stored; without them nothing is sent. **Sign-in**:
-  entering URL, publishable key, email and password in the Sync group; stores the session and starts sync
-  (pull, send, adoption, please-send signal); the password is not kept.
-- **send**: a tab posts its queue: `push_seen` (seen times, chunks of 5,000), then `set_mark` (one per
-  mark). **Confirmed**: the server answered OK for that entry; confirmed entries leave the queue.
-- **pull**: a tab asks the server for all changes after the cache cursor (`pull(since)`). **Pull answer**:
-  the rows plus the new cursor. **Unanswered pull**: the request is out but no answer has arrived (network
-  slow, tab or browser closed). Nothing is written until the answer arrives, so an unanswered pull changes
-  nothing; the next pull asks from the same cursor again.
-- **cache writer** (D60, not built): the one tab allowed to write the cache: the most recently used tab.
-  Others send it a **pull request** (not a Git pull request; written to their own key).
-- **adoption** (take over): a tab sends a closed queue for its closed tab and deletes it afterwards.
-  Triggers: adoption check, Send all, sign-in. **Adoption check** (code: `runOrphanCheck`): every open
-  tab, at load and then every 60 s, adopts the closed queues whose last write time is over 30 s ago (sign-in
-  waits the same; Send all does not wait); a failed adoption is not retried, the next check tries again.
-  **Double adoption**: two tabs send the same closed queue at once; the guard (`adoptingKeys`) works only
-  inside one tab; harmless because sending again is safe, but it wastes requests.
-- **please-send signal** (code: send request): storage key `send_request`; writing it asks every open tab
-  to send its own queue. Writers: Send all; since 7.38 also sign-in and the first success after a failure;
-  since 7.40 the end of a pause.
-- **retry**: a failed send of the own queue is tried again after a random 10-20 s (network error, timeout,
-  5xx, session refresh failure) or 60 s (HTTP 429); other errors are not retried. Due time in
-  `sync_retry_at`. **Retry timer**: the tab's timer for the next retry; only the tab whose send failed
-  arms it, every tab shows its countdown from `sync_retry_at`. **Online event**: the browser's `online`
-  event, fired in every tab when the network comes back; each tab sends its own queue at once and cancels
-  its retry timer (7.40). **Last error**: storage key `sync_last_error`, the last failure message, shown
-  in the status line; deleted by the next successful send.
-  **Pause**: `sync_paused`, set when the server clock is more than 10 min off; ends when a pull at load is
-  within tolerance, which then sends the own queue and writes the please-send signal (7.40).
+  entering URL, publishable key, email and password in the Sync group; stores the session; the password is
+  not kept.
+- **round**: the leader lists and reads the batch keys, merges them in memory, sends them (`push_seen` in
+  chunks of 5,000, `set_mark` per click with its click time), pulls, writes the cache, then deletes exactly
+  the batch keys it read. **Confirmed**: the server answered OK for an entry.
+- **pull**: ask the server for all changes after the cache cursor (`pull(since)`): rows other browsers
+  changed and the rows this browser just sent (every server write gets a new change number). **Pull
+  answer**: the rows plus the new cursor. Nothing is written until the answer arrives.
+- **repeat-safe, order-independent** (I8): a server write whose repeat or late arrival changes nothing:
+  `push_seen` keeps the larger seen time; `set_mark` keeps the later click time (D68).
+- **retry**: a failed round is tried again by the leader after a random 10-20 s (HTTP 429: 60 s) or at the
+  browser's `online` event. **Last error**: storage key `sync_last_error`, shown in the status line; deleted
+  by the next successful round. **Pause**: `sync_paused`, set when the server clock is more than 10 min
+  off; ends when a pull is within tolerance.
+- 7.42 terms (adoption, adoption check, please-send signal, retry timer per tab, cache writer of D60): only
+  in the section "7.42 as built".
 
 Panel and tools
-- **status line**: `Sync: ...` at the top of the panel; while entries are unsent `Sync: N not sent (+M in
-  other tabs)`: N = this tab's own queue, M = all other queues (other open tabs, closed queues, migrated
-  queue; the bracket is left out when M = 0). **Send all**: button: sends the own queue, adopts every
-  closed queue at once and writes the please-send signal. **Storage group**: read-only list of storage
-  keys (copy button).
+- **status line** (D68): `Sync: ...` at the top of the panel, from storage state only: no batch keys =
+  `Sync: all sent HH:MM` (green); batch keys and the last round OK = `Sync: sending N` (grey); last round
+  failed = `Sync: N not sent - <error>` (red). **Send all**: the pressing tab (focused, so the leader) runs a
+  round now. **Storage group**: read-only list of storage keys (copy button).
   **Verbose log**: per-tab trace in `debug_log_<tab id>` (newest 3,000 lines), downloadable.
-- **backup / restore**: download / load a JSON file of all entries (format v2; v1 old exports load too).
-  **Reset local data**: panel button (Locally group): deletes this browser's cache, all queues and the Restore
-  snapshot after a confirmation; refuses while other tabs are open; keeps the sign-in settings (D64).
+- **backup / restore** (D68): Backup downloads cache plus batch keys merged (JSON, format v2; v1 old exports
+  load too). Restore merges: the file's items become one new batch key. Replacing needs a server delete
+  operation (task 35). **Reset local data**: panel button (Locally group): deletes this browser's cache and
+  all batch keys after a confirmation; refuses while other tabs are open; keeps the sign-in settings (D64).
 - **local stand-in**: `tools/supabase-local/server.mjs`, the server on this PC (127.0.0.1:54321).
   **Fake Supabase**: the same code used inside tests (`tests/supabase-fake.mjs`).
 - **Chrome check Cn**: a measurement in `tools/chrome-checks/Sync-Chrome-Checks.user.js`; results go to
@@ -232,25 +221,16 @@ population and the browser steps. Test first for any code, local commits only, n
 ## Decisions
 
 Current decisions only; the Devlog keeps the dated history, including superseded choices. Details are
-in the sections named in the last column.
+in the sections named in the last column. Removed 2026-11-30 as superseded: D2, D3, D5, D7-D12, D14, D15
+(snapshot and purge era, replaced by D42, D57); D43, D46-D48, D50, D52-D54, D60, D61 (per-tab queues,
+replaced by D67, D68).
 
 | # | Date | Decision | Reason | Details |
 | --- | --- | --- | --- | --- |
 | D1 | 11-17 | Scope is manual browsing only, separate from the collector. | Ship sync and purge without waiting for the collector. | Scope |
-| D2 | 11-17 | Purge `seen` entries not encountered for 7 days. | Bounds the registry to about one week (at most about 7,000 IDs). | Local format and purge |
-| D3 | 11-17 | Existing IDs get the current time on upgrade; about 7 days later unseen ones are purged at once. | User choice; simplest migration. | Local format and purge |
 | D4 | 11-18 | Migration has no separate step: validation turns legacy `"hide"` values and the flat registry into `seen` with now. | One rule covers legacy and corrupt values. | Local format and purge |
-| D5 | 11-18 | Registry shape `{ seen: { key: minutes }, marks: { key: "hide" or "show" } }`. No entry in `marks` means unmarked. | One state per item; `hide` and `show` share one logic. | Local format and purge |
 | D6 | 11-18 | Timestamps are whole minutes since the Unix epoch (8 digits). | Exact in JSON, JavaScript, and Postgres; precise enough for a 7-day purge. | Local format and purge |
-| D7 | 11-18 | An ID marked `hide` is purged (with its mark) only after 180 days without being encountered, instead of 7. Set by a crossed-eye button on each card. | Items that return after a week must stay hidden, but marks must not live forever. | Tasks 2-3 |
-| D8 | 11-18 | A `show` mark is dropped when its ID is purged (7 days); no UI for now. | Star feature from an older prototype not in the repo. | Local format and purge |
-| D9 | 11-18 | Merge: `seen` takes the max time per ID from everyone (observations, add-only). `marks` take the server state, then this browser's pending changes on top (user state, last sync wins). | Observations and user choices need different rules; the revision check already orders server states. | Sync Safety |
-| D10 | 11-18 | Marking and unmarking sync as explicit changes: each click overwrites the item's entry in a local pending map (`"hide"`, `"show"`, or `"none"`); only the last state per item is sent. Deleted `seen` IDs still do not sync. | Any number of clicks and browsers; no removal records, no per-mark times. | Sync Safety |
-| D11 | 11-17 | Sync through Supabase, one row per user. | Free, and a conditional write prevents lost updates. | Sync options, Supabase Design |
-| D12 | 11-18 | Sync only on a "Sync now" button for now; automatic sync is future task 12. | Simplest first step. | Sync options |
 | D13 | 11-18 | IDs from the other browser apply on the next reload. | No repaint of the current page. | Sync options |
-| D14 | 11-17 | A save succeeds only if the row's revision is unchanged; otherwise reread, merge, retry (at most 3, random 1-3 s delay), then warn. | No locks, no deadlock, no lost update. | Sync Safety, Supabase Design |
-| D15 | 11-17 | Local multi-tab fix with `unconfirmedWrites`. | Cheap; not observed so far. | Sync Safety |
 | D17 | 11-17 | Clock tolerance 10 minutes; larger differences from the server `Date` header stop the sync. | Harmless against a 7-day purge. | Sync Safety |
 | D19 | 11-18 | Backup reminder: panel line and "Back up now" button once the last download is over 1 day old. | User wants a reminder, no popup. | Sync Safety |
 | D20 | 11-18 | Login: password entered once, only the session token stored; ask again when it cannot be refreshed. | Password never stored. | Supabase Design |
@@ -270,41 +250,31 @@ in the sections named in the last column.
 | D40 | 11-18 | The SQL is tested locally with PGlite (Postgres compiled to WebAssembly, runs in Node, no Docker) plus a small emulation of Supabase roles, `auth.uid()`, and default grants. 9 tests; 8 deliberate SQL breakages each fail at least one test. Not covered locally: two concurrent writers (PGlite has one connection) and real Supabase behaviour, both left to the setup check (task 6). | Fast, repeatable, test-first for the database too. | Test-First Rule |
 | D41 | 11-24 | Per-record design only (O4). Backup files keep working: Merge adds a file's items; Restore replaces the local data with the file (D64 checks both against the current storage). The cloud-side snapshots, "Download cloud backup" and "Restore from cloud backup" are dropped (D64). | User: backups by file only. | Per-record Sync Design |
 | D42 | 11-24 | O4 decided: per-record sync (Per-record Sync Design). The snapshot design (Supabase Design SQL, D11 snapshot form, D14, D18, D25, D35-D37, task 0 R1, R2, R5, R8-R10) is superseded; its problems are listed in "Snapshot design: problems found". | Every requirement added after the first needed a client-side workaround. | Per-record Sync Design |
-| D43 | 11-26 | Multi-tab rev 4 confirmed: each tab sends only its own outbox, 3 s after its last change (at most 15 s); other tabs adopt closed tabs' outboxes (`GM_getTabs` plus age guard); only a visible tab polls (60 s, cache only, no repaint); every load pulls once since the cache cursor. | Single writer per outbox, no leader for sending. | Multi-tab rules |
 | D44 | 11-26 | The SQL moves to a repo file `supabase/schema.sql`; tests and the README setup read it there; the plan points to it. | Product tests must not depend on the plan notes. | Per-record Sync Design |
 | D45 | 11-26 | Repo gets a `package.json` with PGlite as a development dependency; tests run with `npm test`. | Database and simulation tests live with the code. | Test-First Rule |
-| D46 | 11-26 | Keep the leave prompt while unsent entries exist: Chrome showed it on tab close, window close, reload, and navigation (C4). | Checked by the user. | Multi-tab rules |
-| D47 | 11-26 | Send on hide: a tab sends its own outbox immediately when it becomes hidden (`visibilitychange`), plus 3 s after its last change (at most 15 s), plus a second try in `beforeunload`; no `pagehide` send. | C5: `pagehide` requests never arrived, hide and `beforeunload` requests did; C6: hidden timers slow to once a minute. | Multi-tab rules |
-| D48 | 11-26 | "Send all" button and browser-wide sync status. The status line is highlighted while any outbox in this browser has entries ("N not sent", amber; red when offline or failing) and shows "All sent HH:MM" (green) when every outbox is empty and the last send succeeded. "Send all": this tab sends its own outbox, adopts closed tabs' outboxes at once (no age wait), and writes a `send_request` key; every open tab, hidden ones included, gets it through `GM_addValueChangeListener` (C1: within milliseconds) and sends its own outbox. Each tab still writes only its own outbox. | User wants to push everything before closing the browser; a full browser close does not reliably send (C5). | Panel and Card UI |
-| D49 | 11-26 | Assume nothing is sent when a whole window or the browser closes. Close-time sends (`beforeunload`) stay as a best effort only; correctness and the user's safety rely on the outbox kept in storage, the leave prompt (D46), and "Send all" (D48). | User decision; C5 did not distinguish tab close from window close. | Multi-tab rules |
-| D50 | 11-26 | F1 fix: `sync_item.mark_changed` (raised only by mark changes) is what `base` is compared with; a tab's own mark sends carry no `base`, only resends of adopted (closed-tab) outboxes do. | Scrolling must not block clicks; a tab's own click is the newest intent. | Per-record Sync Design |
+| D49 | 11-26, 11-30 | Nothing is sent when a tab, window or the browser closes (no close-time sends, D68); unsent items stay in batch keys and the first leader after the next browser start sends them. Before switching PCs the user presses Send all and waits for the green status line. | C5 did not tell tab close from window close; a prompt cannot tell a browser close from a tab close (Current design, O-f). | Current design |
 | D51 | 11-26 | Sync code lives inside the highlighter script; the client harness runs one script instance per simulated tab (vm, shared fake GM storage, fake `GM_getTabs`, fake `GM_xmlhttpRequest` answered by PGlite). | Existing precedent: tests run the whole script in vm; one published file. | Test-First Rule |
-| D52 | 11-26 | O6: local storage is only `cache` plus one outbox per tab; no reachable server (not set up, offline, paused) is the same offline path: entries stay in outboxes until confirmed or purged. The legacy registry is copied once into `outbox_migrated` (all IDs at the migration time, D3) and sent like any closed-tab outbox; `buyee_item_registry` is kept untouched for downgrade. Without a server, a tab moves closed tabs' outbox entries into its own outbox and deletes their key. | One code path; no shared multi-writer registry. | Multi-tab rules |
-| D53 | 11-26 | Amends D52 and R7: without a server, closed tabs' outboxes are not moved into the own outbox; they stay and are deleted at page load once no entry is left unexpired. "Fix invalid IDs" is removed: the migration fixes legacy IDs and writes refuse invalid ones. | Moving orphans would make one outbox hold up to a week of items and be rewritten on every save (C9: about 60 ms at 35,000 items); nothing can create invalid stored IDs any more. | Multi-tab rules |
-| D54 | 11-26 | Purge counts active days, not calendar days (O7): active days are the distinct UTC days among stored seen times; an item is forgotten once 7 newer active days exist (hide marks: 180 newer active days, which may err on the long side when older days lose all their items). Same rule in `sync_purge`. Replaces the calendar windows of D2, D7, D8. | A week without browsing must not wipe the list. | Task 12a (postponed 11-26) |
-| D55 | 11-26 | Sending (task 7, slice A): storage keys `sync_url`, `sync_publishable_key`, `sync_session` (`{ access_token, refresh_token, expires_at }` in seconds), `sync_last_ok_at` (ms), `sync_last_error` (text, deleted on success). Sync is "set up" only with URL, key and session; otherwise nothing is sent and no timer runs. Send timer: 3 s after a change, at most 15 s after the first unsent one. Requests: 30 s timeout; `push_seen` in chunks of 5,000, `set_mark` one by one without `base`; a confirmed entry is removed only if it is unchanged since it was sent; an empty outbox is deleted. Session: reread storage first, refresh once when expired (60 s margin) or after a 401, then repeat the request once; a refresh that fails while another tab stored a newer session uses that one. Retry (D61 since 7.40: random 10-20 s, 429 60 s) only for network errors, timeouts, 5xx and 429; sign-in problems and other 4xx wait for the next change, "Send all" or reload. | Keeps every outbox safe and repeat-safe (D43, D47, D50); permanent errors must not loop. | Client |
+| D55 | 11-26 | Sending basics (task 7, slice A; still valid): storage keys `sync_url`, `sync_publishable_key`, `sync_session` (`{ access_token, refresh_token, expires_at }` in seconds), `sync_last_ok_at` (ms), `sync_last_error` (text, deleted on success). Sync is "set up" only with URL, key and session; otherwise nothing is sent and no timer runs. Requests: 30 s timeout; `push_seen` in chunks of 5,000, `set_mark` one by one. Session: reread storage first, refresh once when expired (60 s margin) or after a 401, then repeat the request once; a refresh that fails while another tab stored a newer session uses that one. Retry: random 10-20 s, HTTP 429 60 s, only for network errors, timeouts, 5xx and 429; sign-in problems and other 4xx wait for the next change, Send all or reload. Send timing and queue rules: D67, D68. | Permanent errors must not loop. | Client |
 | D55a | 11-26 | Tests drive the client with a fake Supabase (`tests/supabase-fake.mjs`: `schema.sql` in PGlite behind sign-in, refresh with single-use tokens, expiry, RPC, `Date` header; flags `offline`, `loseResponses`, `timeoutResponses`, `dbBytes`; request log; `idle()`), `fakeBrowser()` (several script instances, remote change notifications, `GM_getTabs`) and `scan(..., { browser, server })`. | D51. | Test-First Rule |
 | D58 | 11-26 | Order and structure (user): storage separated as option A (one file, `createStore(gm)` and `createSync(store, transport)` factories, page code uses only their interfaces); order 14, then the task 15 scenario tests, then the task 16 refactor under green tests, then the task 15 fix. | Keeps one install (D51); tests guard the refactor. | Tasks 14-16 |
 | D57 | 11-26 | No automatic deletion (user): nothing is purged by age, locally or on the server; no per-outbox cap; Restore and Merge keep every entry of a backup file. Forgetting old items becomes a user action later (not designed yet). Supersedes D2, D7, D8, D54 and the 60,000 cap. | User wants to keep everything and decide himself. | Task 14 |
-| D56 | 11-26 | Client slices B-D. Cache: server rows replace cache entries, `cursor` = last pulled change number; pull once per page load; confirmed sends are merged into the cache after a send with the cursor unchanged (F2), so an offline reload still shows them. Pulled rows reach the page at once (hidden by the next scan; an item this tab met this visit stays visible; a pulled unmark clears a mark that came from the cache). A cursor below the cache's means a server reset: the pull stops with an error and writes nothing; no recovery action yet. Outbox `base` = the cache cursor when the outbox was created, kept while it has entries; a closed tab's marks are resent with it. Adoption: tab not in `GM_getTabs`, last write over 30 s ago, at load and every 60 s; Send all skips the age; the outbox is deleted only if its owner did not write it again meanwhile. Send when the tab becomes hidden; `beforeunload` tries one more send and asks to confirm only when sync is set up and something is unsent, never for the script's own reload. Status line and Send all stay at the top level of the panel (D48 over D33), counted from all outboxes (recomputed at most every 5 s); the `Sync - ...` group holds the setup form (URL must be `https://<project>.supabase.co`; the password is used once); `Locally` replaces `Manage data`. Clock: a server `Date` more than 10 minutes away pauses sending (`sync_paused`) until a pull at load is within tolerance. Panel warns above 400 MB database. Backup reminder: line and `Back up now` button when the last download is over 1 day old, or `never` when items exist. | Each slice was needed for the S1-S6 scenarios and the Chrome-check findings. | Client |
+| D56 | 11-26 | Client basics (slices B-D; still valid parts): cache `cursor` = last pulled change number; pulled rows replace cache entries; a cursor below the cache's means a server reset: the pull stops with an error and writes nothing. Pulled rows reach the page at once (an item this tab met this visit stays visible). Clock: a server `Date` more than 10 minutes away pauses sending (`sync_paused`) until a pull is within tolerance. Panel warns above 400 MB database. Backup reminder: line and `Back up now` button when the last download is over 1 day old, or `never` when items exist. The `Sync - ...` group holds the setup form (URL must be `https://<project>.supabase.co`; the password is used once). Send, adoption, prompt, cache-merge and status parts: replaced by D67, D68. | Needed for the S1-S6 scenarios and the Chrome-check findings. | Client |
 | D59 | 11-26 | Each database gets an id plus metadata (created at, schema version), returned by `pull`, so the cache knows which database it belongs to (built by D64). Marks "server wins" and the carry-over of cache items into a queue are dropped (D63). | A cursor from another database must never be reused. | Task 24 |
-| D60 | 11-27 | Cache with one writer (user, option 1 of 4): only the cache writer tab writes `cache`. The writer is the most recently used open tab (user, 2026-11-27; replaces "oldest tab"): each tab saves the time it was last shown (`visibilitychange` to visible, or visible at load) in its own tab object (`GM_saveTab`, one writer); rank = (last shown, then load time), so a tab opened in the background never outranks the tab in front. Before writing the cache the writer checks it still ranks first; otherwise it drops the result (the new writer pulls anyway). Reasons over "oldest": the tab in front is awake (not throttled, frozen or discarded) and is the tab that needs fresh data; the writer changes only at human speed (tab switches), and an overlap needs a pull answer within the tab-object delivery delay of a switch. Closing the whole browser loses at most an unanswered pull (cache and cursor unchanged). Other tabs ask for a pull by writing their own key (request counter); the writer serves requests one at a time and folds pending ones into one pull. Confirmed own entries stay in the owner's outbox tagged with the server change number and are not counted as unsent; the owner drops them once the cache cursor reaches that number; `mergeConfirmed` goes. Restore's cache deletion also becomes a request to the writer. A closed writer drops out of `GM_getTabs` and the next ranked tab takes over; a hidden writer (browser minimized, user in another app) must still answer requests from background tabs that auto-reload (C11). Only a hand-over moment can have two writers; the cursor rule repairs that. | Applies the single-writer rule (D43) to the cache; queued requests remove the broadcast and browser-start races (task 19 enumeration). Rejected writer rules: oldest tab (often hidden for hours), newest tab (often opened in the background; changes on every new tab, many times at browser start), lowest tab id (changes at random). Rejected: time slots per tab rank (ranks shift as tabs open or close; Chrome aligns background timers to whole seconds or minutes), a lock key (no atomic check-and-set; the lock itself has many writers), random delay only (collisions rarer, not gone), per-tab caches (N x 1.3 MB). | Tasks 19, 20 |
-| D61 | 11-27 | 7.40 (user, all recommended options): status line `Sync: N not sent (+M in other tabs)`, N = own queue, M = every other queue (closed and migrated included), `Sync: 0 not sent (+M in other tabs)` stays amber; retry after a new random 10-20 s each time for network error, timeout, 5xx and session refresh failure, 60 s for HTTP 429; the `online` event sends the own queue at once and cancels the retry timer (no adoption, to avoid several tabs sending the same closed queue); a pull at load that ends a pause sends the own queue and the please-send signal; one commit. | Retry sooner after short outages without all tabs retrying at once; the user sees which unsent entries this tab owns; 429 asks for fewer requests. Rejected: growing delay (more code, small gain), short retry for 429. | Task 21 |
 | D62 | 11-28 | Migration to the real database is a one-time manual procedure (user): no database-switch feature is built, so the task 15 fix is not built. Task 19 (cache writer) and task 20 (periodic pull) are paused: the cache race only shows an already seen item as new until the next pull, nothing is lost (C10, C11 measured, D60 stays the design). Task 22 lists the steps; the data is moved by a script (task 22 step 4). | Switching databases happens once; task 19 is cosmetic and repairable; the real database has never been used, which is the larger risk. | Task 22 |
 | D63 | 11-28 | Final migration procedure (user): the local data of every browser is reset and the latest backup file populates the real database once, through the script; then any number of browsers sign in to that same database and pull everything. Rule for the user: to change the database of a browser, its local data has to go first. No cache hand-over and no per-browser Restore of a full backup are built. Replaces the "old cache option 1" text in task 22 step 4 and the per-browser Restore in the 2026-11-28 usability Devlog entry. | Simplest rule; the server is the one source of truth after the single population; losing a browser's own history (items seen only there) is accepted by the user. | Task 22 |
 | D64 | 11-28 | User decisions after D63: (1) dropped: task 0, task 8, the task 15 design, D16, D18, D25, D26, D35-D37, the cloud restore buttons, the old Sync Safety, snapshot problems, Supabase SQL and Sync now text; Backup, Restore and Merge by file stay and are checked against the current storage. (2) The server snapshots (`sync_snapshot`, `snapshots`, `restore_snapshot`) are removed from `schema.sql` and the SQL tests. (3) Database id: a one-row `sync_meta` table, returned by `pull` as `database`; the cache stores it; a cache with a cursor above 0 and no id or another id pauses sync with a message until Reset local data; sends wait for the page-load pull. (4) Reset local data (Locally group): refuses while other tabs are open ("close all other tabs and windows first"), asks to confirm with the counts, deletes cache, all queues and the Restore snapshot, clears sync errors and the pause, keeps the sign-in settings, then pulls. | Fewer flows, one rule (D63), checked by tests. | Tasks 24, 25 |
 | D65 | 11-29 | Row ownership is enforced by the database (user): `sync_user` and `sync_item` have a row policy `user_id = auth.uid()` (read, insert, update; no delete right), `sync_meta` is readable by signed-in users (policy `true`), and `sync_next_change`, `push_seen`, `set_mark`, `pull` run as the caller (`security invoker`), so a function that forgets a `user_id` filter still cannot see or write another user's rows. Only `keep_alive` stays `security definer` (it touches only the heartbeat row). The script is unchanged. A project created with the earlier schema runs `supabase/migrate-to-row-policies.sql` once (checked in PGlite: old schema plus migration gives the same policies, grants, function modes and function rights as the new `schema.sql`; a second run changes nothing). | The user asked for a guarantee from the database instead of from function code, to allow friends with their own login on one project. Rejected: direct table access without functions (rewrite of the script, loses the server-side rules). Cost: a signed-in user can write their own rows directly (own data only). | Supabase Design |
+| D66 | 11-29 | Re-encounters suspended (user): items already known at page load are not recorded or sent again; only new items and eye clicks go to the queue. A "last seen" time, if ever needed, is kept on the client later (task 29). | Re-encounters made the sent ids grow with every page load (97 hidden cards = 97 entries per load), filled the queue, caused the amber count and the leave prompt on "next page"; nothing reads the seen time since D57. | Task 27 |
+| D67 | 11-29, locked 11-30 | Unsent handling and multi-tab (user, option B of 5): write-once batch keys plus one leader. Design, invariants I1-I9, removed code, accepted restrictions, numbers and open questions: section "Current design: batch keys and leader". Built by task 28. | No orphans, no timing guards, no lost update on any storage key, far less code. Rejected: A per-tab queues with a leader adopter (keeps owners and adoption), C one key per item (a delete after a send can remove a newer click), D one shared queue key (rewrite race at a focus switch), E no local queue (loses data on close). | Current design |
+| D68 | 11-30 | User decisions within D67: leader = focused script tab, else the open tab focused most recently; duplicate and late sends accepted by design, every repeat-safe server write tested and commented as such; `set_mark` carries the click time and the later click wins (replaces `base`, D50); no send on blur; no leave prompt in normal browsing and no close-time sends (the safety-net prompt is open: O-f); status line from storage state only (no timers); only the leader pulls and writes the cache, other tabs read at load and on focus (live updates open: O-g); fold on a failed round; Backup = cache plus batch keys, Restore = merge as one new batch key, replacing later via a server delete operation (task 35); every page starts at the top (`history.scrollRestoration = 'manual'`, panel preference, on by default; task 33); goal: grow only by new, never-seen items and eye clicks (D66); `s` is the first-seen time, sent once with the new item, and the server keeps the earlier time (O-e, user 2026-11-30); no read-back after `GM_setValue`: catch the exception, red line (O-d, user 2026-11-30); Reset local data keeps refusing while other tabs are open (D64), with a test; UI-dependent features get a small Chrome check the user clicks through before they are built (task 37). | Removes the orphan, prompt, re-encounter and cache-race problems found 2026-11-29 and 11-30 (Devlog). | Current design |
 | D38 | 11-18 | Unknown mark values are kept and ignored by the script (no display effect, not invalid cloud data). New values need code only. | Older script versions keep syncing when new states are added. | Local format and purge |
 
 Open:
 - None. O1 (rotation in `sync_write`) and O2 (database review) decided 2026-11-18: D25, D26.
 - None. O3 (limits) decided 2026-11-18: D27-D31.
 - None. O4 (sync design) decided 2026-11-24: per-record (D42).
-- Decided: O6 (D52). Was: O6 (found 2026-11-26 before starting task 2): task 2 still describes one shared local registry
-  `{seen, marks}` saved by every tab, but D43/D47 replaced it with `cache` plus per-tab outboxes. Open: where
-  data lives without a reachable server (not set up, offline, paused), and how the 35,000 legacy IDs move
-  over. Task 2 is to be rewritten once decided.
-- O5: Multi-tab design without races (Per-record Sync Design, "Multi-tab rules", proposed 2026-11-24).
+- Decided: O6 (D52; replaced by D67 on 2026-11-30).
+- Decided: O5 (multi-tab design without races): D67, D68 (2026-11-30).
 
 ## Verified State (2026-11-17)
 
@@ -499,97 +469,225 @@ lived in the browser on storage without transactions, and each new requirement n
 Now one server row per item, writes per record applied atomically by the server, reads as "changes since
 N"; local storage is a cache of the server plus the unsent queues.
 
-### Multi-tab rules (rev 2, proposed 2026-11-26, O5; replaces the leader/periodic-pull draft of 11-24)
+### Current design: batch keys and leader (D66-D68, locked 2026-11-30; not built yet)
 
-User requirements (2026-11-26): a tab needs the latest data only when it loads; no continuous pulling
-(future, low priority); no extra page reloads (sites dislike them); no "reload" nag on fresh tabs; send
-about 10 s after local changes stop, not per scroll; unsent changes must not sit unnoticed.
+Replaces the per-tab queues of 7.42 (described in "7.42 as built" below until task 28 removes that code).
 
-No lock and no leader. Tampermonkey storage has no compare-and-set, and correctness rests on
-repeat-safe server calls plus one writer per key.
+Goal (user): local and server data grow only by new, never-seen items and eye clicks; as little traffic,
+storage and database work as possible; no orphans; no timing guards; no lost update on any storage key; no
+leave prompt; a reliable status line; every step in the verbose log.
 
-| Key | Writer | Contents |
+Storage keys:
+
+| Key | Value | Written by | Deleted by |
+| --- | --- | --- | --- |
+| `batch_<ms>_<random>` | `{ items: { "<item key>": { s } } }`; a click adds `m`, `mt` | the visible tab whose scan found new items or where the eye was clicked; Restore; the leader's fold | the leader, after the round that confirmed it wrote the cache |
+| `cache` | `{ cursor, database, items: { "<item key>": { s, m } } }`, about 1.6 MB at 43,000 items | the leader | Reset local data |
+| tab object | `{ focusedAt }` | each tab, its own | Tampermonkey, when the tab closes |
+| settings, session, `sync_last_ok_at`, `sync_last_error`, `sync_retry_at`, `sync_paused` | as in 7.42 | the tab where the user acts; the leader | - |
+
+Path of one new item:
+
+| # | Step | Who, when | What |
+| --- | --- | --- | --- |
+| 1 | Scan | the visible tab, on every scroll event and every 1.5 s | a card that left the screen, or every visible card at the page bottom, gives a new item; a known item gives nothing (D66) |
+| 2 | Batch write | the same scan, milliseconds later | if the scan found new items: one new batch key with them (`GM_setValue`); never written again |
+| 3 | Round: send | the leader, every S s while batch keys exist, at once on Send all, once when a tab becomes leader | list the batch keys; read them; merge in memory (larger `s`; later click time wins); `push_seen` (chunks of 5,000), `set_mark` per click with its click time |
+| 4 | Round: pull | the leader, right after step 3 | changes since the cache cursor: other browsers' rows and the rows step 3 just sent; write the cache |
+| 5 | Round: delete | the leader, after step 4 | delete exactly the batch keys read in step 3; keys written meanwhile wait for the next round |
+| F | Failure in 3 or 4 | network error, 30 s timeout, 5xx, 429 | nothing is lost: fold (write the merged entries of the keys read as one new batch key, then delete those keys); status red; retry after random 10-20 s (429: 60 s) or at the `online` event |
+
+The requests of a round run one after another (`GM_xmlhttpRequest` is asynchronous: the page keeps working
+while it waits); a tab runs at most one round at a time.
+
+Leader:
+- Each tab decides for itself: leader if `document.visibilityState === 'visible' && document.hasFocus()`.
+  At most one document has focus.
+- When no script tab has focus (another site or app): the open tab with the latest `focusedAt` in
+  `GM_getTabs` leads. Hidden, its timers run about once a minute (C6), so rounds slow down but continue. If
+  it closes, the next most recent tab leads.
+- Two leaders are possible for a moment: a tab switch while a round waits for the server (seconds when the
+  server is slow; any time when offline). Accepted by design: every server write is repeat-safe and
+  order-independent (I8), so a duplicate or a late send changes nothing. No send on blur.
+
+Server writes (repeat-safe, order-independent; each has a test that a repeat and a late arrival change
+nothing, and a code comment saying repeats are intended):
+
+| Call | Rule | State |
 | --- | --- | --- |
-| `cache` | any tab after its load-time pull | server data and `cursor` only (never local unsent changes); one value, rebuildable from the server |
-| `outbox_<tabId>` | only that tab | its unsent operations, `last` write time; a durability backup, deleted entry by entry after the server confirms |
-| settings, session | the tab where you act | as before |
+| `push_seen` | keeps the earlier seen time (first seen; D68, O-e); today it keeps the larger | to change |
+| `set_mark` | carries the click time `mt`; keeps the later click | to build; replaces `base` (D50) |
 
-Read path (once per page load, never later):
-1. View = `cache` plus all `outbox_*` (in memory: larger time; outbox marks over cache marks). Hide at once.
-2. `pull(cache.cursor)`; apply the returned rows to this page when they arrive (part of the same load, no
-   reload); write `cache`. Idle pull is a few hundred bytes.
-3. Adopt orphans: an `outbox_X` whose tab is not in `GM_getTabs` and whose `last` is older than 2 minutes
-   is sent by this tab and then deleted.
-No "newer data" notice and no repaint later; long-open tabs pick up changes at their next reload (search
-pages auto-reload already). Live updates stay a future, low-priority option.
+Page types (from the code, 2026-11-30):
 
-Write path (each tab sends its own, no shared write queue):
-- Any local change (encounter, eye click, import, future note or rating) is applied to the page and to
-  this tab's outbox at once (cheap local write, survives close and crash).
-- Send when no new change for 10 s, at most 60 s after the first unsent change (steady scrolling still
-  sends), before the script's own auto-reload, and on `pagehide` (best effort).
-- Entries are removed only after the server confirms. Offline or paused server: the outbox keeps growing
-  and the view still includes it.
-- While this tab has unsent entries, a `beforeunload` handler asks the browser to confirm leaving
-  (generic browser dialog; not for the script's own reloads). Removed as soon as the outbox is empty.
+| Page | Panel and status line | Auto-reload | Records seen items |
+| --- | --- | --- | --- |
+| Search pages (Buyee item and Mercari search, ZenMarket, Neokyo, eBay) | yes (`ensurePanel` after `isSearchPage`) | every 5-10 min; eBay only with its toggle | cards that left the screen, and all visible cards at the page bottom |
+| Buyee item pages (auction, Mercari, PayPay) | no | no | recommendation cards below the item (`processBuyeeItemRecommendations`) |
+| ZenMarket product and auction pages | no | no | the item itself (`processZenMarketItemPage`) |
 
-Status line (every tab, browser-wide, recomputed every few seconds from `GM_listValues`):
-`Sync: up to date 14:05` / `Sync: 3 not sent` (sum of all outboxes) / `Sync: offline, 40 not sent` /
-`Sync: server reset - action needed`. Browser-wide because the risk it shows (closing the browser or
-switching PC) concerns the whole browser.
+Any script tab can be the leader, an item page too, and every script page pulls at its load (O-h); Send all
+and the status line exist only on search pages.
 
-Repeat safety (why two tabs doing the same thing is harmless):
-- Two tabs pulling at once: both write the same server data; a slower writer may rewind `cursor`, so the
-  next load pulls a little extra.
-- Resent encounters: larger time wins. Resent marks: `base` drops a resend if the item changed since.
-- One non-repeat-safe step: deleting another tab's outbox during adoption. If that tab is in fact still
-  alive and writes at the same moment, its newest entry is lost. Guards: owner registers in `GM_getTabs`
-  before its first outbox write; adoption needs both "not in `GM_getTabs`" and `last` older than 2
-  minutes, while a live tab sends unsent entries within 60 s. Residual risk accepted: one lost batch,
-  re-encountered later; one lost mark, redone.
+Reading: every tab reads cache plus batch keys at load and when it gets focus. No live updates between tabs
+for now (D13; why they are not free: O-g). A background search tab counts new listings for its title alarm
+from what it read at load; it is correct again after its next auto-reload or on focus (task 32).
 
-Proposed refinements (2026-11-26, rev 4, not yet confirmed; replaces rev 3):
-- Sending: each tab sends only its own outbox, 3 s after its own last change (at most 15 s after the
-  first unsent one), and tries again on `pagehide`. On success it removes exactly the entries it sent;
-  entries added meanwhile stay. Only the owner ever writes its outbox, so no sequence numbers or `acks`.
-  Changes only come from a tab you are using, which is visible at that moment; Chrome keeps timers of a
-  recently hidden tab running at about 1 s resolution for the first 5 minutes (Chrome documentation on
-  timer throttling, not checked here; C6), so the 3 s send also works after minimizing the browser.
-- Closed tabs (orphans): every tab, at load and every 60 s, looks for outboxes whose tab is not in
-  `GM_getTabs` and whose last write is older than 30 s (age guard against `GM_getTabs` lag; tune after C3).
-  It sends them and deletes them after the server confirms. The owner is gone, so this hands ownership
-  over; two tabs adopting the same orphan send twice (harmless) and both delete (harmless).
-- Closing the active tab within 3 s of a change: `pagehide` send (best effort); otherwise any other open
-  tab adopts its outbox within about a minute; if it was the last tab, it is sent when the browser opens
-  next (status line and leave prompt warn about this case).
-- Polling (optional): only a visible tab pulls every 60 s and writes `cache`; no repaint; status shows
-  `last sync 14:05, new data 13:58`. With no visible tab nothing polls; nobody is looking. This is the
-  only leader-like role.
-- Page load in any tab: view = `cache` plus all outboxes; `pull(cursor)` once and apply to this page.
-Trade-offs:
-| Simplification | Gives | Costs |
+When new server items reach a browser (other browsers' items and this browser's own sent items):
+
+| Browser | Gets new server items | Today (7.42) |
 | --- | --- | --- |
-| Pull only at load | No leader, no timers, no notices, no extra reloads | Long-open tabs show older data until their next reload |
-| Each load pulls since `cursor` (shared `cache`) | Always current at load; tiny requests | One request per page load (unlimited on the free plan); `pull(0)` per load instead would be about 200 KB each and could exceed 5 GB a month |
-| Each tab sends its own, debounced | No shared write queue, no leader | Up to about 10-60 s unsent per tab |
-| Outbox kept as backup | Nothing lost on close, crash, or offline; view complete while offline | One local write per change; orphan adoption step |
-| `beforeunload` while unsent | Reduces "closed before sending" and the PC-switch risk | Generic dialog only, needs a prior click on the page, also on navigation away; prompting when a whole window closes is unverified |
-Findings 2026-11-24 (Tampermonkey documentation, documentation.php; not yet tried in Chrome):
-- Storage (`GM_setValue` etc.) is per script, shared by every tab on every matched site, and survives
-  closing the browser. `GM_listValues` lists all keys of the script. No compare-and-set exists.
-- `GM_addValueChangeListener(key, cb)` fires in other tabs when a key changes (`remote` = true).
-- `GM_getTab`/`GM_saveTab`/`GM_getTabs`: a per-tab object that lives while the tab is open, and the list
-  of those objects for all open tabs. Could replace the `alive` heartbeat (an outbox whose tab is not in
-  `GM_getTabs` is orphaned) and pick one leader tab (oldest open) to pull and adopt orphans. Two leaders
-  during a tab open/close are harmless under the single-writer rule.
-- Message Passing (Tampermonkey 5.6+): `window.postMessage(data, 'tampermonkey:*')` broadcasts to the
-  script in all tabs; best-effort, dropped if a tab is not listening. Usable for "reload" notices, not
-  for locking.
-- Browser alternatives ruled out: `navigator.locks`, IndexedDB, and local SQLite (WASM) are per site, so
-  our 4 sites would get 4 separate copies; a shared hidden iframe is split per top-level site by
-  Chrome's storage partitioning.
-- TODO **high**: verify in Chrome before implementation: `GM_getTabs` across sites, storage visibility
-  delay between tabs, `beforeunload` dialog on tab close and on window close, `pagehide` send.
+| This browser, while it adds items | in every round of its leader (send, then pull) | at every page load of any tab |
+| This browser, idle or only reading | when a tab becomes leader (focus) and in rounds; a pull cadence while idle is open (O-h) | at every page load, including auto-reloads |
+| Push from the server (no polling) | not planned; Supabase Realtime (websocket) is a later option (task 38) | none |
+
+Status line (from storage state only, no timers):
+
+| State | Line |
+| --- | --- |
+| no batch keys | `Sync: all sent HH:MM` (green) |
+| batch keys, last round OK | `Sync: sending N` (grey) |
+| last round failed | `Sync: N not sent - <error>` (red); the title blinker also shows a distinct sign (to design) |
+
+Send all: the pressing tab (focused, so the leader) runs a round now.
+
+Leaving: no leave prompt in normal browsing, no close-time sends (D49). Unsent items stay in batch keys; the
+first leader after the next browser start sends them. Before switching PCs: Send all, wait for green. A
+safety-net prompt is open (O-f).
+
+Page start: `history.scrollRestoration = 'manual'` at script start (panel preference, on by default): every
+page, reload, F5 and auto-reload starts at the top, so nothing the browser scrolled past is marked seen
+(task 33). Not yet tried on the sites.
+
+Backup and restore (rare emergency operations): Backup downloads cache plus batch keys merged (batch keys hold
+items not yet in the cache). Restore merges: the file's items become one new batch key, sent by the leader; no
+other-tab restriction, because only a new key is written. Replacing (dropping items not in the file) needs a
+server delete operation (task 35). Reset local data keeps its rule (refuses while other tabs are open: another
+tab may be the leader and write the cache back).
+
+Invariants (each with a test that fails when the rule is broken):
+
+| # | Invariant |
+| --- | --- |
+| I1 | Batch keys are created only by a scan or a click in a visible tab, by Restore, or by the leader's fold. A tab that is not the leader writes nothing else. |
+| I2 | A batch key is written once and never changed. |
+| I3 | Only the leader sends, pulls, writes the cache and deletes batch keys. |
+| I4 | Every known item is at all times in a batch key or in the cache (send, pull, write cache, then delete). |
+| I5 | Any tab may read any key. |
+| I6 | The status line follows the three states above, the same in every tab. |
+| I7 | A tab that runs a round without being the leader by the rule writes a warning line to the verbose log (self-check for bugs, not shown to the user). |
+| I8 | Every server write is repeat-safe and order-independent. |
+| I9 | Only never-seen items and eye clicks are recorded (D66). |
+
+Removed with the 7.42 queue code and its tests: per-tab queues `outbox_<tab id>` and tab ids for them;
+pending-to-queue rewrite and its backoff; adoption (60 s check, 30 s age guard, `adoptingKeys`,
+delete-only-if-unchanged); please-send key and listener; send on hide and in `beforeunload`; leave prompt and
+`leavingByScript`; empty-queue deletion at load; cache writes by every tab (`mergeIntoCache`,
+`mergeConfirmed`, pull at every load); "+M in other tabs"; Restore's snapshot and put-back; per-tab retry
+timers and `online` sends; `base` in `set_mark`; re-encounters (task 27).
+
+Accepted restrictions:
+
+| Restriction | Why acceptable |
+| --- | --- |
+| No script tab focused: rounds only from the last-focused tab, about once a minute | rare; nothing is lost |
+| Visible tabs without focus record items but do not send | the leader sends them in its next round |
+| Two leaders for a moment: duplicate requests | harmless by I8 |
+| Nothing sent at close | items stay in storage; Send all before switching PCs |
+| Items seen or hidden on one PC within about 3 s before its browser closes, or while it is offline, still look new (or still show) on another PC until the first PC sends them | user 2026-11-30: known and unavoidable limitation; no data is lost |
+
+Numbers (estimates; to be measured with the task 29 counters):
+
+| Quantity | Estimate |
+| --- | --- |
+| New items while scrolling | 1-5 per s: about 1 batch key per s, 1-8 items each |
+| Batch keys at any time | about S while scrolling; after a failure 1 plus new ones (fold) |
+| One round | 1 `push_seen` (10-50 items, 1-2 KB), 1 pull (the same rows back plus other browsers' changes), 1 `set_mark` per click |
+| Requests per hour of continuous scrolling | S = 3 s: about 2,400; S = 10 s: about 720 (no request quota on the Free plan, task 26; egress about 1-2 MB) |
+| Cache write per round | about 60-70 ms at 35,000 items (C9); blocks the leader tab while scrolling |
+
+Open (decide before building):
+
+| # | Question | Options | Recommendation |
+| --- | --- | --- | --- |
+| O-a | When the leader runs a round | fixed tick S = 3 s, a round only when batch keys exist (user 2026-11-30: real use is short bursts, so about one round per burst; the last items go out at most 3 s after they were seen) / debounce as in 7.42: 3 s after the last new batch key, at most 15 s after the first unsent one (fewer rounds only in long nonstop scrolling; the same 3 s after a burst ends; needs "first unsent" bookkeeping and cannot see other tabs' new keys before its next listing anyway) | fixed tick 3 s (simpler, the same latency after a burst); DECIDED 2026-11-30 (user) |
+| O-b | Cache rewrite cost every round, and two leaders | rewrite the whole `cache` (simple; a 60-70 ms freeze per round, growing with the item count; and with two leaders one can overwrite the rows the other just added after that one deleted their batch keys, which breaks I4 locally until a Reset - the server keeps the items) / cache made of write-once keys too: each round writes its pulled rows as a new key `cache_<cursor>`; a fold writes their union as one new key, then deletes only keys whose whole content is in the key it wrote; readers merge all cache keys | DECIDED 2026-11-30 (user): write-once cache keys (needed for I4, not only for speed) |
+| O-c | Batch size | one key per scan with new items / one key per tab per W s (items wait in memory up to W; was the first proposal, W = 1 s) / one key per tab rewritten until the leader takes it (from the user's grouping question; rewrite race: rejected) | DECIDED 2026-11-30 (user): one key per scan |
+| O-d | Read-back after `GM_setValue` | DECIDED 2026-11-30 (user): drop it; catch the exception; red line (task 31) | - |
+| O-e | Meaning of `s` | DECIDED 2026-11-30 (user): first-seen time, sent once with the new item; the server keeps the earlier time (`push_seen` change); useful later to forget items by age | - |
+| O-f | Safety-net prompt, at most one per browser (user 2026-11-30: not "no prompt", but no prompt per tab) | (1) "last surviving tab" chosen in advance: at a browser or window close all tabs unload together and each still sees the others in `GM_getTabs`, and `beforeunload` must decide at once; so the chosen tab cannot tell "only I close" from "everything closes" and must prompt on every close or navigation of its own, and the others never prompt. (2) Only the leader prompts, and only while the status is red (the last round failed): at most one prompt per browser close; none in normal browsing; while sending fails, leaving the leader tab prompts. Failure check: when the leader closes, the next leader is the tab Chrome focuses next, or the latest `focusedAt` once `GM_getTabs` drops the closed tab (about 1 s, C3); in that second nobody leads: no round runs, nothing is lost, no prompt | DECIDED 2026-11-30 (user): (2) |
+| O-g | Live updates for tabs (cards and title alarm react without reload) | user framing 2026-11-30: polling is the free solution (a tab that just got focus reads cache plus batch keys); a change listener is the costly push variant. Why push is not free: `GM_addValueChangeListener` needs a key name known in advance, but batch keys (and write-once cache keys, O-b) get new names, so a tab would have to list all keys again on every scan; the clean way is one fixed-name signal key that every batch writer rewrites (an exception to the write-once rule, harmless because a lost update only drops one signal while the next write signals again), plus re-reading and repainting, which background tabs should not do (focus only, task 32) | DECIDED 2026-11-30 (user): poll on focus now; push later, with task 32 |
+| O-h | Pull while idle (other browsers' items without own changes) | pull only at focus and in rounds (a browser where no script tab gets focus never pulls; its background tabs count items already seen on the other PC as new at their auto-reload) / the leader, focused or last-focused, pulls every 60 s (hidden timers run about once a minute anyway, C6); an empty pull is a few hundred bytes and writes nothing; about 60 requests per hour per open browser, about 1,440 per day if left open, under 1 MB egress per day, no request quota (task 26). Earlier no-polling rule (2026-11-26) was for simplicity, not a technical problem / (user 2026-11-30) pull at every page load, including a background tab's auto-reload, because that reload is what refreshes the tab's new-item count in its title: a tab that is not the leader keeps the pulled rows in memory only (writes nothing, I1), then counts again as soon as the answer arrives (not on its next, possibly throttled timer); offline it counts from local storage. About 6-12 requests per hour per background search tab. Who pulls (user question 2026-11-30): (a) each search page pulls at its own load, in memory unless it is the leader - every title count is exact, no dependency on who leads; (b) only the leader pulls and writes a cache key, other tabs count from local storage - stale by the leader's pull interval, and a leader that is an item page (no auto-reload) or hidden would need a timer again | DECIDED 2026-11-30 (user): (a) every script page pulls at its own load, item pages too (memory only unless it is the leader), plus the leader at focus; no 60 s timer |
+| O-i | Single writer by focus (a simplifying constraint) | only the focused tab records items and writes storage, checking `document.hasFocus()` in the same synchronous step as each write; a hidden last-focused leader only sends. This leaves one writer except at a tab switch, where the new tab's copy of storage can miss the old tab's last write for 2-75 ms (C1). A person cannot scroll new items in the new tab that fast, so a single rewritten queue key (design D) becomes practically safe, but it rests on that timing; unfocused visible tabs would record nothing | DECIDED 2026-11-30 (user): keep B (safe without timing assumptions); use the focus check to reduce duplicate sends |
+
+Known problem (2026-11-30): this is the classic setting of crash-prone processes sharing storage with only
+atomic read and write of one key, no compare-and-set, and delayed delivery between them. Read/write registers
+have consensus number 1 (Herlihy's wait-free hierarchy, 1991): no algorithm can guarantee exactly one leader
+there; with message delays and crashes this is the FLP impossibility (1985). The standard answer, which B
+follows, is to make a second leader harmless instead of impossible:
+
+| Part of B | Known pattern |
+| --- | --- |
+| Batch keys sent and deleted after the server confirms | outbox pattern, at-least-once delivery, idempotent receiver |
+| Seen items, first-seen time, later click wins | CRDTs: grow-only set, min register, last-writer-wins register |
+| Write-once keys merged and compacted (batches, cache keys of O-b) | log-structured storage with immutable segments and compaction (LSM tree) |
+| Leader by focus, duplicates tolerated | leader election without fencing; cross-tab precedent: the `broadcast-channel` npm library's leader election documents that two leaders can exist for a moment when no Web Locks are available |
+
+Comparison with Google Docs (general knowledge, not checked against sources): every tab is its own client; a
+central server puts all edits in one order (operational transformation, Jupiter-style); edits are sent within
+milliseconds; a tab with unsent edits shows a leave prompt; offline storage is per origin (one site), so Web
+Locks and BroadcastChannel are available. Differences for us: 4 sites (no shared same-origin primitives),
+items batched for seconds, and re-encounters (D66) made the unsent window long, which is why the per-tab
+prompt became a nuisance here.
+
+Platform facts (Tampermonkey documentation, read 2026-11-24 and 2026-11-29; measured in Chrome as C1-C11):
+- Storage (`GM_setValue` etc.) is per script, shared by every tab on every matched site, and survives closing
+  the browser. `GM_listValues` lists all keys of the script. No compare-and-set exists.
+- `GM_addValueChangeListener(key, cb)` fires in other tabs when that key changes (`remote` = true); the key
+  name must be known in advance (C1: 2-11 ms median, also in hidden tabs).
+- `GM_getTab`/`GM_saveTab`/`GM_getTabs`: a per-tab object, documented only as "persistent as long as this tab
+  is open" (nothing on reload, navigation, discard or session restore), and the list of those objects for
+  all open tabs (C3: updates within about 1 s; all ids new after a browser restart).
+- Message Passing (Tampermonkey 5.6+): `window.postMessage(data, 'tampermonkey:*')` broadcasts to the script
+  in all tabs; best effort, dropped if a tab is not listening.
+- Ruled out: `navigator.locks`, IndexedDB and local SQLite (WASM) are per site, so the 4 sites would get 4
+  separate copies; a shared hidden iframe is split per top-level site by Chrome's storage partitioning.
+
+### 7.42 as built: tabs and queues (written 2026-11-29 from the code, not run; replaced by the current design, removed by task 28)
+
+Terms: **queue** = a tab's outbox, the storage key `outbox_<tabId>` (`last` write time, `base`, `items`).
+**pending** = changes held in the tab's memory, not yet written to its queue. A queue has exactly one owner
+(the tab with that id) and one writer; adoption is the only action by a non-owner (send, then delete).
+
+Lifetime of one tab and its queue, in order:
+
+| Step | What happens | Code |
+| --- | --- | --- |
+| 1. Page loads | The store deletes every empty `outbox_*` key of any tab, then reads cache and all queues into the view (hides cards at once). | `readAllItems(true)` |
+| 2. Tab gets its id | `GM_getTab`: no `seenOutboxId` in the tab object means a random id is made and saved. The queue key is `outbox_<id>`; the tab loads that key as its own queue, so a tab that keeps its id owns its old entries again. | `start()` |
+| 3. Page tells sync it is ready | Sync schedules a send (if the queue has entries) and runs the orphan check once. A pull since the cache cursor runs once per load; sends wait until it ends. | `store.on('ready')`, `pullAtLoad` |
+| 4. An item is added | An encounter (card seen while scrolling) or an eye click goes into pending only (last state per item wins). | `recordEncounter`, `recordMark` |
+| 5. Pending becomes the queue | The page code calls `flush()` after each scan (scroll, 1.5 s interval) and sync calls it before a send. It merges pending into the queue value, writes `outbox_<id>`, reads it back, then tells sync "own change". A failed write keeps pending and retries after 5 s, doubling up to 60 s. | `flush()`, `writeOutbox` |
+| 6. Send is scheduled | 3 s after the last change, at most 15 s after the first unsent one. | `scheduleSendAfterChange` |
+| 7. Send | Waits for the load pull; skips when sync is not set up or paused. Sends the queue in chunks. Each confirmed entry is removed from the queue unless it changed meanwhile; an empty queue key is deleted. Other send triggers: tab becomes hidden, `beforeunload`, "send request" signal from another tab, `online`, Send all, retry (10-20 s; 60 s after HTTP 429). | `sendOwnOutbox`, `removeConfirmed` |
+| 8. Page is left | `beforeunload`: if sync is set up and this tab has pending or queued entries, start one more send (not awaited) and ask Chrome to show the leave prompt, except for the script's own auto-reload. Other tabs' queues are not looked at. | `sendBeforeLeaving`, `hasUnsent` |
+| 9. Tab dies | The tab object and its entry in `GM_getTabs` go; the queue key stays. | - |
+
+How a queue becomes an orphan and what picks it up. A queue is **closed** when its id is not in
+`GM_getTabs`. Every open tab, at its load and then every 60 s (no leader), lists the other queues and adopts
+each closed one whose `last` is older than 30 s (age guard: `GM_getTabs` lags about 1 s, C3): it sends the
+entries with the queue's `base` (so an old mark resend cannot undo a newer click), then deletes the key unless
+the owner wrote it again meanwhile. A failed adoption is not retried at once; the next check tries again.
+
+| Case | Result |
+| --- | --- |
+| Tab closed, other tabs open | Queue stays; adopted 30-90 s later by whichever tab checks first. If the last send already emptied it, nothing to do. |
+| Link click to the next page in the same tab (page unload) | The page and its script are gone; only storage and the tab object remain. Whether the new page has the same tab id is NOT verified: C3 measured reloads only, and only 9 of 23 starts reused the id. Same id: the new page re-owns the queue at step 2 and sends 3 s after load. New id: the old queue is closed and is adopted as in the row above (30 s age guard; the new page's own check at load finds it too once it is older than 30 s). |
+| Last tab, window or browser closed, crash | Nothing runs. The queue stays in storage. After a browser restart all tab ids are new (C3), so every old queue is closed; the first loaded page adopts them at its load check. Pending changes not yet flushed (at most the time since the last scan) are lost. |
+| Send fails, offline, sync paused, sign-in lost | The queue stays and keeps growing; the status line shows the count and error; retry timers as in step 7. |
+| Two tabs adopt the same queue at once | Both send; harmless (an encounter keeps the larger time, a mark resend is guarded by `base`). Both delete; harmless. `adoptingKeys` guards only inside one tab. |
+| Owner writes while its queue is adopted | The adopter's delete is skipped when `last` changed; the new entries stay. The one step that is not repeat-safe (the reason D67 drops adoption). |
+| Leave prompt | Shown only for the tab being left (step 8), only while it has pending or queued entries. Chrome C4: shown on tab close, window close, reload, navigation. C5 (D47): requests started at hide or in `beforeunload` did arrive, `pagehide` ones did not; so the send started in step 8 often completes while the prompt is open, but this is not guaranteed (D49). |
 
 ### Chrome checks (planned 2026-11-26; run before implementation)
 
@@ -955,6 +1053,8 @@ Backup files (existing Back up / Restore / Merge buttons, format version 2 = the
 
 ### Client
 
+Superseded: snapshot-era client; the current client design is "Current design: batch keys and leader".
+
 One stored value, written in one piece:
 `{ "items": { "<key>": { "s": minutes, "m": mark, "u": 1 } }, "cursor": N, "pushedUpTo": minutes, "pulledAt": ms }`.
 `u` marks a mark change not yet confirmed by the server.
@@ -1167,31 +1267,9 @@ token, and network-error cases.
 18. [DONE 2026-11-26, commit `9604e66`] Storage group in the panel (user request): closed by default, read
     only, reads storage only while open, one line per key (cache with cursor; outboxes as this tab, open
     tab or closed tab with items, marks and age), plus unwritten changes; refreshed with the panel.
-19. [TODO] **medium** (paused, D62; step 2 not started, the tests and code stay as committed) The `cache` key has several writers (finding 2026-11-27): every tab writes it after a pull
-    (`applyServerRows`) and after its own confirmed sends (`mergeConfirmed`), as read-modify-write. Two tabs
-    merging at the same moment can drop one tab's merged items from the cache, while that tab has already
-    removed them from its outbox: the items are then in neither until the next pull (they are on the server,
-    with change numbers above the cache cursor, so the next pull repairs it; an offline page load in that
-    window shows them as unseen). Same class of race as the 7.33 registry, limited to a repairable copy.
-    Options to decide: (a) remove outbox entries only after the cache merge is read back; (b) per-tab caches
-    or a per-tab "confirmed" list merged into the view like outboxes; (c) accept (document the window).
-    Verify first with a Chrome stress check C10: two tabs write different keys rapidly for a minute (does any
-    write get lost?) and two tabs merge into one key (how often is an update lost?).
-    Write triggers and overlap (2026-11-27): pull at page load or sign-in; merge after an own send; merge
-    after a closed tab's queue is sent; Restore. Overlap within ~0.2 s is likely on "please send" broadcasts
-    (Send all, sign-in, 7.38 recovery) and at browser start with restored tabs; rare otherwise.
-    Decided 2026-11-27: D60 (one cache writer, queued pull requests); supersedes options (a)-(c). Steps, test
-    first: (1) run C10 and C11 in Chrome (check script 0.3); (2) tag confirmed outbox entries with the server
-    change number (check what `push_seen`/`set_mark` return; extend `schema.sql` if needed), count only
-    untagged ones as unsent, drop tagged ones once the cursor reaches them, remove `mergeConfirmed`;
-    (3) writer = most recently used tab (last-shown time in the tab object), pull requests on own keys, the
-    writer folds them into one pull and checks its rank before writing; (4) hand-over on close and on tab
-    switch; (5) Restore via the writer. Tests: two and more fake tabs, broadcast and browser start, no cache
-    entry lost; writer closes mid-pull; tab switch mid-pull (old writer drops its result); a tab opened in
-    the background never becomes writer.
-20. [TODO] **low** (paused, D62) Periodic pull (D43 planned 60 s, not built): today other browsers' changes arrive only
-    on page load or sign-in.     With D60: the writer is normally the visible tab and pulls every 60 s while visible;
-        when it becomes visible again after more than 60 s it pulls at once. Build with task 19.
+19. [DROPPED 2026-11-30, D67, D68] One cache writer (D60): the leader is the only cache writer. C10 and C11 were
+    run (Chrome checks); the rest of the D60 design is not built.
+20. [DROPPED 2026-11-30, D67] Periodic pull: the leader pulls in every round and when a tab becomes leader.
 21. [DONE 2026-11-27, commit `0b98bfc`] Highlighter 7.40 (D61): status line split into own and other
     queues, random 10-20 s retry (429: 60 s), send on the `online` event and at the end of a pause. Test
     first: 9 new or changed tests failed before, 216 tests / 213 pass / 0 fail / 3 todo after; mutation
@@ -1243,6 +1321,81 @@ token, and network-error cases.
     `pushedUpTo`, purge and a Sync-now loop). Write a short "Daily use" section with a worked day on two PCs
     (encounter, hide click, send after 3 s, send on hide, pull at load, status line, closed tab, offline,
     `Send all`), and mark the "Client" section superseded. Check: every step names the code that does it.
+27. [TODO] **high** Suspend re-encounters (user decision 2026-11-29, D66): stop recording and sending the
+    seen time again for items already known at page load (`recordEncounter` for `seenAtPageLoad` cards in
+    `processStateEngine` and `processBuyeeItemRecommendations`). Finding: "Hidden on this page: 97" equals
+    "Sync: 97 not sent"; every page load (and every background auto-reload) queues and sends every hidden
+    card again, so sent ids grow with pages x hidden items, not with new items; nothing reads the seen time
+    for a decision since D57 (grep of `.s`). Test first; local commit. The status-line split into new ids
+    and re-encounters (user idea) is then not needed. Check: a page load with only known cards leaves the
+    queue empty; new cards and eye clicks still queue and send. Later option (user 2026-11-30): count a
+    re-encounter at most once a day per item, kept on the client (task 29).
+28. [TODO] **high** Build "Current design: batch keys and leader" (D66-D68; chosen and locked 2026-11-30 after
+    comparing options A-E). First decide the open questions O-a to O-g of that section. Then, test first, one
+    local commit per step, no push: (1) server: `set_mark` with click time, later click wins, `base` removed;
+    repeat and late-arrival tests for `push_seen` and `set_mark` (I8); (2) batch keys written per scan, Restore
+    as a batch key, fold on failure (task 34); (3) leader rule with `focusedAt` and the round (send, pull, write
+    cache, delete); (4) status line states and Send all; (5) remove the 7.42 queue code and tests (list in the
+    section); (6) scroll restoration preference (task 33); (7) one test per invariant I1-I9, each with a
+    mutation check. Check: full suite green; scenario tests: two tabs, tab switch during a slow round, offline
+    hour, browser restart with leftovers, Send all.
+31. [TODO] **medium** Storage-write failure (user, 2026-11-29 and 11-30; open question O-d): with D67 every
+    write is a small new batch key, or the cache by the leader. Proposal: no read-back (it likely compares only
+    Tampermonkey's in-page copy; not verified), no backoff, no put-back; catch the exception, keep the scan's
+    items in memory for the next scan, show a red line "Storage write failed - back up and free space".
+    Drawback: items kept in memory are lost if the tab closes first (as in 7.42). A failure has never been
+    seen; possible causes (not verified): full extension storage, Tampermonkey updated while the page is open.
+    Check: a test with a throwing `GM_setValue` shows the line and writes the items at the next scan.
+32. [TODO] **low** Cards react to items seen in another tab (user, 2026-11-29): today an item seen in another
+    tab is known within one scan (storage change listener, C1: 2-11 ms) and no longer counted for the title
+    alarm, but its card is left unchanged until reload (line `if (store.has(key)) return;` in
+    `processStateEngine`, D13). Proposal: only when a tab gets focus (never in the background), re-read the
+    known items and hide cards whose items became known since the page loaded. Elaborate before building:
+    which cards (hidden or painted), the count line, the alarm. Check: two-tab test. Live updates without focus
+    are not free (2026-11-30): batch keys and write-once cache keys get new names, so a change listener cannot be
+    registered for them in advance; the clean way is one fixed-name signal key rewritten by every batch writer
+    (a lost update only drops one signal) plus re-read and repaint; see O-g in "Current design".
+33. [TODO] **high** Verify suspected harm (2026-11-29, from reading the code, not run): a background search tab
+    that auto-reloads (`location.reload()`, every 5-10 min) gets its scroll position restored by Chrome; the scan
+    then marks cards above the screen (`position.bottom < 0`) and, at the page bottom, all visible cards
+    (`visibleAtBottomSweep`) as seen, without the user having seen them. New listings appear at the top of a
+    search, so they could be marked seen in the background and never alarm. Check: Chrome check with a hidden
+    tab scrolled to the bottom, reload, count newly recorded items; D67 invariant I1 removes it either way.
+    User decision 2026-11-30: nothing the user did not see may be marked seen; start every page at the top
+    (proposal: `history.scrollRestoration = 'manual'` at script start, which also covers F5 and a visible
+    tab's auto-reload; I1 alone does not cover a visible tab).
+34. [TODO] **medium** Fold on failure (D67, D68): after a failed round the leader writes the merged entries of
+    the batch keys it read as one new batch key, then deletes those keys (write first; a brief duplicate is
+    harmless by I8). No key-count threshold. Check: 200 batch keys and an offline server end with 1 key holding
+    every entry; the next round after the server is back sends all of them.
+35. [TODO] **low** Server delete operation (user, 2026-11-30): a separate RPC that deletes the user's items
+    (all, or a list), for a Restore that replaces instead of merges and for a later forget feature; D57 (no
+    automatic deletion) stays. Check: SQL tests (own rows only, D65).
+36. [TODO] **future** More per item (user, 2026-11-30): rethink marks and other attributes of a seen item; the
+    server may need a description, link and thumbnail per item.
+37. [TODO] **high** Chrome check C12 before building UI-dependent parts (user, 2026-11-30: confirm it is viable
+    by clicking through, rather than hunt bugs later). A small check script (precedent: `tools/chrome-checks/`)
+    shows in each tab: `document.hasFocus()`, visibility, `focusedAt`, and which tab it thinks leads. User steps:
+    switch between script tabs; switch to another site and to another app; tile two windows and scroll the
+    unfocused one; close the leader tab; close a window; restart the browser; reload and F5 a scrolled search
+    page with `history.scrollRestoration = 'manual'` on Buyee and eBay. Check: at most one tab claims to lead,
+    except for a moment at a switch; the page starts at the top after every reload.
+38. [TODO] **future** Server push (user, 2026-11-30): other browsers' new items arrive today only through pulls
+    (O-h); Supabase Realtime (websocket) could push them. Heavier; consider after task 29 measurements.
+39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
+    many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
+    tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
+    periods; storage modelled with delivery delay (C1) and `GM_getTabs` lag (C3). Precedent: the 2026-11-26
+    simulation (section "Simulation") and the `fakeBrowser()` harness (D55a). Counts per run: moments with two
+    leaders, duplicate sends, batch and cache keys alive (max), folds, rounds, requests; checks: no item lost
+    (every recorded item on the server and in the view after a quiet phase), I1-I9 hold at every step. First
+    against a small model of B (riskiest part first), then the same scenarios against the real code in task
+    28. Check: zero lost items over many seeds; mutation checks (one rewritten cache key, delete before
+    confirm, no click time) each produce lost items or broken invariants.
+29. [TODO] **low** Client counters and a way to analyze them (user, 2026-11-29): new ids met, re-encounters,
+    entries sent and confirmed, per page and per day. Idea: an item's age measured as the number of new items
+    met since it was last met, instead of days. Needed before any "forget old items" feature.
+30. [DROPPED 2026-11-30, D67] Chrome check of simultaneous adoption timers: there is no adoption any more.
 24. [DONE 2026-11-28, commits `f4bf193`, `2f9a7fa`, `a462aa6`, `0741ee0`, `e2837d4`] Database id (D59, D64),
     highlighter 7.41 and 7.42:
     24.1 SQL: one-row `sync_meta` (`id` uuid, `created_at`, `schema_version` 1), not reachable directly,
@@ -1435,6 +1588,42 @@ Dated history; later entries may supersede earlier ones. The Decisions table is 
   (database id, cache items moved to the queue on a database change) if a database switch happens again.
   Correction: each browser restores its own backup, not one shared file. Superseded the same day by D63:
   no per-browser Restore of a full backup; local data is reset and the server is the one source of truth.
+- 2026-11-29: User saw the leave prompt after scrolling to the bottom of a search page (97 entries queued)
+  and clicking "next page" within the 3 s send delay. Cause: the prompt depends only on the tab being left
+  and fires while it has queued entries (D46). Correction of an earlier chat statement: the send started
+  in `beforeunload` is not known to fail (C5, D47: such requests arrived). The user wants a simpler model
+  than a flag for link clicks; written up in "Tab and queue lifetimes" with questions Q1-Q4; no code change,
+  option A (link-click flag) not built.
+- 2026-11-30: User test of the deployed 7.35 (main Chrome, still set up for the local stand-in): "Sync: 3303
+  not sent - Network error" and a leave prompt on every page and about 10 times when closing the browser.
+  Cause: the stand-in (PID 6664) no longer runs and nothing listens on 127.0.0.1:54321 (checked), so every
+  send fails and every tab's queue stays non-empty (each tab prompts); re-encounters (95 hidden cards per
+  page load, every auto-reload) fill the queues. Workaround without code: Sign out in the Sync group (no
+  session = not set up = no send and no prompt in 7.35, line 1117; queues stay). The backup file keeps the
+  seen time `s` (the largest over cache and queues, `allItems`). User: Backup and Restore are rare emergency
+  operations and may be restricted (no queues, no unsent handling).
+- 2026-11-30: User locked the redesign: D67 rewritten, D68 added, section "Current design: batch keys and
+  leader" replaces "Multi-tab rules"; "Tab and queue lifetimes" trimmed to "7.42 as built" (its questions
+  Q1-Q4 are answered by D67, D68). Removed superseded decisions D2, D3, D5, D7-D12, D14, D15, D43, D46-D48,
+  D50, D52-D54, D60, D61; rewrote D49, D55, D56; Glossary moved to batch keys, leader, round, fold; tasks 19,
+  20, 30 dropped; 28, 31, 34 rewritten; 35, 36 added. Findings: a slow or offline server makes a second leader
+  possible for seconds, so order-independent server writes (click time for marks) keep the data consistent,
+  not avoiding duplicate sends; without a click time a late `set_mark` from an old leader can undo a newer
+  click; a "last surviving tab" prompt cannot work when the browser closes; rewriting the 1.6 MB cache in
+  every round costs about 60-70 ms (C9).
+- 2026-11-30: Corrections (user): "no leave prompt" was locked too strongly - the user accepted no prompt per
+  tab but asked for a safety net of at most one prompt per browser (O-f open, leader-only-while-red
+  recommended); "no live updates" was conditional (O-g open, explainer added). Decided: O-d (drop read-back), O-e
+  (first-seen time, server keeps the earlier). Added: known-problem mapping (consensus number 1, FLP, outbox,
+  CRDT, LSM), O-h (pull while idle), O-i (single writer by focus), tasks 37 (Chrome check C12) and 38 (server
+  push).
+- 2026-11-30: Decided O-b (write-once cache keys) and O-f (only the leader prompts, only while red). Added
+  task 39: simulation of B with many tabs over the stand-in, counting two-leader moments and duplicates.
+- 2026-11-30: Decided O-a (fixed 3 s tick, a round only when batch keys exist), O-c (one batch key per scan),
+  O-g (poll on focus now, push later), O-h (every script page pulls at its load, memory only unless leader;
+  item pages too), O-i (keep B). Accepted limitation: items seen on one PC shortly before its browser closes,
+  or while offline, look new on another PC until sent. Correction: item pages do record seen items (Buyee
+  recommendation cards, the ZenMarket item itself). All open questions of "Current design" are decided.
 - 2026-11-29: Contract test (task 26) run by the user on the real Supabase project (Free plan, test user,
   `node --use-system-ca tools\real-project-check\contract.mjs`): "All 10 checks passed." No statement
   timeout. The test user is to be deleted in the dashboard (the user confirms). Handoff next step 1 done.
