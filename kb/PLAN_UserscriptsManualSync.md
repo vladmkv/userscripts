@@ -1487,6 +1487,16 @@ token, and network-error cases.
         `min_client_version` bump, a compatibility table (old client x new server, new client x old server, mixed
         tabs), and a test with the request shapes of the last released client; deploy order: server first when
         additive, then push the client.
+    Decided 2026-12-01 (user): build as 7.46 and push when green: (1) rules section plus a request-shape test of
+    the 7.45 client against the current `schema.sql`; (2) mixed-tab warning and no deletion of `outbox_*` while an
+    older tab is open (tab object gets `scriptVersion`; a tab object without it is older than 7.46); (3) update
+    reminder, no server gate: at most every 6 h the client reads the start of the file at its own update URL
+    (`GM_info` update URL, the same place Tampermonkey checks), shows "Update available" (sync continues); an
+    optional header `// @sync-min-version x.y` in the published file pauses older clients (only when the user
+    decides). If the update URL cannot be read (offline, private repository, moved hosting), the check stays
+    silent. If the source goes private, Tampermonkey's own auto-update also needs a public update URL: publish
+    only the built `.user.js` somewhere public (a releases repository, GitHub Pages, a public Supabase Storage
+    object) and point `@updateURL`/`@downloadURL` and `@connect` there; the reminder follows automatically.
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
