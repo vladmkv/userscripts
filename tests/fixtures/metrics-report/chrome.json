@@ -1,0 +1,34 @@
+{
+    "format": "cross-market-highlighter-metrics",
+    "version": 1,
+    "scriptVersion": "7.45",
+    "exportedAt": "2026-12-01T10:00:00.000Z",
+    "browser": "Chrome 131 Windows",
+    "timezoneOffsetMinutes": -120,
+    "fields": {
+        "echoRows": "rows of a round's pull whose keys the round sent (own items coming back), rows"
+    },
+    "days": {
+        "2026-11-30": {
+            "total": { "pushSeenCount": 999 },
+            "tabs": {
+                "t1": {
+                    "pushSeenCount": 2, "pushSeenBytesUp": 300, "pushSeenBytesDown": 20, "pushSeenMs": 200, "pushSeenMaxMs": 150,
+                    "pullRoundCount": 2, "pullRoundBytesUp": 40, "pullRoundBytesDown": 2028, "pullRoundMs": 3000, "pullRoundMaxMs": 2600,
+                    "pullRoundSlow": 1, "pullRoundRows": 10, "sentEntries": 8, "echoRows": 6, "unchangedEntries": 2,
+                    "receivedRows": 4, "newItems": 8, "unsentAgeSumMs": 9000, "unsentAgeMaxMs": 5000, "unsentAgeCount": 3
+                },
+                "t2": {
+                    "pullLoadCount": 2, "pullLoadBytesUp": 40, "pullLoadBytesDown": 100, "pullLoadMs": 100, "pullLoadMaxMs": 60,
+                    "pullLoadEmpty": 2
+                }
+            }
+        },
+        "2026-12-01": {
+            "total": {},
+            "tabs": {
+                "t1": { "pullRoundCount": 1, "pullRoundBytesUp": 20, "pullRoundBytesDown": 80, "pullRoundMs": 40, "pullRoundMaxMs": 40, "pullRoundEmpty": 1 }
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+{
+    "format": "cross-market-highlighter-metrics",
+    "version": 1,
+    "scriptVersion": "7.45",
+    "exportedAt": "2026-12-01T11:00:00.000Z",
+    "browser": "Firefox 133 Windows",
+    "timezoneOffsetMinutes": -120,
+    "fields": {},
+    "days": {
+        "2026-12-01": {
+            "total": {},
+            "tabs": {
+                "f1": {
+                    "pushSeenCount": 1, "pushSeenBytesUp": 100, "pushSeenBytesDown": 4, "pushSeenMs": 3000, "pushSeenMaxMs": 3000,
+                    "pushSeenSlow": 1, "pushSeenFailed": 1, "failedRounds": 1, "retriesScheduled": 1, "newItems": 2
+                }
+            }
+        }
+    }
+}
