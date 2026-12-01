@@ -1555,6 +1555,13 @@ token, and network-error cases.
     in write lists). Mutations 6 of 6 caught: delete `outbox_*` with an old tab open (2 tests fail), a tab without
     `scriptVersion` as the same version (3), update line for an equal version (2), no 6 h limit (4), a check
     failure sets the sync error (4), no min-version pause (1). Not pushed: the user pushes 7.46 (no server change).
+43. [TODO] **low** (later, user 2026-12-01) Server-based version source for when the script leaves public
+    GitHub: every client sends its version with `pull` (new optional parameter), the server keeps the highest
+    version seen per user (new column, additive) and returns it; the client shows the higher of this and the
+    GitHub check. Must ship before GitHub goes away (a client with only the GitHub check goes silent). Needs one
+    migration SQL run by the user; old clients ignore the new field. Install path without GitHub: paste by hand,
+    or a public file URL elsewhere (Tampermonkey cannot log in), then point `@updateURL`/`@downloadURL`/`@connect`
+    there.
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
