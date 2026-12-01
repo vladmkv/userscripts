@@ -43,7 +43,8 @@ export const MUTATIONS = {
     'delete-before-confirm': ['await pushEntries(target, entries);', 'store.deleteKeys(keys); await pushEntries(target, entries);'],
     'max-seen-merge': ['s: Math.min(current.s, entry.s)', 's: Math.max(current.s, entry.s)'],
     'tick-without-leader': ['if (!isLeader || roundInFlight) return;', 'if (roundInFlight) return;'],
-    're-record-known': ['if (store.has(key)) return;', '']
+    're-record-known': ['if (store.has(key)) return;', ''],
+    'queued-round-anywhere': ['if (isLeader) runRound(nextReason, options);', 'if (true) runRound(nextReason, options);']
 };
 
 export const STAT_KEYS = ['itemsRecorded', 'sharedItems', 'clicks', 'sharedClicks', 'sendAll', 'rounds', 'failedRounds',

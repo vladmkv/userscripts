@@ -43,13 +43,14 @@ const MUTATION_CHECKS = {
     'delete-before-confirm': /I4: /,
     'max-seen-merge': /server seen time of|cache differs from the server/,
     'tick-without-leader': /I3: .* without leading/,
-    're-record-known': /I9: /
+    're-record-known': /I9: /,
+    'queued-round-anywhere': /I3: .* without leading|I7: /
 };
 for (const [mutation, check] of Object.entries(MUTATION_CHECKS)) {
     test(`real client: a broken variant is detected: ${mutation}`, async () => {
         let caught = null;
         for (let seed = 1; seed <= 8 && !caught; seed++) {
-            const run = await runRealClientSim({ seed, minutes: 4, mutation });
+            const run = await runRealClientSim({ seed, minutes: MINUTES, mutation });
             caught = run.violations.find(text => check.test(text));
         }
         assert.ok(caught, `${mutation} passed every seed`);
