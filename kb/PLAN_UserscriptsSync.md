@@ -35,11 +35,16 @@ commit per step; no push, cloud change or real-project run without the user's ap
     restored tabs (the case where the script may run too late); D two tabs, roles swap with focus; E two
     windows, scroll the unfocused one: it records, the leader sends within about 3 s; F another app: the last
     focused tab stays leader.
-39. [TODO] **medium** Rest of the simulation task: run the model's hard cases against the real client in the
+39. [DONE] **medium** Rest of the simulation task: run the model's hard cases against the real client in the
     test harness (`fakeBrowser()`, fake Supabase): focus switches, two leaders during a slow round, lost
     answers, offline periods, browser restart with leftover batch keys; add the missing I7 test (warning line
     for a round outside the leader). Model part done (see Done). Check: zero lost items and invariants I1-I9
     hold over many seeds; each mutation of the model list fails a test.
+    Outcome 2026-12-01: `tests/real-client-sim.mjs` (real script, 2 browsers, many tabs, fake Supabase, virtual
+    clock; limitations in its header); npm test 5 seeds x 7 min, about 20 s; CLI 0 violations in 30 seeds x 15 min
+    and 4 x 75 min (15 min runs: 4,602 rounds, 2,785 failed, 408 two-leader, 107 crashes, 277 lost answers).
+    5 source mutations caught (delete before confirm, max seen merge, tick without leader, re-record known, queued
+    round anywhere). Bug fixed in 7.47 (`e2768ab`): a queued round ran after its tab lost leadership.
 45. [TODO] **medium** Review the metrics after about a week of real use (task 41 data): Download from every
     browser, `node tools/metrics-report/report.mjs <files>`. Look at requests per hour against the Free-plan
     egress, echo rows and unchanged entries (redundant transfer), unsent age max, failed rounds, cache-fold
@@ -98,6 +103,7 @@ commit per step; no push, cloud change or real-project run without the user's ap
 | 33 | 12-01 | `75be842` | Pages start at the top (toggle, default on); first-load check moved to task 37. |
 | 34 | 12-01 | `8c78c92` | Fold on a failed round. |
 | 39 (model) | 12-01 | `93af228`, `62deb41`, `038914d` | Model simulation: 0 violations in 40 runs, 4 broken variants caught; focus check dropped. |
+| 39 (real client) | 12-01 | 7.47 (`e2768ab`, `5ef5b12`, `c2249c0`) | Real-client simulation in npm test, 5 source mutations caught, I7 test; queued round now re-checks the leader. |
 | 40 | 12-01 | 7.44 (`1e719fb`) | No backup reminder while the server holds a copy. |
 | 41 | 12-01 | 7.45 (`1591d73`, `99f7203`, `032519d`) | Received and Checked lines, usage metrics, report tool. |
 | 42 | 12-01 | 7.46 (`08efe91`, `5e4becb`, `c255ef8`) | Compatibility rules, client contract test, mixed-version warning, update reminder, `@sync-min-version`. |
@@ -112,12 +118,13 @@ many tabs), through one Supabase project (Free plan); local first; nothing delet
 
 Where things stand:
 - 7.46 is published (GitHub `main`, Tampermonkey updates the browsers). Local `main` is ahead by plan and
-  documentation commits only; push them with the user's approval.
+  documentation commits and by 7.47 (`e2768ab`, queued round re-checks the leader, task 39); a push publishes
+  7.47 to every browser, so push only with the user's approval.
 - Real project: rebuilt 2026-12-01 with `supabase/drop-all.sql` plus `supabase/schema.sql`, database id
   `ce1995b0...`; real-project check 12/12; populated from the 2026-11-30 backup: 43,253 items in 9 requests;
   1 hide mark in the file was not sent (the user re-clicks it).
 - Browsers: being moved to the real project (task 22); at least one has pulled everything.
-- Tests: `npm test` 271 tests, all pass, about 20 s; they never call Supabase.
+- Tests: `npm test` 281 tests, all pass, about 20-25 s; they never call Supabase.
 - Not done: keep-alive (task 44), dashboard housekeeping (task 46), Chrome check C12 (task 37), metrics
   review (task 45).
 
