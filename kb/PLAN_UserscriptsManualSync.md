@@ -484,7 +484,8 @@ Storage keys:
 | --- | --- | --- | --- |
 | `batch_<ms>_<random>` | `{ items: { "<item key>": { s } } }`; a click adds `m`, `mt` | the visible tab whose scan found new items or where the eye was clicked; Restore; the leader's fold | the leader, after the round that confirmed it wrote the cache |
 | `cache` | `{ cursor, database, items: { "<item key>": { s, m } } }`, about 1.6 MB at 43,000 items | the leader | Reset local data |
-| tab object | `{ focusedAt }` | each tab, its own | Tampermonkey, when the tab closes |
+| tab object | `{ seenTabId, focusedAt, scriptVersion }` (`scriptVersion` from 7.46, task 42) | each tab, its own | Tampermonkey, when the tab closes |
+| `update_check_at`, `update_check` | time of the last update check (ms); `{ at, latest, minVersion }` from the published file (7.46, task 42) | the tab that checks, at most every 6 h | - |
 | settings, session, `sync_last_ok_at`, `sync_last_error`, `sync_retry_at`, `sync_paused` | as in 7.42 | the tab where the user acts; the leader | - |
 
 Path of one new item:
@@ -653,6 +654,46 @@ Platform facts (Tampermonkey documentation, read 2026-11-24 and 2026-11-29; meas
   in all tabs; best effort, dropped if a tab is not listening.
 - Ruled out: `navigator.locks`, IndexedDB and local SQLite (WASM) are per site, so the 4 sites would get 4
   separate copies; a shared hidden iframe is split per top-level site by Chrome's storage partitioning.
+
+### Compatibility rules (task 42, user 2026-12-01)
+
+Several workstations run the script; they share only the server API. Tabs of one browser share the local
+storage, and a tab keeps the script version it loaded until it is reloaded. No change may break a running
+client without the user's approval.
+
+Change types:
+
+| Type | Examples | What it needs |
+| --- | --- | --- |
+| Additive | a new RPC function; a new parameter with a default; a new field in a result; a new storage key that older versions ignore | nothing beyond its own tests; release order below |
+| Compatible behaviour change | same call shapes and result types, a rule older clients can live with: `push_seen` keeps the earlier instead of the larger seen time (D68) | a Devlog entry; `tests/client-contract.test.mjs` stays green |
+| Breaking | a removed or renamed function or parameter; a new parameter without a default (2026-12-01: `set_mark` got `click_time` without a default, so 7.42 clients get HTTP 404 for every mark); a changed result type or field meaning; a changed local storage format that older versions cannot read; a client that stops reading an older storage key | everything in the next list |
+
+A breaking change needs:
+1. The user's approval, recorded as a D-entry with the reason.
+2. A compatibility table with three rows: old client x new server, new client x old server, mixed tabs in one
+   browser (old and new tabs sharing storage), each with what happens to data and what the user sees.
+3. A way to stop or warn old clients: the update reminder ("Update available"), or `// @sync-min-version x.y`
+   in the published file, which pauses sync in older clients.
+4. `tests/client-contract.test.mjs` changed only with that D-entry: a client whose calls stop working is
+   removed from it there, with the D-entry named in the commit.
+
+Local storage: a new version keeps reading every older key format (pre-sync registry, 7.42 `cache` and
+`outbox_*`, batch keys, cache parts); a format is dropped only with the user's approval. A new version does
+not delete or rewrite keys an older open tab may still write: legacy `outbox_*` keys wait while an open tab
+has no `scriptVersion` in its tab object (task 42).
+
+Release order:
+1. Additive server SQL first: run the new `supabase/schema.sql` part in the Supabase SQL editor; the clients
+   in `tests/client-contract.test.mjs` must pass against it.
+2. Then push the client with a higher `@version`; Tampermonkey updates every workstation and the update
+   reminder shows the new version in older tabs.
+3. Raise `@sync-min-version` only later, with the user's approval, when old clients must stop syncing.
+4. Every released client version from 7.43 on adds its RPC call shapes to `tests/client-contract.test.mjs`.
+
+Checks in the client (highlighter 7.46): mixed tabs show "Reload all tabs: different script versions open";
+the update reminder reads the header of the published file at most every 6 h ("Update available: ...") and
+pauses sync when `@sync-min-version` is above the running version.
 
 ### 7.42 as built: tabs and queues (written 2026-11-29 from the code, not run; replaced by the current design, removed by task 28)
 
