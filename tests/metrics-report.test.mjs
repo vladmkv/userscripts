@@ -20,6 +20,7 @@ test('metrics report: downloads merge by browser and day; the total is summed fr
     assert.equal(day.total.pushSeenCount, 2, 'the stored total is not trusted');
     assert.equal(day.total.pullLoadCount, 2);
     assert.equal(day.total.pullRoundMaxMs, 2600);
+    assert.equal(day.total.unsentAgeMaxMs, 5000, 'the larger of two tabs, not their sum');
     assert.equal(day.total.setMarkCount, 0, 'missing counters are 0');
     assert.equal(day.derived.echoShare, 0.6);
     assert.equal(day.derived.unchangedShare, 0.25);
@@ -51,7 +52,7 @@ test('metrics report: a table per day and browser with derived ratios', () => {
     const lines = first.split('\n').map(line => line.trim());
     assert.ok(lines.includes('echo 60% of 10 pulled rows; unchanged 25% of 8 sent entries; empty pulls 50% of 4'), first);
     assert.ok(lines.includes('0.26 KB down per new item (8 new); requests avg 550 ms, max 2600 ms, slow 17% (1 of 6)'), first);
-    assert.ok(lines.includes('unsent age avg 3.0 s, max 5.0 s (3 keys); 0 failed rounds, 0 retries'), first);
+    assert.ok(lines.includes('unsent age avg 3.0 s, max 5.0 s (4 keys); 0 failed rounds, 0 retries'), first);
     const lastLines = last.split('\n').map(line => line.trim());
     assert.ok(lastLines.includes('echo n/a of 0 pulled rows; unchanged n/a of 0 sent entries; empty pulls n/a of 0'), last);
     assert.ok(lastLines.includes('unsent age n/a (0 keys); 1 failed round, 1 retry'), last);

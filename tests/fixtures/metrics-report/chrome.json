@@ -20,7 +20,7 @@
                 },
                 "t2": {
                     "pullLoadCount": 2, "pullLoadBytesUp": 40, "pullLoadBytesDown": 100, "pullLoadMs": 100, "pullLoadMaxMs": 60,
-                    "pullLoadEmpty": 2
+                    "pullLoadEmpty": 2, "unsentAgeSumMs": 3000, "unsentAgeMaxMs": 3000, "unsentAgeCount": 1
                 }
             }
         },

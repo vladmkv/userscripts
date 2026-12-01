@@ -1662,7 +1662,9 @@ test('metrics: every request is counted by kind with characters up and down, tim
     storage.sync_session = { ...storage.sync_session, expires_at: 1 };
     tab.link.href = neokyoItem('mNext');
     tab.tick();
+    network.slow.pull = 300;
     await sendNow(tab, server);
+    network.slow.pull = 0;
     server.offline = true;
     tab.link.href = neokyoItem('mThird');
     tab.tick();
@@ -1684,7 +1686,7 @@ test('metrics: every request is counted by kind with characters up and down, tim
     assert.deepEqual([mine.pushSeenCount, mine.setMarkCount, mine.pullRoundCount, mine.refreshCount], [3, 1, 3, 1]);
     assert.equal(mine.pushSeenFailed, 1, 'the offline send');
     assert.equal(mine.pullRoundFailed, undefined);
-    assert.deepEqual([mine.pullRoundMs, mine.pullRoundMaxMs, mine.pullRoundSlow], [2500, 2500, 1], 'one pull took 2.5 s');
+    assert.deepEqual([mine.pullRoundMs, mine.pullRoundMaxMs, mine.pullRoundSlow], [2800, 2500, 1], 'pulls of 2.5 s and 0.3 s');
     assert.equal(mine.pushSeenSlow, undefined);
     assert.equal(mine.pullLoadCount, undefined, 'the leader pulls in rounds only');
     const theirs = ownMetrics(other, clock.ms);
