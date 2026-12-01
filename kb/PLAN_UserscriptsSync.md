@@ -8,7 +8,7 @@ commit per step; no push, cloud change or real-project run without the user's ap
 
 ## Open tasks
 
-22. [TODO] **high** Finish moving every browser to the real project (absorbs task 10, verification on both
+22. [DONE] **high** Finish moving every browser to the real project (absorbs task 10, verification on both
     browsers). Done: backups taken; project created, sign-ups set off (2026-11-28, to reconfirm in task 46);
     real-project check 12/12 (2026-11-28, again 2026-12-01 after the rebuild); contract test 10/10
     (2026-11-29); rebuild with `drop-all.sql` + `schema.sql` and population with 43,253 items (2026-12-01); at
@@ -17,6 +17,7 @@ commit per step; no push, cloud change or real-project run without the user's ap
     database-mismatch line shows. Check: `Stored items` about equal on both browsers and the server; the
     status line turns green after a new item; a hide click on one browser hides the card on the other after
     a reload; Storage group shows cache parts and no batch keys left after a minute.
+    Outcome 2026-12-01: user confirmed every browser moved (main Chrome and the second browser).
 44. [TODO] **high** Keep-alive job (D22; NOTE 10.8): a daily scheduled call of `keep_alive` with the
     publishable key, outside the repo. Check: `heartbeat.at` in the Table Editor changes on two following
     days.
@@ -35,6 +36,14 @@ commit per step; no push, cloud change or real-project run without the user's ap
     restored tabs (the case where the script may run too late); D two tabs, roles swap with focus; E two
     windows, scroll the unfocused one: it records, the leader sends within about 3 s; F another app: the last
     focused tab stays leader.
+    Results 2026-12-01 (Buyee, 29 tabs, verbose log 11:50-16:18: 555 loads, 379 rounds, 0 errors): A pass;
+    B pass (7 of 555 loads wrote batch keys within 5 s, 34 items, fits new items on the page); C pass (pages at
+    top; the "reload all tabs" message showed for a few seconds: task 47); D roles swap with about 1 s overlap
+    (tab list lag C3; 4 rounds outside the leader at 16:13:24-25 were the queued-round bug fixed in 7.47);
+    E pass; F pass (user suggests a `tab lost focus` log line). Left, other sites (user tested Buyee only, a few
+    eBay scrolls): G1 a ZenMarket or Neokyo search showing items seen on Buyee shows them as seen; G2 new items
+    scrolled there arrive in a Buyee tab's Received line; G3 an eBay hide click hides the card in the other
+    browser.
 39. [DONE] **medium** Rest of the simulation task: run the model's hard cases against the real client in the
     test harness (`fakeBrowser()`, fake Supabase): focus switches, two leaders during a slow round, lost
     answers, offline periods, browser restart with leftover batch keys; add the missing I7 test (warning line
@@ -50,9 +59,29 @@ commit per step; no push, cloud change or real-project run without the user's ap
     egress, echo rows and unchanged entries (redundant transfer), unsent age max, failed rounds, cache-fold
     time. Check: a dated findings table in NOTE section 12 and a decision on the 3 s tick and the pull
     cadence (keep or change).
-46. [TODO] **medium** Dashboard housekeeping: delete the contract-test user (Authentication, Users; its rows
-    went with `drop-all.sql`, the user stayed) and confirm "Allow new users to sign up" is off. Check: the
-    Users list shows only the real user(s); the setting reads off.
+46. [TODO] **medium** Dashboard housekeeping: confirm "Allow new users to sign up" is off. Keep the
+    contract-test user (the contract test signs in with it, `SYNC_TEST_EMAIL`/`SYNC_TEST_PASSWORD`; it never
+    creates one), but give it a new password, since the old one was in a chat attachment on 2026-11-29.
+    Check: the setting reads off; the contract test passes with the new password and the old one is refused.
+47. [TODO] **medium** False "reload all tabs" warning: `noteTabVersions` counts a tab whose record is still
+    empty (script not started yet, e.g. tabs restored after a browser restart or a new tab loading) as an
+    older version; the log shows 92 lines `an older tab without version`. Inferred cause, to confirm in a
+    test: Tampermonkey lists such tabs with an empty object. Fix: count a tab as older only if it has a
+    `seenTabId` but no `scriptVersion` (pre-7.46 tabs saved `seenTabId`). Also add the `tab lost focus`
+    log line (check F). Check: a test with an empty tab record shows no warning; a pre-7.46 record still
+    does.
+48. [TODO] **medium** Collision detector instead of qualified keys (proposal 2026-12-01, not decided):
+    keep keys `/<id>`; record the marketplace of each observation from the listing URL; optional server
+    column `market` (null for old rows and old clients; additive, NOTE section 9). A different market for
+    the same key is a collision: log line, metric, panel notice; the server keeps the first market and
+    counts conflicts. A null market is filled the first time the item is seen again, so rows still null
+    after some months were never seen again (the "obsolete old keys" signal). Data 2026-12-01 backup
+    (43,259 IDs, inferred markets by shape): letter + 10 digits 22,972 (Yahoo auctions, 1.00e9-1.25e9),
+    `m` + 11 digits 14,407 (Mercari), 22 characters 1,314 (Mercari Shops?), `z` + 9 digits 1,641 (PayPay
+    Flea Market? no other letter has many 9-digit IDs), 10 digits only 996 (same range as Yahoo), eBay 1,463,
+    `shop:item` 23 and `shop_item` 24 (ZenMarket shops); 0 IDs differ only by case. Only overlap by shape:
+    `z` + 9 digits (Flea Market) against old 9-digit Yahoo auctions with letter z. Check: tests for
+    detection, backfill and old clients; contract test with and without `market`.
 35. [TODO] **low** Server delete operation: a separate RPC that deletes the caller's items (all or a list),
     for a Restore that replaces and for a later forget feature; D57 stays (nothing automatic). Needs a
     compatibility table (NOTE section 9). Check: SQL tests (own rows only, D65; unsigned callers refused).
@@ -69,6 +98,7 @@ commit per step; no push, cloud change or real-project run without the user's ap
     write qualified keys, look up qualified then empty-market keys, carry marks over as new batch keys.
     Mixed versions treat a qualified-only item as new (a duplicate, harmless); update every browser
     together. Check: tests first, then a compatibility table (NOTE section 9).
+    2026-12-01: user prefers not to qualify keys until a collision is shown to happen; task 48 detects it.
 36. [TODO] **future** More per item: rethink marks and other attributes; the server may need a
     description, link and thumbnail per item. Check: a design proposal with options for the user.
 38. [TODO] **future** Server push (Supabase Realtime, websocket) instead of pulls at load, focus and rounds;
