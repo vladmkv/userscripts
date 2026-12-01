@@ -309,6 +309,7 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         clearInterval: id => { if (id) intervals[id - 1] = null; }
     };
     if (options.now) context.Date = class extends Date { static now() { return options.now(); } };
+    if (options.navigator) context.navigator = options.navigator;
     if (options.random) context.Math = Object.assign(Object.create(Math), { random: options.random });
     vm.runInNewContext(highlighter, context);
     tick();
@@ -1373,7 +1374,7 @@ test('panel: the Sync group title shows the last send time or a failure, and Man
     assert.equal(syncSummary(tab).textContent, 'Sync - failed, retry in 0:15');
     const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
     const titles = section.children.filter(node => node.tag === 'details').map(node => node.children[0].textContent);
-    assert.deepEqual(titles, ['Sync - failed, retry in 0:15', 'Locally', 'Storage']);
+    assert.deepEqual(titles, ['Sync - failed, retry in 0:15', 'Locally', 'Storage', 'Metrics']);
 });
 
 test('clock check: a server clock more than 10 minutes off pauses sending until a pull is within tolerance again', async t => {
@@ -1453,12 +1454,13 @@ test('reset local data: without a server it deletes every cache part and batch k
         cache: { last: 1, cursor: 0, items: { '/c1': { s: minuteNow() } } },
         cache_000000003_a: { cursor: 3, items: { '/c2': { s: minuteNow() } } },
         batch_1_a: { items: { '/b1': { s: minuteNow() } } },
-        seen_items_previous: { last: 1, items: {} }
+        seen_items_previous: { last: 1, items: {} },
+        sync_last_received: { at: 1, count: 3 }
     });
     const { tab, prompts, alerts } = resetTab(storage);
     pressReset(tab);
     assert.match(prompts[0], /^Delete the 5 items stored in this browser\? No server is set up, so they are lost for good unless you made a backup\./);
-    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) || key === 'seen_items_previous'), []);
+    assert.deepEqual(Object.keys(storage).filter(key => isOutboxKey(key) || key === 'seen_items_previous' || key === 'sync_last_received'), []);
     assert.deepEqual(alerts, ['Local data deleted.']);
     tab.tick();
     assert.equal(panelText(tab.body)[0], 'Stored items: 0');
@@ -1474,7 +1476,7 @@ test('reset local data: with a server it keeps the sign-in, clears errors, sends
     });
     const { tab, prompts, alerts } = resetTab(storage, { server });
     await server.idle();
-    Object.assign(storage, { sync_last_error: 'Network error', sync_paused: 'Clock is off', sync_retry_at: Date.now() + 5000 });
+    Object.assign(storage, { sync_last_error: 'Network error', sync_paused: 'Clock is off', sync_retry_at: Date.now() + 5000, sync_last_received: { at: 1, count: 1 } });
     server.requests.length = 0;
     pressReset(tab);
     assert.match(prompts[0], /^Delete the 4 items stored in this browser\? 2 entries are not sent to the server yet and will be lost\./);
@@ -1485,6 +1487,7 @@ test('reset local data: with a server it keeps the sign-in, clears errors, sends
     assert.deepEqual(Object.keys(cacheItems(storage)).sort(), ['/s1', '/s2'], 'the cache holds only what the server sent');
     for (const key of ['sync_url', 'sync_publishable_key', 'sync_session', 'sync_email']) assert.ok(storage[key], `${key} is kept`);
     for (const key of ['sync_last_error', 'sync_paused', 'sync_retry_at']) assert.equal(storage[key], undefined, `${key} is cleared`);
+    assert.equal(storage.sync_last_received.count, 2, 'the reset pull received the server items');
     assert.deepEqual(server.requests.map(request => request.name), ['pull'], 'nothing is sent');
     assert.deepEqual(pullRequests(server).map(request => request.args), [{ since: 0 }]);
     tab.tick();
@@ -1573,6 +1576,299 @@ test('backup reminder: hidden while sync works (a round succeeded within a day),
     clock.ms += DAY_MS + 1000;
     tab.tick();
     assert.equal(backupReminder(tab), 'Last backup: never', 'no successful round for a day');
+});
+
+const lineText = (tab, action) => findByAction(tab.body, action).textContent;
+const clockText = ms => {
+    const time = new Date(ms);
+    return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+};
+
+test('sync lines: Received counts pulled rows the round did not send, a round that only echoes keeps it, Checked follows every successful round', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() - 10 * MINUTE_MS };
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    server.offline = true;
+    const tab = await syncScan(server, storage, { browser, now: () => clock.ms });
+    tab.tick();
+    assert.equal(lineText(tab, 'sync-received'), 'Received: nothing yet');
+    assert.equal(lineText(tab, 'sync-checked'), 'Checked: never');
+    server.offline = false;
+    await seedServer(server, { '/fromOtherBrowser': minuteNow() - 5 });
+    clock.ms += 2 * MINUTE_MS;
+    await sendNow(tab, server);
+    assert.deepEqual(storage.sync_last_received, { at: clock.ms, count: 1 }, 'the own item came back too and is not counted');
+    tab.tick();
+    assert.equal(lineText(tab, 'sync-received'), `Received: 1 item at ${clockText(clock.ms)}`);
+    assert.equal(lineText(tab, 'sync-checked'), `Checked: ${clockText(clock.ms)}`);
+    const receivedAt = clock.ms;
+    clock.ms += 2 * MINUTE_MS;
+    clickEye(tab);
+    await sendNow(tab, server);
+    assert.deepEqual(storage.sync_last_received, { at: receivedAt, count: 1 }, 'a round that pulls only its own rows keeps the line');
+    tab.tick();
+    assert.equal(lineText(tab, 'sync-checked'), `Checked: ${clockText(clock.ms)}`);
+    clock.ms += 2 * MINUTE_MS;
+    tab.gainFocus();
+    await server.idle();
+    tab.tick();
+    assert.equal(lineText(tab, 'sync-checked'), `Checked: ${clockText(clock.ms)}`, 'a round that receives nothing is a check too');
+    assert.equal(lineText(tab, 'sync-received'), `Received: 1 item at ${clockText(receivedAt)}`);
+    const other = scan(neokyoUrl, neokyoItem('m2'), false, false, storage, false, { browser, server, hasFocus: false, now: () => clock.ms });
+    await server.idle();
+    other.tick();
+    for (const action of ['sync-received', 'sync-checked']) assert.equal(lineText(other, action), lineText(tab, action), 'the same in every tab');
+});
+
+const metricsDay = ms => {
+    const day = new Date(ms);
+    return `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
+};
+const metricsKeys = storage => Object.keys(storage).filter(key => key.startsWith('metrics_')).sort();
+const leavePage = tab => (tab.windowListeners.pagehide || []).forEach(listener => listener({}));
+const ownMetrics = (tab, ms = Date.now()) => tab.storage[`metrics_${metricsDay(ms)}_${tab.tab().seenTabId}`] ?? {};
+const pick = (counters, pattern) => Object.fromEntries(Object.entries(counters).filter(([name]) => pattern.test(name)));
+// Passes requests on to the fake server and notes the characters sent and received; a slow request moves the clock.
+function measuredNetwork(server, clock) {
+    const sizes = [];
+    const slow = {};
+    return {
+        sizes,
+        slow,
+        request(details) {
+            const url = new URL(details.url);
+            const name = /rpc\/(\w+)$/.exec(url.pathname)?.[1] ?? `auth:${url.searchParams.get('grant_type')}`;
+            const entry = { name, up: details.data.length, down: 0 };
+            sizes.push(entry);
+            if (slow[name]) clock.ms += slow[name];
+            return server.request({ ...details, onload: response => { entry.down = response.responseText.length; return details.onload(response); } });
+        }
+    };
+}
+const sizeSum = (sizes, name, field) => sizes.filter(entry => entry.name === name).reduce((sum, entry) => sum + entry[field], 0);
+
+test('metrics: every request is counted by kind with characters up and down, time, slow and failed requests', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const network = measuredNetwork(server, clock);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { browser, server: network, now: () => clock.ms, random: () => 0.5 });
+    clickEye(tab);
+    network.slow.pull = 2500;
+    await sendNow(tab, server);
+    network.slow.pull = 0;
+    storage.sync_session = { ...storage.sync_session, expires_at: 1 };
+    tab.link.href = neokyoItem('mNext');
+    tab.tick();
+    await sendNow(tab, server);
+    server.offline = true;
+    tab.link.href = neokyoItem('mThird');
+    tab.tick();
+    await sendNow(tab, server);
+    server.offline = false;
+    const leaderSizes = network.sizes.slice();
+    const other = scan(neokyoUrl, neokyoItem('m2'), false, false, storage, false, { browser, server: network, hasFocus: false, now: () => clock.ms });
+    await server.idle();
+    const otherSizes = network.sizes.slice(leaderSizes.length);
+    leavePage(tab);
+    leavePage(other);
+    const mine = ownMetrics(tab, clock.ms);
+    const kinds = { pushSeen: 'push_seen', setMark: 'set_mark', pullRound: 'pull', refresh: 'auth:refresh_token' };
+    for (const [kind, name] of Object.entries(kinds)) {
+        assert.equal(mine[`${kind}Count`], leaderSizes.filter(entry => entry.name === name).length, kind);
+        assert.equal(mine[`${kind}BytesUp`], sizeSum(leaderSizes, name, 'up'), `${kind} up`);
+        assert.equal(mine[`${kind}BytesDown`] ?? 0, sizeSum(leaderSizes, name, 'down'), `${kind} down`);
+    }
+    assert.deepEqual([mine.pushSeenCount, mine.setMarkCount, mine.pullRoundCount, mine.refreshCount], [3, 1, 3, 1]);
+    assert.equal(mine.pushSeenFailed, 1, 'the offline send');
+    assert.equal(mine.pullRoundFailed, undefined);
+    assert.deepEqual([mine.pullRoundMs, mine.pullRoundMaxMs, mine.pullRoundSlow], [2500, 2500, 1], 'one pull took 2.5 s');
+    assert.equal(mine.pushSeenSlow, undefined);
+    assert.equal(mine.pullLoadCount, undefined, 'the leader pulls in rounds only');
+    const theirs = ownMetrics(other, clock.ms);
+    assert.deepEqual(pick(theirs, /^pull/), {
+        pullLoadCount: 1, pullLoadBytesUp: sizeSum(otherSizes, 'pull', 'up'), pullLoadBytesDown: sizeSum(otherSizes, 'pull', 'down'), pullLoadEmpty: 1
+    }, 'the cache is up to date, so the load pull is empty');
+    assert.equal(theirs.pushSeenCount, undefined);
+});
+
+test('metrics: pulls count rows and empty answers, sent entries split into echo rows and unchanged entries, null marks are counted', async t => {
+    const server = await newServer(t);
+    await seedServer(server, { '/m42470092884': minuteNow() - 100 });
+    const clock = { ms: Date.now() - MINUTE_MS };
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { now: () => clock.ms });
+    await sendNow(tab, server);
+    tab.link.href = neokyoItem('mNew');
+    tab.tick();
+    await sendNow(tab, server);
+    const gm = fakeGm({}, [], { server }).api;
+    await rpc(gm, server, server.session().access_token, 'set_mark', { item_key: '/m42470092884', new_mark: 'hide', click_time: Date.now() });
+    clickEye(tab);
+    await sendNow(tab, server);
+    leavePage(tab);
+    assert.deepEqual(pick(ownMetrics(tab, clock.ms), /^(pullRound(Count|Rows|Empty)|sentEntries|echoRows|unchangedEntries|receivedRows|nullMarks)$/), {
+        pullRoundCount: 4, pullRoundRows: 3, pullRoundEmpty: 1, sentEntries: 3, echoRows: 2, unchangedEntries: 1, receivedRows: 1, nullMarks: 1
+    });
+});
+
+test('metrics: rounds by reason, failed rounds, scheduled retries and the age of deleted batch keys', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { now: () => clock.ms, random: () => 0.5 });
+    server.offline = true;
+    clock.ms += 1000;
+    await sendNow(tab, server);
+    server.offline = false;
+    clock.ms += 20000;
+    await sendNow(tab, server);
+    tab.gainFocus();
+    await server.idle();
+    findByAction(tab.body, 'send-all').listeners.click();
+    await server.idle();
+    leavePage(tab);
+    assert.deepEqual(pick(ownMetrics(tab, clock.ms), /^(rounds|failedRounds|retriesScheduled|unsentAge)/), {
+        roundsPageLoad: 1, roundsTick: 2, roundsFocus: 1, roundsSendAll: 1, failedRounds: 1, retriesScheduled: 1,
+        unsentAgeSumMs: 21000, unsentAgeMaxMs: 21000, unsentAgeCount: 1
+    });
+});
+
+test('metrics: new items, clicks, batch keys written, batch folds, and cache folds with their time', async t => {
+    const now = minuteNow();
+    const keys = Object.fromEntries(Array.from({ length: 51 }, (value, index) => [`batch_${1000 + index}_k${index}`, { items: { [`/f${index}`]: { s: now } } }]));
+    const tab = scan(neokyoUrl, neokyoItem('m42470092884'), false, true, migrated(keys), false, { browser: fakeBrowser() });
+    clickEye(tab);
+    syncTicks(tab)[0].callback();
+    leavePage(tab);
+    assert.deepEqual(pick(ownMetrics(tab), /^(newItems|clicks|batchKeysWritten|batchFolds|cacheFold)/), { newItems: 1, clicks: 1, batchKeysWritten: 3, batchFolds: 1 });
+    const server = await newServer(t);
+    const id = await databaseId(server);
+    const parts = Object.fromEntries(Array.from({ length: 8 }, (value, index) => [`cache_000000000_p${index}`,
+        { cursor: 0, database: id, items: { [`/p${index}`]: { s: now } } }]));
+    const clock = { ms: Date.now() };
+    const leader = await syncScan(server, syncStorage(server, parts), {
+        now: () => clock.ms,
+        setValue(key, value, target) {
+            if (key.startsWith('cache_') && Object.keys(value.items).length > 2) clock.ms += 40;
+            target[key] = structuredClone(value);
+        }
+    });
+    await sendNow(leader, server);
+    leavePage(leader);
+    assert.deepEqual(pick(ownMetrics(leader, clock.ms), /^cacheFold/), { cacheFolds: 1, cacheFoldMs: 40, cacheFoldMaxMs: 40 });
+});
+
+test('metrics: each tab writes only its own key, at most once a minute and only after a change, at once when hidden or left, and adds to it after a reload', () => {
+    const clock = { ms: Date.now() };
+    const browser = fakeBrowser();
+    const storage = migrated();
+    const first = scan(neokyoUrl, neokyoItem('m1'), false, true, storage, false, { browser, now: () => clock.ms, tab: { seenTabId: 'first' } });
+    const second = scan(neokyoUrl, neokyoItem('m2'), false, true, storage, false, { browser, hasFocus: false, now: () => clock.ms, tab: { seenTabId: 'second' } });
+    const day = metricsDay(clock.ms);
+    const writeMetrics = tab => pendingIntervals(tab, 'writeMetrics')[0].callback();
+    writeMetrics(first);
+    assert.deepEqual(metricsKeys(storage), [], 'not within the first minute');
+    clock.ms += 60000;
+    writeMetrics(first);
+    assert.deepEqual(metricsKeys(storage), [`metrics_${day}_first`]);
+    assert.deepEqual(storage[`metrics_${day}_first`], { newItems: 1, batchKeysWritten: 1 });
+    clickEye(first);
+    clock.ms += 30000;
+    writeMetrics(first);
+    assert.equal(storage[`metrics_${day}_first`].clicks, undefined, 'at most once a minute');
+    clock.ms += 30000;
+    writeMetrics(first);
+    assert.deepEqual(storage[`metrics_${day}_first`], { newItems: 1, batchKeysWritten: 2, clicks: 1 }, 'counts are added once');
+    const writes = first.writes.length;
+    clock.ms += 60000;
+    writeMetrics(first);
+    assert.equal(first.writes.length, writes, 'nothing changed, nothing written');
+    second.document.visibilityState = 'hidden';
+    second.documentListeners.visibilitychange.forEach(listener => listener());
+    assert.deepEqual(storage[`metrics_${day}_second`], { newItems: 1, batchKeysWritten: 1 });
+    assert.deepEqual(first.writes.filter(key => key.startsWith('metrics_')), [`metrics_${day}_first`, `metrics_${day}_first`]);
+    assert.deepEqual(second.writes.filter(key => key.startsWith('metrics_')), [`metrics_${day}_second`]);
+    const reloaded = scan(neokyoUrl, neokyoItem('m2'), false, false, storage, false, { browser, hasFocus: false, now: () => clock.ms, tab: second.tab() });
+    clickEye(reloaded);
+    leavePage(reloaded);
+    assert.deepEqual(storage[`metrics_${day}_second`], { newItems: 1, batchKeysWritten: 2, clicks: 1 }, 'the reloaded page adds to its tab\'s key');
+});
+
+test('metrics: at load a tab deletes metrics keys older than 30 days and keeps the rest', () => {
+    const clock = { ms: Date.now() };
+    const day = days => metricsDay(clock.ms - days * DAY_MS);
+    const storage = migrated({
+        [`metrics_${day(31)}_old`]: { newItems: 1 },
+        [`metrics_${day(30)}_kept`]: { newItems: 2 },
+        [`metrics_${day(0)}_today`]: { newItems: 3 }
+    });
+    scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), hasFocus: false, now: () => clock.ms });
+    assert.deepEqual(metricsKeys(storage), [`metrics_${day(30)}_kept`, `metrics_${day(0)}_today`]);
+});
+
+const metricsMenu = tab => {
+    const section = tab.body.children[0].shadowRoot.children.find(node => node.tag === 'section');
+    return section.children.find(node => node.tag === 'details' && node.children[0].textContent === 'Metrics');
+};
+const CHROME_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+test('metrics panel: a closed Metrics group shows today and the last 7 days summed over tabs; Copy and Download', async () => {
+    const clock = { ms: Date.now() };
+    const isoDay = ms => metricsDay(ms).replace(/^(\d{4})(\d\d)(\d\d)$/, '$1-$2-$3');
+    const storage = migrated({
+        [`metrics_${metricsDay(clock.ms)}_other`]: { pullLoadCount: 2, pullLoadBytesUp: 20, pullLoadBytesDown: 2048, pullLoadMs: 300, pullLoadMaxMs: 200, pullLoadEmpty: 1, pullLoadRows: 4 },
+        [`metrics_${metricsDay(clock.ms - 3 * DAY_MS)}_old`]: {
+            pushSeenCount: 1, pushSeenBytesUp: 512, pushSeenBytesDown: 10, pushSeenMs: 2500, pushSeenMaxMs: 2500, pushSeenSlow: 1,
+            sentEntries: 3, unchangedEntries: 1, roundsTick: 1, unsentAgeSumMs: 4000, unsentAgeMaxMs: 4000, unsentAgeCount: 1
+        },
+        [`metrics_${metricsDay(clock.ms - 8 * DAY_MS)}_older`]: { clicks: 5 }
+    });
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, true, storage, false,
+        { browser: fakeBrowser(), now: () => clock.ms, tab: { seenTabId: 'me' }, navigator: { userAgent: CHROME_AGENT } });
+    const menu = metricsMenu(tab);
+    assert.equal(menu.open, undefined, 'closed by default');
+    assert.equal(findByAction(tab.body, 'metrics-view').textContent, '', 'nothing is read while closed');
+    menu.open = true;
+    menu.listeners.toggle();
+    const expected = [
+        'Today:',
+        '  pull_load 2: 2.0 KB down, 0.0 KB up',
+        '  requests: avg 150 ms, max 200 ms, 0 slow, 0 failed',
+        '  pulls: 4 rows, 1 empty, 0 echo, 0 received',
+        '  items: 1 new, 0 clicks, 1 batch key',
+        'Last 7 days:',
+        '  push_seen 1: 0.0 KB down, 0.5 KB up',
+        '  pull_load 2: 2.0 KB down, 0.0 KB up',
+        '  requests: avg 933 ms, max 2500 ms, 1 slow, 0 failed',
+        '  pulls: 4 rows, 1 empty, 0 echo, 0 received',
+        '  sent: 3 entries, 1 unchanged, 0 null marks',
+        '  rounds: 1 (tick 1), 0 failed, 0 retries',
+        '  unsent age: avg 4 s, max 4 s',
+        '  items: 1 new, 0 clicks, 1 batch key'
+    ].join('\n');
+    assert.equal(findByAction(tab.body, 'metrics-view').textContent, expected);
+    findByAction(tab.body, 'metrics-copy').listeners.click();
+    const copied = tab.clipboard.at(-1).split('\n');
+    assert.match(copied[0], /^Cross-Market Seen Item Highlighter \d+\.\d+ metrics, Chrome 131 Windows, \d{4}-\d\d-\d\dT/);
+    assert.equal(copied.slice(1).join('\n'), expected);
+    findByAction(tab.body, 'metrics-download').listeners.click();
+    const file = JSON.parse(await tab.blobs.at(-1).text());
+    assert.equal(file.format, 'cross-market-highlighter-metrics');
+    assert.equal(file.version, 1);
+    assert.equal(file.scriptVersion, /@version\s+(\S+)/.exec(highlighter)[1]);
+    assert.equal(file.browser, 'Chrome 131 Windows');
+    assert.equal(file.timezoneOffsetMinutes, new Date(clock.ms).getTimezoneOffset());
+    assert.match(file.exportedAt, /^\d{4}-\d\d-\d\dT/);
+    assert.match(file.fields.echoRows, /\w/);
+    const today = file.days[isoDay(clock.ms)];
+    assert.deepEqual(Object.keys(today.tabs).sort(), ['me', 'other']);
+    assert.deepEqual(Object.keys(today.total).sort(), Object.keys(file.fields).sort(), 'every field, missing ones as 0');
+    assert.deepEqual([today.total.pullLoadCount, today.total.newItems, today.tabs.me.pullLoadCount, today.tabs.me.newItems], [2, 1, 0, 1]);
+    assert.equal(file.days[isoDay(clock.ms - 8 * DAY_MS)].total.clicks, 5, 'every stored day');
+    assert.ok(Object.values(file.days).every(day => Object.values(day.total).every(Number.isFinite)));
 });
 
 // Routes each request to the fake database whose URL it starts with, like the real internet would.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.44
+// @version      7.45
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -108,6 +108,61 @@
     const DEBUG_LOG_PREFIX = 'debug_log_';
     const DEBUG_LOG_MAX_LINES = 3000;
     const BACKUP_REMINDER_MS = 24 * 60 * 60 * 1000;
+    // Shown as "Received: N items at HH:MM"; written by the leader when a round pulled rows it did not send.
+    const SYNC_LAST_RECEIVED_KEY = 'sync_last_received';
+    const METRICS_PREFIX = 'metrics_';
+    const METRICS_WRITE_MS = 60000;
+    const METRICS_CHECK_MS = 15000;
+    const METRICS_KEEP_DAYS = 30;
+    const METRICS_FORMAT = 'cross-market-highlighter-metrics';
+    const SLOW_REQUEST_MS = 2000;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    // Request kinds: counter prefix and panel label.
+    const METRIC_KINDS = { pushSeen: 'push_seen', setMark: 'set_mark', pullRound: 'pull_round', pullLoad: 'pull_load', refresh: 'refresh', signIn: 'sign_in' };
+    const ROUND_REASONS = ['page load', 'tick', 'focus', 'send all', 'online', 'sign-in', 'reset'];
+    const roundCounter = reason => `rounds${reason.split(/[^a-z]+/).map(word => word[0].toUpperCase() + word.slice(1)).join('')}`;
+    // Every counter of the metrics download with its meaning and unit; names containing "Max" keep the maximum.
+    const METRIC_FIELDS = Object.assign({},
+        ...Object.entries({
+            pushSeen: 'push_seen requests (new items sent)', setMark: 'set_mark requests (clicks sent)',
+            pullRound: 'pulls inside a round of the leader', pullLoad: 'pulls at page load in a tab that is not the leader',
+            refresh: 'session refresh requests', signIn: 'sign-in requests'
+        }).map(([kind, text]) => ({
+            [`${kind}Count`]: `${text}, count`,
+            [`${kind}BytesUp`]: `${text}, request body characters`,
+            [`${kind}BytesDown`]: `${text}, response text characters`,
+            [`${kind}Ms`]: `${text}, total time ms`,
+            [`${kind}MaxMs`]: `${text}, longest time ms`,
+            [`${kind}Slow`]: `${text}, count over ${SLOW_REQUEST_MS} ms`,
+            [`${kind}Failed`]: `${text}, count failed (network error, timeout or HTTP status outside 200-299)`
+        })),
+        {
+            pullRoundRows: 'rows received by pulls in rounds, rows',
+            pullRoundEmpty: 'pulls in rounds that returned no row, count',
+            pullLoadRows: 'rows received by load pulls of tabs that are not the leader, rows',
+            pullLoadEmpty: 'load pulls of tabs that are not the leader that returned no row, count',
+            sentEntries: 'entries sent by push_seen in successful rounds, entries',
+            echoRows: 'rows of a round pull whose keys the same round sent (own items coming back), rows',
+            unchangedEntries: 'entries a successful round sent whose keys did not come back in its pull (the server had them), entries',
+            receivedRows: 'rows of a round pull the round did not send (seen or clicked in another browser), rows',
+            nullMarks: 'set_mark answered null (the server had a click at the same or a later time), count'
+        },
+        Object.fromEntries(ROUND_REASONS.map(reason => [roundCounter(reason), `rounds started by ${reason}, count`])),
+        {
+            failedRounds: 'rounds that failed, count',
+            retriesScheduled: 'retries scheduled after a failed round, count',
+            unsentAgeSumMs: 'batch keys deleted after a confirmed round: sum of (deletion time - write time), ms',
+            unsentAgeMaxMs: 'batch keys deleted after a confirmed round: largest age, ms',
+            unsentAgeCount: 'batch keys deleted after a confirmed round, count',
+            newItems: 'never-seen items written to batch keys by scans, items',
+            clicks: 'eye clicks, count',
+            batchKeysWritten: 'batch keys written (scans, clicks, restore, folds), count',
+            batchFolds: 'batch folds (after a failed round, or more than 50 keys without a server), count',
+            cacheFolds: 'cache folds (more than 8 cache parts), count',
+            cacheFoldMs: 'cache folds, total time ms',
+            cacheFoldMaxMs: 'cache folds, longest time ms'
+        });
+    const NO_METRICS = { count() {} };
 
     function isBuyeeSite() {
         return location.hostname === 'buyee.jp' || location.hostname.endsWith('.buyee.jp');
@@ -280,10 +335,82 @@
         return trace;
     }
 
+    // Local day of a time as YYYYMMDD, the day part of a metrics key.
+    function metricsDay(ms) {
+        const day = new Date(ms);
+        return `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}`;
+    }
+
+    // Adds counters into target; a counter whose name contains "Max" keeps the larger value.
+    function addCounters(target, counters) {
+        Object.entries(counters).forEach(([name, value]) => {
+            if (!Number.isFinite(value)) return;
+            target[name] = name.includes('Max') ? Math.max(target[name] ?? 0, value) : (target[name] ?? 0) + value;
+        });
+        return target;
+    }
+
+    // Usage metrics (task 41), counted in memory per local day. Each tab writes only its own key
+    // metrics_<day>_<tab id>, at most once a minute and when the page is hidden or left. Like the verbose log this
+    // holds no item data and has one writer per key, so it is an allowed exception to I1.
+    function createMetrics(gm) {
+        let tabId = null;
+        let unwritten = {};
+        let lastWriteAt = Date.now();
+        const ownKey = day => `${METRICS_PREFIX}${day}_${tabId}`;
+
+        function count(counters) {
+            const nonZero = Object.fromEntries(Object.entries(counters).filter(([, value]) => value !== 0));
+            if (Object.keys(nonZero).length === 0) return;
+            const day = metricsDay(Date.now());
+            addCounters(unwritten[day] ||= {}, nonZero);
+        }
+
+        // The key has one writer, this tab, so adding to the stored value loses nothing; a reload continues it.
+        function write(force) {
+            if (tabId === null || Object.keys(unwritten).length === 0) return;
+            if (!force && Date.now() - lastWriteAt < METRICS_WRITE_MS) return;
+            try {
+                Object.entries(unwritten).forEach(([day, counters]) => {
+                    const stored = gm.getValue(ownKey(day), {});
+                    gm.setValue(ownKey(day), addCounters(isPlainObject(stored) ? stored : {}, counters));
+                    delete unwritten[day];
+                });
+                lastWriteAt = Date.now();
+            } catch (error) {
+                // Metrics must not break the page; the counters stay for the next write.
+            }
+        }
+
+        function prune() {
+            const oldest = metricsDay(Date.now() - METRICS_KEEP_DAYS * DAY_MS);
+            try {
+                gm.listValues().filter(key => key.startsWith(METRICS_PREFIX) && key.slice(METRICS_PREFIX.length, METRICS_PREFIX.length + 8) < oldest)
+                    .forEach(key => gm.deleteValue(key));
+            } catch (error) {
+                // Same as above.
+            }
+        }
+
+        // { day: { tab id: counters } } from every stored key, plus what this tab has not written yet.
+        function byDay() {
+            const days = {};
+            gm.listValues().filter(key => key.startsWith(METRICS_PREFIX)).forEach(key => {
+                const match = /^metrics_(\d{8})_(.+)$/.exec(key);
+                const stored = gm.getValue(key, null);
+                if (match && isPlainObject(stored)) addCounters((days[match[1]] ||= {})[match[2]] ||= {}, stored);
+            });
+            Object.entries(unwritten).forEach(([day, counters]) => addCounters((days[day] ||= {})[tabId ?? 'this tab'] ||= {}, counters));
+            return days;
+        }
+
+        return { count, write, prune, byDay, setTab: id => { tabId = id; } };
+    }
+
     // Item storage (D67): write-once batch keys hold items not sent yet, cache parts hold what the server sent.
     // Any tab writes new batch keys; only the leader writes cache parts and deletes keys. It knows nothing about
     // pages or the server; gm holds the Tampermonkey storage and tab functions it needs.
-    function createStore(gm, trace = () => {}) {
+    function createStore(gm, trace = () => {}, metrics = NO_METRICS) {
         const knownKeys = new Set();
         // Latest known mark per item: { m, mt }; mt 0 for a mark without a click time (7.42 cache).
         const currentMarks = new Map();
@@ -379,6 +506,7 @@
         function writeBatch(items, reason) {
             const storeKey = newKey(`${BATCH_PREFIX}${Date.now()}_`);
             writeKey(storeKey, { items });
+            metrics.count({ batchKeysWritten: 1 });
             trace(`${reason}: wrote ${storeKey} with ${plural(Object.keys(items).length, 'entry')}`);
             return storeKey;
         }
@@ -395,7 +523,10 @@
 
         // The union is written before the keys it holds are deleted, so every item stays in storage (I4).
         function foldBatches(storeKeys, items = mergedItems(storeKeys)) {
-            if (Object.keys(items).length > 0) writeBatch(items, `fold of ${plural(storeKeys.length, 'batch key')}`);
+            if (Object.keys(items).length > 0) {
+                writeBatch(items, `fold of ${plural(storeKeys.length, 'batch key')}`);
+                metrics.count({ batchFolds: 1 });
+            }
             deleteKeys(storeKeys);
         }
 
@@ -405,6 +536,7 @@
             const items = Object.fromEntries(pendingWrites);
             try {
                 writeBatch(items, reason);
+                metrics.count({ newItems: Object.values(items).filter(entry => entry.m === undefined).length });
                 pendingWrites.clear();
                 lastWriteError = '';
             } catch (error) {
@@ -466,12 +598,15 @@
         function foldCacheParts(database) {
             const keys = cacheKeys();
             if (keys.length <= CACHE_FOLD_PARTS) return;
+            const started = Date.now();
             const cursor = Math.max(0, ...keys.map(key => partInfo(key).cursor));
             const items = mergedItems(keys);
             const storeKey = newKey(`${CACHE_PREFIX}${String(cursor).padStart(9, '0')}_`);
             writeKey(storeKey, { cursor, database, items });
             trace(`cache fold: wrote ${storeKey} with ${plural(Object.keys(items).length, 'item')} from ${plural(keys.length, 'part')}`);
             deleteKeys(keys);
+            const ms = Date.now() - started;
+            metrics.count({ cacheFolds: 1, cacheFoldMs: ms, cacheFoldMaxMs: ms });
         }
 
         // One-time copy of the pre-sync registry; every item counts as seen at migration time.
@@ -530,6 +665,7 @@
             // A click replaces any unsaved state of the item; its time is above the mark it changes, so it wins.
             recordMark(key, mark) {
                 knownKeys.add(key);
+                metrics.count({ clicks: 1 });
                 lastClickTime = Math.max(Date.now(), lastClickTime + 1, (currentMarks.get(key)?.mt ?? 0) + 1);
                 const entry = { s: nowMinute(), m: mark, mt: lastClickTime };
                 pendingWrites.set(key, entry);
@@ -609,7 +745,7 @@
     // Sync client (D67, D68): the leader sends the batch keys, pulls the server changes into a new cache part, and
     // then deletes exactly the keys it sent. It uses only the store interface; gm holds the Tampermonkey request,
     // tab list and settings functions; hasFocus tells whether this page is the focused tab.
-    function createSync(store, gm, trace = () => {}, hasFocus = () => false) {
+    function createSync(store, gm, trace = () => {}, hasFocus = () => false, metrics = NO_METRICS) {
         let roundInFlight = false;
         // A round asked for by the user or the browser while another runs; it runs right after (ticks just wait).
         let queuedRound = null;
@@ -631,17 +767,28 @@
             return { url: url.replace(/\/+$/, ''), key };
         }
 
-        function supabaseRequest(target, path, body, token) {
+        // Every HTTP request of the script goes through here, so the metrics see all of them; kind names the counters.
+        function supabaseRequest(target, path, body, token, kind) {
             return new Promise((resolve, reject) => {
                 const headers = { 'Content-Type': 'application/json', apikey: target.key };
                 if (token) headers.Authorization = `Bearer ${token}`;
+                const data = JSON.stringify(body);
+                const started = Date.now();
+                const measure = (status, text) => {
+                    const ms = Date.now() - started;
+                    metrics.count({
+                        [`${kind}Count`]: 1, [`${kind}BytesUp`]: data.length, [`${kind}BytesDown`]: text.length, [`${kind}Ms`]: ms,
+                        [`${kind}MaxMs`]: ms, [`${kind}Slow`]: ms > SLOW_REQUEST_MS ? 1 : 0, [`${kind}Failed`]: status >= 200 && status < 300 ? 0 : 1
+                    });
+                };
                 gm.xmlhttpRequest({
                     method: 'POST',
                     url: target.url + path,
                     headers,
-                    data: JSON.stringify(body),
+                    data,
                     timeout: REQUEST_TIMEOUT_MS,
                     onload: response => {
+                        measure(response.status, response.responseText || '');
                         let parsed = null;
                         try {
                             parsed = response.responseText ? JSON.parse(response.responseText) : null;
@@ -650,8 +797,14 @@
                         }
                         resolve({ status: response.status, body: parsed, headers: response.responseHeaders || '' });
                     },
-                    onerror: () => reject(new SyncError('Network error')),
-                    ontimeout: () => reject(new SyncError('Request timed out'))
+                    onerror: () => {
+                        measure(0, '');
+                        reject(new SyncError('Network error'));
+                    },
+                    ontimeout: () => {
+                        measure(0, '');
+                        reject(new SyncError('Request timed out'));
+                    }
                 });
             });
         }
@@ -666,7 +819,7 @@
             const stored = gm.getValue(SYNC_SESSION_KEY, null);
             if (!isPlainObject(stored) || typeof stored.refresh_token !== 'string') throw new SyncError('Sign in again', false);
             if (stored.access_token !== rejectedToken && isFreshSession(stored)) return stored.access_token;
-            const response = await supabaseRequest(target, '/auth/v1/token?grant_type=refresh_token', { refresh_token: stored.refresh_token });
+            const response = await supabaseRequest(target, '/auth/v1/token?grant_type=refresh_token', { refresh_token: stored.refresh_token }, null, 'refresh');
             const session = response.body;
             if (response.status === 200 && typeof session?.access_token === 'string' && typeof session.refresh_token === 'string') {
                 gm.setValue(SYNC_SESSION_KEY, { access_token: session.access_token, refresh_token: session.refresh_token, expires_at: session.expires_at });
@@ -688,13 +841,13 @@
             throw new SyncError(`Clock is off by ${Math.abs(offsetMinutes)} minutes. Sync paused`, false, 0, true);
         }
 
-        async function callRpc(target, name, args) {
+        async function callRpc(target, name, args, kind) {
             let token = await accessToken(target, null);
-            let response = await supabaseRequest(target, `/rest/v1/rpc/${name}`, args, token);
+            let response = await supabaseRequest(target, `/rest/v1/rpc/${name}`, args, token, kind);
             checkServerClock(response.headers);
             if (response.status === 401) {
                 token = await accessToken(target, token);
-                response = await supabaseRequest(target, `/rest/v1/rpc/${name}`, args, token);
+                response = await supabaseRequest(target, `/rest/v1/rpc/${name}`, args, token, kind);
             }
             if (response.status < 200 || response.status >= 300) {
                 const detail = typeof response.body?.message === 'string' ? `: ${response.body.message.slice(0, 100)}` : '';
@@ -708,21 +861,24 @@
         async function pushEntries(target, entries) {
             for (let start = 0; start < entries.length; start += PUSH_CHUNK_SIZE) {
                 const chunk = entries.slice(start, start + PUSH_CHUNK_SIZE);
-                await callRpc(target, 'push_seen', { entries: Object.fromEntries(chunk.map(([key, entry]) => [key, entry.s])) });
+                await callRpc(target, 'push_seen', { entries: Object.fromEntries(chunk.map(([key, entry]) => [key, entry.s])) }, 'pushSeen');
             }
             for (const [key, entry] of entries.filter(([, entry]) => entry.m !== undefined)) {
-                await callRpc(target, 'set_mark', { item_key: key, new_mark: markOf(entry), click_time: entry.mt || Date.now() });
+                const answer = await callRpc(target, 'set_mark', { item_key: key, new_mark: markOf(entry), click_time: entry.mt || Date.now() }, 'setMark');
+                if (answer === null) metrics.count({ nullMarks: 1 });
             }
         }
 
         // Changes since the cache cursor; a cache from another database or a cursor that went back stops the pull.
-        async function pullChanges(target) {
+        async function pullChanges(target, kind) {
             const cursor = store.cacheCursor();
             trace(`pull since ${cursor}`);
-            const result = await callRpc(target, 'pull', { since: cursor });
+            const result = await callRpc(target, 'pull', { since: cursor }, kind);
             if (!isPlainObject(result) || !isPlainObject(result.items) || !Number.isInteger(result.cursor)) {
                 throw new SyncError('The server answered with an unexpected pull result', false);
             }
+            const rows = Object.keys(result.items).length;
+            metrics.count({ [`${kind}Rows`]: rows, [`${kind}Empty`]: rows === 0 ? 1 : 0 });
             const database = result.database?.id;
             if (typeof database !== 'string' || !DATABASE_ID_PATTERN.test(database)) {
                 throw new SyncError('The server did not report a database id. Run the current supabase/schema.sql in the Supabase SQL editor', false);
@@ -779,6 +935,7 @@
         // Nothing is deleted; the keys read become one key, so a long outage leaves few keys (task 34).
         function failRound(message, error, keys, items) {
             recordSyncError(message);
+            metrics.count({ failedRounds: 1 });
             if (error?.pause) gm.setValue(SYNC_PAUSED_KEY, error.message);
             if (keys.length > 1) {
                 try {
@@ -791,6 +948,7 @@
             const delay = error?.status === 429 ? SEND_RETRY_TOO_MANY_MS : Math.round(randomBetween(SEND_RETRY_MIN_MS, SEND_RETRY_MAX_MS));
             if (retry) {
                 gm.setValue(SYNC_RETRY_AT_KEY, Date.now() + delay);
+                metrics.count({ retriesScheduled: 1 });
                 stalledKeys = null;
             } else {
                 if (gm.getValue(SYNC_RETRY_AT_KEY, null) !== null) gm.deleteValue(SYNC_RETRY_AT_KEY);
@@ -809,6 +967,26 @@
             }
         }
 
+        // Rows pulled back that this round sent are echoes; sent entries that did not come back changed nothing on the
+        // server; the other rows were seen or clicked in another browser.
+        function noteReceived(entries, rows) {
+            const pulledKeys = Object.keys(rows);
+            const sentKeys = new Set(entries.map(([key]) => key));
+            const echoes = pulledKeys.filter(key => sentKeys.has(key)).length;
+            const received = pulledKeys.length - echoes;
+            metrics.count({ sentEntries: entries.length, echoRows: echoes, unchangedEntries: entries.length - echoes, receivedRows: received });
+            if (received > 0) gm.setValue(SYNC_LAST_RECEIVED_KEY, { at: Date.now(), count: received });
+        }
+
+        function noteUnsentAges(keys) {
+            keys.forEach(key => {
+                const written = Number(/^batch_(\d+)_/.exec(key)?.[1]);
+                if (!Number.isFinite(written)) return;
+                const age = Math.max(0, Date.now() - written);
+                metrics.count({ unsentAgeSumMs: age, unsentAgeMaxMs: age, unsentAgeCount: 1 });
+            });
+        }
+
         // One round (D67): read the batch keys, send them, pull, write a cache part, then delete exactly the keys
         // read; keys written meanwhile wait for the next round. A paused sync only pulls.
         async function runRound(reason, { pullAlways = false, send = true } = {}) {
@@ -824,6 +1002,7 @@
             if (keys.length === 0 && !pullAlways) return;
             if (!leader) trace(`warning: round (${reason}) in a tab that is not the leader`);
             roundInFlight = true;
+            metrics.count({ [roundCounter(reason)]: 1 });
             const items = store.readBatches(keys);
             const entries = Object.entries(items);
             const marks = entries.filter(([, entry]) => entry.m !== undefined).length;
@@ -832,11 +1011,13 @@
             try {
                 await pushEntries(target, entries);
                 step = 'pull';
-                const pulled = await pullChanges(target);
+                const pulled = await pullChanges(target, 'pullRound');
                 store.applyServerRows(pulled.items, pulled.cursor, pulled.database, true);
                 store.deleteKeys(keys);
+                noteUnsentAges(keys);
                 foldCacheParts(pulled.database);
                 recordRoundSuccess(entries.length > 0);
+                noteReceived(entries, pulled.items);
                 trace(`round ok: ${plural(entries.length, 'entry')} sent, ${plural(Object.keys(pulled.items).length, 'row')} pulled, cursor ${pulled.cursor}`);
             } catch (error) {
                 const message = describeSyncError(error);
@@ -857,7 +1038,7 @@
             const target = settings();
             if (!target) return;
             try {
-                const pulled = await pullChanges(target);
+                const pulled = await pullChanges(target, 'pullLoad');
                 store.applyServerRows(pulled.items, pulled.cursor, pulled.database, false);
             } catch (error) {
                 trace(`pull at load failed: ${describeSyncError(error)}`);
@@ -932,6 +1113,18 @@
             return { text: `Sync: all sent ${clockText(lastOk)}`, className: 'sync-ok' };
         }
 
+        // Both lines come from storage only, so every tab shows the same.
+        function receivedText() {
+            const received = gm.getValue(SYNC_LAST_RECEIVED_KEY, null);
+            if (!isPlainObject(received) || !Number.isFinite(received.at) || !Number.isFinite(received.count)) return 'Received: nothing yet';
+            return `Received: ${plural(received.count, 'item')} at ${clockText(received.at)}`;
+        }
+
+        function checkedText() {
+            const checked = gm.getValue(SYNC_LAST_ROUND_KEY, 0);
+            return checked ? `Checked: ${clockText(checked)}` : 'Checked: never';
+        }
+
         function summaryText(target) {
             if (!target) return { text: 'Sync - not set up', className: '' };
             if (gm.getValue(SYNC_LAST_ERROR_KEY, '')) return { text: `Sync - failed${retryText()}`, className: 'pending' };
@@ -949,7 +1142,7 @@
                 return { ok: false, message: 'Enter the project URL (https://<project>.supabase.co, or http://127.0.0.1:<port> for the local test server), the publishable key, the email and the password.' };
             }
             try {
-                const response = await supabaseRequest({ url, key }, '/auth/v1/token?grant_type=password', { email, password: form.password });
+                const response = await supabaseRequest({ url, key }, '/auth/v1/token?grant_type=password', { email, password: form.password }, null, 'signIn');
                 const session = response.body;
                 if (response.status !== 200 || typeof session?.access_token !== 'string' || typeof session.refresh_token !== 'string') {
                     throw new SyncError(session?.error_description || session?.msg || `HTTP ${response.status}`, false);
@@ -972,7 +1165,7 @@
 
         // After Reset local data: forget errors, the pause and the retry time.
         function resetState() {
-            [SYNC_LAST_ERROR_KEY, SYNC_PAUSED_KEY, SYNC_RETRY_AT_KEY, SYNC_LAST_OK_KEY, SYNC_LAST_ROUND_KEY].forEach(key => gm.deleteValue(key));
+            [SYNC_LAST_ERROR_KEY, SYNC_PAUSED_KEY, SYNC_RETRY_AT_KEY, SYNC_LAST_OK_KEY, SYNC_LAST_ROUND_KEY, SYNC_LAST_RECEIVED_KEY].forEach(key => gm.deleteValue(key));
             stalledKeys = null;
             lastSyncWarning = '';
             trace('sync state reset');
@@ -1021,7 +1214,9 @@
                     line,
                     summary,
                     email: gm.getValue(SYNC_EMAIL_KEY, ''),
-                    databaseBytes
+                    databaseBytes,
+                    received: receivedText(),
+                    checked: checkedText()
                 };
             },
             onChange: listener => changeListeners.push(listener)
@@ -1048,10 +1243,13 @@
         return document.visibilityState === 'visible' && typeof document.hasFocus === 'function' && document.hasFocus();
     }
     const trace = createTrace(gm);
-    const store = createStore(gm, trace);
-    const sync = createSync(store, gm, trace, pageHasFocus);
+    const metrics = createMetrics(gm);
+    metrics.prune();
+    const store = createStore(gm, trace, metrics);
+    const sync = createSync(store, gm, trace, pageHasFocus, metrics);
     store.on('ready', () => {
         trace.setTab(store.tabId());
+        metrics.setTab(store.tabId());
         sync.pullAtLoad();
     });
     trace(`page loaded: ${location.pathname}${location.search}`);
@@ -1585,9 +1783,13 @@
         setupActions.className = 'data-actions';
         setupActions.append(...Object.values(setupInputs), signInButton, signOutButton, setupMessage);
         setupMenu.append(setupSummary, setupActions);
+        const syncReceived = document.createElement('p');
+        syncReceived.setAttribute('data-action', 'sync-received');
+        const syncChecked = document.createElement('p');
+        syncChecked.setAttribute('data-action', 'sync-checked');
         const syncActions = document.createElement('div');
         syncActions.className = 'data-actions';
-        syncActions.append(signedIn, setupMenu);
+        syncActions.append(signedIn, syncReceived, syncChecked, setupMenu);
         syncMenu.append(syncSummary, syncActions);
         const storageMenu = document.createElement('details');
         const storageSummary = document.createElement('summary');
@@ -1604,18 +1806,29 @@
         [verboseToggle, logDownload, logCopy, logClear].forEach(button => { button.className = 'small'; });
         storageMenu.append(storageSummary, storageView, storageCopy, verboseToggle, logDownload, logCopy, logClear);
         storageMenu.addEventListener('toggle', renderStorageView);
-        [total, hidden, pending, storageWarning, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, setupMessage, storageView]
-            .forEach(makeCopyable);
+        const metricsMenu = document.createElement('details');
+        const metricsSummary = document.createElement('summary');
+        metricsSummary.textContent = 'Metrics';
+        const metricsView = document.createElement('div');
+        metricsView.className = 'storage-view';
+        metricsView.setAttribute('data-action', 'metrics-view');
+        const metricsCopy = createButton('Copy', 'metrics-copy', copyMetrics);
+        const metricsDownload = createButton('Download', 'metrics-download', downloadMetrics);
+        [metricsCopy, metricsDownload].forEach(button => { button.className = 'small'; });
+        metricsMenu.append(metricsSummary, metricsView, metricsCopy, metricsDownload);
+        metricsMenu.addEventListener('toggle', renderMetricsView);
+        [total, hidden, pending, storageWarning, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, syncReceived, syncChecked, setupMessage,
+            storageView, metricsView].forEach(makeCopyable);
         panel.append(total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
-        panel.append(startAtTopToggle, syncMenu, dataMenu, storageMenu, move);
+        panel.append(startAtTopToggle, syncMenu, dataMenu, storageMenu, metricsMenu, move);
         root.append(style, panel);
         document.body.append(host);
         panelElements = {
             host, total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle,
-            reloadToggle, startAtTopToggle, move, syncSummary, signedIn, setupInputs, signInButton, signOutButton, setupMessage, storageMenu, storageView,
-            storageCopy, verboseToggle
+            reloadToggle, startAtTopToggle, move, syncSummary, signedIn, syncReceived, syncChecked, setupInputs, signInButton, signOutButton, setupMessage,
+            storageMenu, storageView, storageCopy, verboseToggle, metricsMenu, metricsView, metricsCopy
         };
         applyPanelSide();
         updateReloadCountdown();
@@ -1698,14 +1911,124 @@
     }
 
     function downloadLog() {
-        const url = URL.createObjectURL(new Blob([logText()], { type: 'text/plain' }));
+        downloadFile(logText(), 'text/plain', `seen-items-log-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`);
+    }
+
+    function downloadFile(text, type, name) {
+        const url = URL.createObjectURL(new Blob([text], { type }));
         const anchor = document.createElement('a');
         anchor.href = url;
-        anchor.download = `seen-items-log-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+        anchor.download = name;
         document.body.append(anchor);
         anchor.click();
         anchor.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    // A short label such as "Chrome 131 Windows", so downloads from several browsers can be told apart.
+    function browserLabel() {
+        const agent = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+        const name = [['Edge', /Edg\/(\d+)/], ['Firefox', /Firefox\/(\d+)/], ['Chrome', /Chrome\/(\d+)/], ['Safari', /Version\/(\d+).*Safari/]]
+            .find(([, pattern]) => pattern.test(agent));
+        const system = [['Windows', /Windows/], ['Android', /Android/], ['iOS', /iPhone|iPad/], ['macOS', /Mac OS X/], ['Linux', /Linux/]]
+            .find(([, pattern]) => pattern.test(agent));
+        return `${name ? `${name[0]} ${name[1].exec(agent)[1]}` : 'Unknown browser'} ${system ? system[0] : 'unknown system'}`;
+    }
+
+    function metricsTotal(days, fromDay) {
+        const total = {};
+        Object.entries(days).filter(([day]) => day >= fromDay).forEach(([, tabs]) => Object.values(tabs).forEach(counters => addCounters(total, counters)));
+        return total;
+    }
+
+    // Panel lines for one period; lines whose numbers are all zero are left out.
+    function metricsLines(label, counters) {
+        const value = name => counters[name] ?? 0;
+        const kb = bytes => (bytes / 1024).toFixed(1);
+        const kinds = Object.keys(METRIC_KINDS);
+        const sum = suffix => kinds.reduce((total, kind) => total + value(`${kind}${suffix}`), 0);
+        const lines = kinds.filter(kind => value(`${kind}Count`) > 0)
+            .map(kind => `${METRIC_KINDS[kind]} ${value(`${kind}Count`)}: ${kb(value(`${kind}BytesDown`))} KB down, ${kb(value(`${kind}BytesUp`))} KB up`);
+        const requests = sum('Count');
+        if (requests > 0) {
+            const max = Math.max(...kinds.map(kind => value(`${kind}MaxMs`)));
+            lines.push(`requests: avg ${Math.round(sum('Ms') / requests)} ms, max ${max} ms, ${sum('Slow')} slow, ${sum('Failed')} failed`);
+        }
+        if (value('pullRoundCount') + value('pullLoadCount') > 0) {
+            lines.push(`pulls: ${plural(value('pullRoundRows') + value('pullLoadRows'), 'row')}, ${value('pullRoundEmpty') + value('pullLoadEmpty')} empty, `
+                + `${value('echoRows')} echo, ${value('receivedRows')} received`);
+        }
+        if (value('sentEntries') + value('nullMarks') > 0) {
+            lines.push(`sent: ${plural(value('sentEntries'), 'entry')}, ${value('unchangedEntries')} unchanged, ${plural(value('nullMarks'), 'null mark')}`);
+        }
+        const reasons = ROUND_REASONS.filter(reason => value(roundCounter(reason)) > 0);
+        const rounds = reasons.reduce((total, reason) => total + value(roundCounter(reason)), 0);
+        if (rounds > 0) {
+            lines.push(`rounds: ${rounds} (${reasons.map(reason => `${reason} ${value(roundCounter(reason))}`).join(', ')}), `
+                + `${value('failedRounds')} failed, ${plural(value('retriesScheduled'), 'retry')}`);
+        }
+        if (value('unsentAgeCount') > 0) {
+            lines.push(`unsent age: avg ${Math.round(value('unsentAgeSumMs') / value('unsentAgeCount') / 1000)} s, max ${Math.round(value('unsentAgeMaxMs') / 1000)} s`);
+        }
+        if (value('newItems') + value('clicks') + value('batchKeysWritten') > 0) {
+            lines.push(`items: ${value('newItems')} new, ${plural(value('clicks'), 'click')}, ${plural(value('batchKeysWritten'), 'batch key')}`);
+        }
+        if (value('batchFolds') + value('cacheFolds') > 0) {
+            lines.push(`folds: ${value('batchFolds')} batch, ${value('cacheFolds')} cache (max ${value('cacheFoldMaxMs')} ms)`);
+        }
+        return lines.length > 0 ? [`${label}:`, ...lines.map(line => `  ${line}`)] : [`${label}: nothing yet`];
+    }
+
+    // Today and the last 7 days, summed over every tab's stored metrics plus what this tab has not written yet.
+    function metricsText() {
+        const days = metrics.byDay();
+        const now = Date.now();
+        return [
+            ...metricsLines('Today', metricsTotal(days, metricsDay(now))),
+            ...metricsLines('Last 7 days', metricsTotal(days, metricsDay(now - 6 * DAY_MS)))
+        ].join('\n');
+    }
+
+    // Reads storage only while the Metrics group is open.
+    function renderMetricsView() {
+        if (!panelElements?.metricsMenu.open) {
+            if (panelElements) panelElements.metricsView.textContent = '';
+            return;
+        }
+        panelElements.metricsView.textContent = metricsText();
+    }
+
+    function copyMetrics() {
+        gm.setClipboard(`Cross-Market Seen Item Highlighter ${SCRIPT_VERSION} metrics, ${browserLabel()}, ${new Date().toISOString()}\n${metricsText()}`);
+        panelElements.metricsCopy.textContent = 'Copied';
+        setTimeout(() => { panelElements.metricsCopy.textContent = 'Copy'; }, 1500);
+    }
+
+    // Every stored day; every field of METRIC_FIELDS is present (0 when not counted), so files are easy to compare.
+    function downloadMetrics() {
+        const filled = counters => Object.fromEntries([...new Set([...Object.keys(METRIC_FIELDS), ...Object.keys(counters)])]
+            .map(name => [name, counters[name] ?? 0]));
+        const days = {};
+        Object.entries(metrics.byDay()).sort(([a], [b]) => a.localeCompare(b)).forEach(([day, tabs]) => {
+            const total = {};
+            Object.values(tabs).forEach(counters => addCounters(total, counters));
+            days[`${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}`] = {
+                total: filled(total),
+                tabs: Object.fromEntries(Object.entries(tabs).map(([tab, counters]) => [tab, filled(counters)]))
+            };
+        });
+        const exportedAt = new Date().toISOString();
+        const file = {
+            format: METRICS_FORMAT,
+            version: 1,
+            scriptVersion: SCRIPT_VERSION,
+            exportedAt,
+            browser: browserLabel(),
+            timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+            fields: METRIC_FIELDS,
+            days
+        };
+        downloadFile(JSON.stringify(file, null, 1), 'application/json', `seen-items-metrics-${exportedAt.replace(/[:.]/g, '-')}.json`);
     }
 
     function clearLog() {
@@ -1740,6 +2063,10 @@
         panelElements.syncSummary.className = syncState.summary.className;
         panelElements.signedIn.hidden = !status;
         panelElements.signedIn.textContent = `Signed in as ${syncState.email}`;
+        panelElements.syncReceived.hidden = !status;
+        panelElements.syncReceived.textContent = syncState.received;
+        panelElements.syncChecked.hidden = !status;
+        panelElements.syncChecked.textContent = syncState.checked;
         panelElements.signInButton.hidden = Boolean(status);
         panelElements.signOutButton.hidden = !status;
         panelElements.toggle.textContent = showHidden ? 'Hide seen items' : 'Show hidden items';
@@ -1752,6 +2079,7 @@
         panelElements.startAtTopToggle.setAttribute('aria-pressed', String(startAtTop));
         updateReloadCountdown();
         renderStorageView();
+        renderMetricsView();
         panelElements.verboseToggle.textContent = `Verbose log: ${GM_getValue(DEBUG_VERBOSE_KEY, false) === true ? 'on' : 'off'}`;
     }
 
@@ -2050,9 +2378,14 @@
     window.addEventListener('beforeunload', promptBeforeLeaving);
     window.addEventListener('online', () => sync.online());
     window.addEventListener('focus', () => sync.focused());
-    document.addEventListener('visibilitychange', () => trace(`tab ${document.visibilityState}`));
+    window.addEventListener('pagehide', () => metrics.write(true));
+    document.addEventListener('visibilitychange', () => {
+        trace(`tab ${document.visibilityState}`);
+        if (document.visibilityState === 'hidden') metrics.write(true);
+    });
     setInterval(runStateEngineSafely, 1500);
     setInterval(sync.tick, SYNC_TICK_MS);
+    setInterval(function writeMetrics() { metrics.write(false); }, METRICS_CHECK_MS);
     store.start(pageHasFocus());
     if (isSearchPage() && (!isEbaySearch() || ebayAutoReload)) scheduleAutoReload(randomBetween(RELOAD_MIN_MS, RELOAD_MAX_MS));
 })();
