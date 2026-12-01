@@ -4,12 +4,12 @@ Independent Tampermonkey scripts for Japanese shopping pages and Google AI Mode.
 
 ## Current Status
 
-Source inspected on 2026-11-03. This README is the general development handoff;
+Source inspected on 2026-11-03 (highlighter row and sections: 2026-12-01). This README is the general development handoff;
 implemented behavior below is separate from the remaining-work list.
 
 | Script | Local version | Status |
 | --- | --- | --- |
-| Cross-Market Seen Item Highlighter | 7.29 | Local seen tracking, recommendation framing/marking, reload countdown and search-title alarm |
+| Cross-Market Seen Item Highlighter | 7.46 | Seen tracking, hide-forever button, sync across browsers through Supabase, recommendation framing/marking, reload countdown and search-title alarm |
 | Neokyo Yahoo Category Selector | 1.3 | Cascading categories, optional lock, persistent cache and rate-limit cooldown |
 | Cross-Platform Item Links | 1.12 | Platform links plus Buyee price/deadline monitoring, countdowns and closing-title alerts |
 | Google AI Mode - Lightweight History | 0.2.0 | Experimental CSS workaround and opt-in answer hiding; performance improvement not yet measured |
@@ -56,38 +56,41 @@ during the current visit receive a pale red background and dashed red frame, but
 remain visible until reload. After reload, those saved items are hidden too. Grid
 wrappers are hidden along with cards where supported.
 
-Each scan that finds new items, and each eye click, writes one new batch key
-(`batch_<time>_<random>`) with the minute the item was first seen; a batch key is written
-once and never changed, so tabs never overwrite each other. With sync set up, the leader
-tab (the focused one, or else the one focused last) sends the batch keys every 3 s, writes
-what the server returns as a new cache part (`cache_<cursor>_<random>`), and then deletes the
-batch keys it sent. Every page pulls once at load. The keys `cache` and `outbox_*` of
-version 7.42 are still read; reload all tabs after the update. Nothing is forgotten for
-its age. Items already stored when a page loads are not recorded again. If storage cannot
-be written, the panel shows "Storage write failed - back up and free space" and the
-items wait in memory for the next scan.
+Only items never seen before are recorded (a page load records nothing for items
+already stored), each with the minute it was first seen. Each scan that finds new items,
+and each eye click, writes one new batch key (`batch_<time>_<random>`); a batch key is
+written once and never changed, so tabs never overwrite each other. Nothing is deleted
+automatically: items stay however long ago they were seen, locally and on the server. If
+storage cannot be written, the panel shows "Storage write failed - back up and free space"
+and the items wait in memory for the next scan.
 
 Search pages show a lower-left panel with the stored item count, the number of
-items hidden on the current page, any unsaved items, a "Show hidden items" toggle,
-"Back up data", "Restore data" and a button that moves the panel between the
-lower-left and lower-right corners; the chosen side is remembered. The toggle only
-changes the current page and resets on reload. "Start pages at top" (on by default)
-sets `history.scrollRestoration = 'manual'`, so every page, reload and auto-reload starts
-at the top and nothing the browser scrolls past is marked seen. The backup downloads a JSON file
-(version 2: items with their first-seen minute). Restore adds a file's items after a
-preview as one new batch key and keeps every stored item. Version 1 files still import;
-their items count as seen at import time. Imported items are hidden after the next reload.
-"Reset local data" deletes this browser's cache parts and batch keys after a
-confirmation, keeps the sign-in settings, and loads the items from the server again when sync
-is set up. It refuses while other tabs are open: close all other tabs and windows of the sites
-first. To change the database of a browser, reset its local data first; a browser whose data
-belongs to another database pauses sync with a message until then.
+items hidden on the current page, any unsaved items ("Not yet saved"), the reload
+countdown, red warning lines only while they apply, the sync status line and "Send all"
+(when sync is set up), "Show hidden items", "Start pages at top", the collapsed groups
+"Sync", "Locally", "Storage" and "Metrics", and a button that moves the panel between the
+lower-left and lower-right corners; the chosen side is remembered. Clicking any text line
+copies it. The "Show hidden items" toggle only changes the current page and resets on
+reload. "Start pages at top" (on by default) sets `history.scrollRestoration = 'manual'`,
+so every page, reload and auto-reload starts at the top and nothing the browser scrolls
+past is marked seen.
+
+The "Locally" group holds "Back up data", "Restore data" and "Reset local data". The
+backup downloads a JSON file (version 2: every stored item with its first-seen minute and
+mark). Restore merges: after a preview, the file's items are added as one new batch key and
+every stored item is kept (there is no replacing restore); it works while other tabs are
+open. Version 1 files still import; their items count as seen at import time. Imported
+items are hidden after the next reload. A red "Last backup: never" or "Last backup: N days
+ago" line with a "Back up now" button appears once the last download is a day old, but not
+while sync works (set up, no error, a successful round within a day). "Reset local data"
+deletes this browser's stored items after a confirmation, keeps the sign-in settings, and
+loads the items from the server again when sync is set up; items not yet sent are lost. It
+refuses while other tabs are open: close all other tabs and windows of the sites first.
 
 Each search card has a crossed-eye "Hide forever" button in its top-right corner. A
-click hides the card at once without opening the item and keeps the item for 180 days
-after it was last seen instead of 7. With "Show hidden items", marked cards appear
-in brown; clicking the button again removes the mark. Within one browser the latest
-click wins. Above 20,000 marked items the panel shows a warning.
+click hides the card at once without opening the item. With "Show hidden items", marked
+cards appear in brown; clicking the button again removes the mark. The latest click wins,
+across browsers too. Above 20,000 marked items the panel shows a warning.
 
 Search items are recorded when their cards leave the viewport above it, or during
 a bottom-of-page scan, including Buyee Mercari. The opened detail page remains
@@ -97,11 +100,12 @@ On Buyee detail pages, recommendation cards in
 Unseen recommendations become seen when scrolled fully above the viewport or
 during a bottom sweep; the currently opened Buyee item is not newly marked by this path.
 On search pages, records added in other tabs do not change the current page's
-startup snapshot; reload to hide those items. Buyee recommendations can be framed
+startup snapshot; reload to hide those items (items this tab receives from the server
+are hidden from its next scan). Buyee recommendations can be framed
 from items other tabs store during subsequent scans.
 
 Search pages reload after a random 5-10 minutes. The panel counts down to that
-reload; recent scrolling (within 30 seconds) or unsaved marks postpone it by one
+reload; recent scrolling (within 30 seconds) or unsaved items postpone it by one
 minute. While unseen search cards remain, the tab title alternates red/blue circle
 markers with their count. Detail recommendations do not start these search-only
 reload/title features.
@@ -118,6 +122,56 @@ Current Neokyo searches: Yahoo Auction, Mercari, Yahoo Flea Market. Selectors de
 on site markup and may need maintenance. Matching a userscript URL alone does not
 guarantee every page layout is supported. No browser history or registry export is
 stored in this repository.
+
+### Sync Across Browsers
+
+Optional. Seen items and hide marks are sent to one Supabase project (Free plan) that
+only you sign in to, and every browser that signs in to it receives them. Without it the
+script works the same, locally. Design, decisions and operations:
+`kb/NOTE_UserscriptsSync.md`; open tasks: `kb/PLAN_UserscriptsSync.md`.
+
+One-time setup of the project:
+
+1. At supabase.com create a Free project in the nearest region.
+2. Authentication, Users: add your user (email and password, auto confirm).
+3. Authentication, Sign In / Providers: turn off "Allow new users to sign up".
+4. SQL Editor: paste and run `supabase/schema.sql` from this repository.
+5. Project Settings, API Keys: copy the project URL and the publishable key.
+6. Optional check: `node tools/real-project-check/check.mjs` prints 12 PASS lines
+   (it asks for URL, key, email and password and stores nothing).
+7. A Free project pauses after a week without activity: call its `keep_alive`
+   function daily from a scheduled job (see the sync note).
+
+In each browser: panel, "Sync - not set up", "Setup": enter the URL, the publishable
+key, the email and the password, then "Sign in". The password is used once; only the
+session is stored. "Sign out" keeps URL, key and email.
+
+Daily use: the tab you are using (or, if no script tab has focus, the one used last)
+sends new items and clicks every 3 seconds and receives what other browsers sent; every
+page also asks the server for news when it loads. Items the tab you are using receives
+hide their cards from its next scan; other open tabs show them after a reload. The status
+line shows:
+
+| Line | Meaning |
+| --- | --- |
+| `Sync: all sent HH:MM` (green) | everything recorded here is on the server |
+| `Sync: sending N` (grey) | N items wait for the next send, normally a few seconds |
+| `Sync: N not sent - <error>, retry in m:ss` (red) | the server could not be reached or refused; nothing is lost, the script retries |
+
+"Send all" sends at once. Nothing is sent when a tab or the browser closes: the items
+wait in storage and go out with the next send. Before switching to another PC, press
+"Send all" and wait for the green line. While the last send failed and items wait, closing
+the sending tab asks once before leaving. The Sync group shows "Received: N items at
+HH:MM" (from other browsers) and "Checked: HH:MM" (last successful exchange).
+
+To move a browser to another database (a new or rebuilt project), use "Reset local data"
+in it first; until then it shows "This browser's data belongs to another database" and
+sends nothing. If the server clock is more than 10 minutes off, sync pauses until it is
+within tolerance again.
+
+The "Metrics" group counts this browser's sync traffic per day (requests, data sizes,
+waits, failures); "Download" saves it as JSON for `node tools/metrics-report/report.mjs`.
+The "Storage" group lists the stored keys and offers a verbose log for diagnosis.
 
 ## Neokyo Category Selector
 
@@ -348,9 +402,10 @@ npm test
 
 Tests exercise URL handling, metadata, and a simulated userscript DOM/storage
 environment. They do not replace a Chrome/Tampermonkey end-to-end check.
-`tests/sql.test.mjs` runs `supabase/schema.sql` (the planned seen-item sync
+`tests/sql.test.mjs` runs `supabase/schema.sql` (the seen-item sync
 schema) in PGlite with a small emulation of Supabase roles and `auth.uid()`;
-it does not cover truly concurrent database writers.
+it does not cover truly concurrent database writers. The other `tests/*.mjs` files
+cover the sync tools under `tools/` against a local stand-in; no test calls Supabase.
 
 The userscript suites alone need no installation:
 
@@ -370,10 +425,10 @@ for this documentation update.
 
 ### Sync Chrome Checks
 
-`tools/chrome-checks/` holds a throwaway measurement script for the planned
-seen-item sync (checks C1-C9 in `kb/PLAN_UserscriptsManualSync.md`): storage
+`tools/chrome-checks/` holds a throwaway measurement script for the
+seen-item sync design (checks C1-C11; results in `kb/NOTE_UserscriptsSync.md`): storage
 delay between tabs, the Tampermonkey tab list, leave prompts, sends on close,
-hidden-tab timers, request details, and storage speed. Start the local endpoint
+hidden-tab timers, request details, storage speed, and concurrent writers. Start the local endpoint
 with `node tools/chrome-checks/server.mjs` (writes `results.jsonl` there, git-ignored),
 then install
 [Sync Chrome Checks](https://raw.githubusercontent.com/vladmkv/userscripts/main/tools/chrome-checks/Sync-Chrome-Checks.user.js)
@@ -383,20 +438,17 @@ Neokyo, and eBay pages; remove it after the checks.
 ## Development Handoff
 
 Continue with the remaining auction work above; this README update itself changes
-no behavior. Read the current source and nearby tests before editing. The local
-knowledge folder and raw saved page are excluded from Git; they are optional local
-background, not prerequisites available to a fresh clone. This README must remain
-self-contained for the current scripts and outstanding work.
+no behavior. Read the current source and nearby tests before editing. The knowledge
+folder `kb/` holds the design notes and plans; the raw saved page is excluded from Git
+and is optional local background, not a prerequisite available to a fresh clone. This
+README must remain self-contained for the current scripts and outstanding work.
 
-Supabase synchronization is separate, unimplemented work: the working direction
-is per-record maximum-encounter-time merging plus server change tracking,
-independent device sessions, bounded retention, and automatic checks with visible
-results. Detailed local plans are not shipped here and must not be treated as
-approved implementation scope. Before starting sync, obtain the user's current
-decisions and agree durable pending uploads, cursor/data persistence, authentication,
-retention and migration. Do not silently add a journal architecture or provision
-cloud resources. Item annotations are another distinct feature, not part of the
-current auction-monitoring fixes.
+Seen-item sync is implemented (highlighter 7.43-7.46). Its design, decisions,
+compatibility rules and operations are in `kb/NOTE_UserscriptsSync.md`, its open tasks
+in `kb/PLAN_UserscriptsSync.md`. Server changes must stay compatible with released
+clients (rules in that note); do not provision or change cloud resources or run tools
+against the real project without the user. Item annotations are another distinct
+feature, not part of the current auction-monitoring fixes.
 
 Keep each script independent, reuse the existing harness, and avoid unrelated
 cleanup or a new framework. Do not open marketplace pages or issue live probes
