@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.45
+// @version      7.46
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -625,11 +625,13 @@
             }
         }
 
-        // The tab object holds the log id and the time this tab last got focus, which the leader rule reads.
+        // The tab object holds the log id, the time this tab last got focus, which the leader rule reads, and the
+        // script version, which tells other tabs that this one runs another version (task 42).
         function start(focused) {
             gm.getTab(tab => {
                 tabObject = isPlainObject(tab) ? tab : {};
                 if (!tabObject.seenTabId) tabObject.seenTabId = `${randomText()}${Date.now().toString(36).slice(-4)}`;
+                tabObject.scriptVersion = SCRIPT_VERSION;
                 if (focused) tabObject.focusedAt = Date.now();
                 gm.saveTab(tabObject);
                 emit('ready');
@@ -755,6 +757,10 @@
         let lastSyncWarning = '';
         let lastStatusText = '';
         let databaseBytes = 0;
+        // From the open tabs' objects (task 42). A tab object without scriptVersion belongs to 7.45 or older, which may
+        // still rewrite its 7.42 queue; until the first look at the tabs one is assumed to be open.
+        let olderTabOpen = true;
+        let mixedVersions = false;
         const changeListeners = [];
         const changed = () => changeListeners.forEach(listener => listener());
 
@@ -891,15 +897,34 @@
             return { items: result.items, cursor: result.cursor, database };
         }
 
+        function noteTabVersions(tabs) {
+            const ownId = store.tabId();
+            if (!ownId) return;
+            const others = Object.values(tabs || {}).filter(tab => isPlainObject(tab) && tab.seenTabId !== ownId);
+            const older = others.some(tab => !tab.scriptVersion);
+            const mixed = older || others.some(tab => tab.scriptVersion !== SCRIPT_VERSION);
+            if (older !== olderTabOpen || mixed !== mixedVersions) trace(`open tabs: ${mixed ? 'different script versions' : 'one script version'}${older ? ', an older tab without version' : ''}`);
+            olderTabOpen = older;
+            mixedVersions = mixed;
+        }
+
+        function withTabs(callback) {
+            gm.getTabs(tabs => {
+                noteTabVersions(tabs);
+                callback(tabs);
+            });
+        }
+
         // The focused tab leads; when no script tab has focus, the open tab that had focus last (D68).
         function decideLeader(callback) {
-            if (hasFocus()) {
-                leader = true;
-                callback(true);
-                return;
-            }
+            const focusedNow = hasFocus();
             const ownId = store.tabId();
-            gm.getTabs(tabs => {
+            withTabs(tabs => {
+                if (focusedNow) {
+                    leader = true;
+                    callback(true);
+                    return;
+                }
                 let best = { id: ownId, at: store.focusedAt() };
                 Object.values(tabs || {}).forEach(tab => {
                     const id = tab?.seenTabId;
@@ -987,6 +1012,12 @@
             });
         }
 
+        // Batch keys a round may read and delete: 7.42 queues wait while an older tab, which may still rewrite them, is open.
+        function sendableKeys() {
+            const keys = store.batchKeys();
+            return olderTabOpen ? keys.filter(key => !key.startsWith(OUTBOX_PREFIX)) : keys;
+        }
+
         // One round (D67): read the batch keys, send them, pull, write a cache part, then delete exactly the keys
         // read; keys written meanwhile wait for the next round. A paused sync only pulls.
         async function runRound(reason, { pullAlways = false, send = true } = {}) {
@@ -998,7 +1029,7 @@
                 return;
             }
             const paused = Boolean(gm.getValue(SYNC_PAUSED_KEY, ''));
-            const keys = send && !paused ? store.batchKeys() : [];
+            const keys = send && !paused ? sendableKeys() : [];
             if (keys.length === 0 && !pullAlways) return;
             if (!leader) trace(`warning: round (${reason}) in a tab that is not the leader`);
             roundInFlight = true;
@@ -1059,7 +1090,7 @@
         function syncTick() {
             decideLeader(isLeader => {
                 if (!isLeader || roundInFlight) return;
-                const keys = store.batchKeys();
+                const keys = sendableKeys();
                 if (keys.length === 0) return;
                 if (!settings() || gm.getValue(SYNC_PAUSED_KEY, '')) {
                     if (keys.length > LOCAL_FOLD_KEYS) store.foldBatches(keys);
@@ -1075,7 +1106,7 @@
             store.noteFocus();
             leader = true;
             trace('tab got focus');
-            runRound('focus', { pullAlways: true });
+            withTabs(() => runRound('focus', { pullAlways: true }));
         }
 
         function online() {
@@ -1086,7 +1117,7 @@
         function sendAll() {
             trace('send all pressed');
             store.flush('send all');
-            runRound('send all', { pullAlways: true });
+            withTabs(() => runRound('send all', { pullAlways: true }));
         }
 
         function clockText(ms) {
@@ -1185,6 +1216,8 @@
             serverHasCopy: () => Boolean(settings()) && !gm.getValue(SYNC_LAST_ERROR_KEY, '')
                 && Date.now() - gm.getValue(SYNC_LAST_ROUND_KEY, 0) < BACKUP_REMINDER_MS,
             isLeader: () => leader,
+            // Shown in every tab that sees an open tab of another script version (task 42).
+            versionText: () => (mixedVersions ? 'Reload all tabs: different script versions open' : ''),
             pullAtLoad,
             pullAfterReset: () => runRound('reset', { pullAlways: true, send: false }),
             tick: syncTick,
@@ -1738,6 +1771,9 @@
         const countdown = document.createElement('p');
         const syncStatus = document.createElement('p');
         syncStatus.hidden = true;
+        const versionWarning = document.createElement('p');
+        versionWarning.className = 'pending';
+        versionWarning.hidden = true;
         const sendAllButton = createButton('Send all', 'send-all', () => sync.sendAll());
         sendAllButton.hidden = true;
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
@@ -1817,16 +1853,16 @@
         [metricsCopy, metricsDownload].forEach(button => { button.className = 'small'; });
         metricsMenu.append(metricsSummary, metricsView, metricsCopy, metricsDownload);
         metricsMenu.addEventListener('toggle', renderMetricsView);
-        [total, hidden, pending, storageWarning, countdown, hideWarning, syncStatus, dbWarning, backupReminder, signedIn, syncReceived, syncChecked, setupMessage,
+        [total, hidden, pending, storageWarning, countdown, hideWarning, versionWarning, syncStatus, dbWarning, backupReminder, signedIn, syncReceived, syncChecked, setupMessage,
             storageView, metricsView].forEach(makeCopyable);
-        panel.append(total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle);
+        panel.append(total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, versionWarning, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
         panel.append(startAtTopToggle, syncMenu, dataMenu, storageMenu, metricsMenu, move);
         root.append(style, panel);
         document.body.append(host);
         panelElements = {
-            host, total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, syncStatus, sendAllButton, toggle,
+            host, total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, versionWarning, syncStatus, sendAllButton, toggle,
             reloadToggle, startAtTopToggle, move, syncSummary, signedIn, syncReceived, syncChecked, setupInputs, signInButton, signOutButton, setupMessage,
             storageMenu, storageView, storageCopy, verboseToggle, metricsMenu, metricsView, metricsCopy
         };
@@ -2047,6 +2083,9 @@
         panelElements.hideWarning.textContent = 'Hide-forever list over 20,000 items';
         const syncState = sync.status();
         const status = syncState.line;
+        const versionText = sync.versionText();
+        panelElements.versionWarning.hidden = !versionText;
+        panelElements.versionWarning.textContent = versionText;
         panelElements.syncStatus.hidden = !status;
         panelElements.sendAllButton.hidden = !status;
         if (status) {

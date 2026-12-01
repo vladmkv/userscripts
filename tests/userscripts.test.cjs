@@ -9,6 +9,7 @@ const highlighterName = 'Cross-Market-Seen-Item-Highlighter.user.js';
 const selectorName = 'Neokyo-Category-Selector.user.js';
 const highlighter = fs.readFileSync(path.join(root, highlighterName), 'utf8');
 const selector = fs.readFileSync(path.join(root, selectorName), 'utf8');
+const highlighterVersion = /@version\s+(\S+)/.exec(highlighter)[1];
 
 test('both scripts retain identity, parse, and publish stable auto-update URLs', () => {
     for (const [filename, source] of [[highlighterName, highlighter], [selectorName, selector]]) {
@@ -174,11 +175,19 @@ function fakeGm(storage, writes, options = {}) {
         GM_getTab: callback => callback(structuredClone(tabObject)),
         GM_saveTab: tab => { tabObject = structuredClone(tab); },
         GM_setClipboard: text => { clipboard.push(text); },
-        GM_info: { script: { version: /@version\s+(\S+)/.exec(highlighter)[1] } },
+        GM_info: { ...options.gmInfo, script: { version: highlighterVersion, ...options.gmInfo?.script } },
         GM_getTabs: callback => callback(Object.fromEntries(browser.members
             .filter(other => other.open).map(other => [other.id, structuredClone(other.tab())])))
     };
-    if (options.server) api.GM_xmlhttpRequest = details => options.server.request(details);
+    // Sync requests are POSTs to the server; the update check is a GET of the published file (options.update).
+    if (options.server || options.update) {
+        api.GM_xmlhttpRequest = details => {
+            if (options.update && details.method === 'GET') return options.update.request(details);
+            if (options.server) return options.server.request(details);
+            details.onerror?.({ error: 'no server' });
+            return { abort() {} };
+        };
+    }
     return {
         api,
         clipboard,
@@ -1271,6 +1280,74 @@ test('send all: while the server is unreachable nothing is lost, the keys fold i
     assert.equal(batchKeys(storage).length, 1);
     assert.deepEqual(Object.keys(unsentItems(storage)).sort(), ['/gone', '/m42470092884']);
     assert.match(syncStatus(tab), /^Sync: 2 not sent - Network error/);
+});
+
+const RELOAD_TABS = 'Reload all tabs: different script versions open';
+const showsReloadLine = tab => {
+    tab.tick();
+    return panelText(tab.body).includes(RELOAD_TABS);
+};
+
+test('mixed versions: each tab saves its script version; another version or none in an open tab shows the reload line in every tab', () => {
+    const browser = fakeBrowser();
+    const storage = migrated();
+    const first = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser });
+    const second = scan(neokyoUrl, neokyoItem('m2'), false, false, storage, false, { browser, hasFocus: false });
+    const tickAll = () => [first, second].forEach(tab => syncTicks(tab)[0].callback());
+    tickAll();
+    assert.equal(first.tab().scriptVersion, highlighterVersion);
+    assert.equal(second.tab().scriptVersion, highlighterVersion);
+    assert.equal(showsReloadLine(first), false, 'two tabs of the same version');
+    assert.equal(showsReloadLine(second), false);
+    const newer = fakeGm(storage, [], { browser, tab: { seenTabId: 'newer', focusedAt: 1, scriptVersion: '999.0' } });
+    tickAll();
+    assert.equal(showsReloadLine(first), true, 'the focused tab sees the other version');
+    assert.equal(showsReloadLine(second), true, 'and so does a tab that is not the leader');
+    newer.close();
+    const older = fakeGm(storage, [], { browser, tab: { seenTabId: 'older', focusedAt: 1 } });
+    tickAll();
+    assert.equal(showsReloadLine(first), true, 'a tab object without scriptVersion is an older version');
+    older.close();
+    tickAll();
+    assert.equal(showsReloadLine(first), false, 'the line goes once the tab closes');
+    assert.equal(showsReloadLine(second), false);
+});
+
+test('mixed versions: while a tab without scriptVersion is open its 7.42 queue is neither sent nor deleted, batch keys still go; after it closes the queue goes', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const queue = outbox({ '/old1': { s: minuteNow() } });
+    const storage = syncStorage(server, { outbox_x: queue });
+    const old = fakeGm(storage, [], { browser, tab: { seenOutboxId: 'x' } });
+    const tab = await syncScan(server, storage, { browser });
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884'], 'the batch key went');
+    assert.ok(server.requests.every(request => !JSON.stringify(request.args).includes('/old1')), 'the queue was not sent');
+    assert.deepEqual(storage.outbox_x, queue, 'and not deleted');
+    assert.deepEqual(batchKeys(storage), ['outbox_x']);
+    assert.equal(showsReloadLine(tab), true);
+    findByAction(tab.body, 'send-all').listeners.click();
+    tab.gainFocus();
+    await server.idle();
+    assert.deepEqual(storage.outbox_x, queue, 'Send all and focus leave it too');
+    old.close();
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/old1']);
+    assert.equal(storage.outbox_x, undefined);
+    assert.equal(showsReloadLine(tab), false);
+});
+
+test('mixed versions: the local fold leaves a 7.42 queue alone while a tab without scriptVersion is open', () => {
+    const now = minuteNow();
+    const keys = Object.fromEntries(Array.from({ length: 51 }, (value, index) => [`batch_${1000 + index}_k${index}`, { items: { [`/f${index}`]: { s: now } } }]));
+    const queue = outbox({ '/old1': { s: now } });
+    const storage = migrated({ ...keys, outbox_x: queue });
+    const browser = fakeBrowser();
+    fakeGm(storage, [], { browser, tab: { seenOutboxId: 'x' } });
+    const tab = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser });
+    syncTicks(tab)[0].callback();
+    assert.deepEqual(storage.outbox_x, queue);
+    assert.equal(batchKeys(storage).length, 2, 'the batch keys were folded into one');
 });
 
 const setupField = (tab, name) => findByAction(tab.body, `setup-${name}`);
