@@ -1,7 +1,7 @@
 # Buyee item-page recommendation framing
 
 Companion: [NOTE_Userscripts.md](NOTE_Userscripts.md).
-Separate, deferred work: [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md).
+Separate work: sync, [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).
 Date: 2026-10-26. Status: original framing implementation and offline validation complete; publish and the follow-on scroll-to-mark behavior remain pending.
 Repository: `.agent-tmp/userscripts`, relative to the workspace root.
 Paths below are repository-relative unless otherwise stated.

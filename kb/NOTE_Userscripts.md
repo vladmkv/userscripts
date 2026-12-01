@@ -3,9 +3,8 @@
 Source inspected: 2026-10-26. This describes implemented functionality, not proposed sync.
 Local repository: `.agent-tmp/userscripts`, relative to the workspace root.
 Public repository: https://github.com/vladmkv/userscripts.
-Sync background: [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).
-Latest sync implementation plan: [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md).
-Read the latest plan for sync decisions; the older note contains superseded proposals.
+Sync design and decisions (current): [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).
+Open sync tasks: [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md).
 
 ## Scope and Working Rules
 
@@ -174,10 +173,9 @@ Do not assume local source, origin tracking refs, GitHub main, and the installed
 
 ## Sync Boundary
 
-Supabase sync is planned, not implemented. Do not infer cloud readiness from the existence of notes.
-The newer plan changes storage, retention, delivery, and UI; it supersedes the earlier simple union-only proposal.
-For general feature work, preserve current behavior and avoid implementing that separate plan without approval.
-For sync work, read both companion documents, especially the decisions and gates in PLAN_UserscriptsSync.md.
+Supabase sync is implemented (highlighter 7.43-7.46, 2026-12-01); it changed storage, retention, delivery,
+and UI. For sync work, read NOTE_UserscriptsSync.md (design, decisions, operations) and
+PLAN_UserscriptsSync.md (open tasks); they supersede the storage descriptions in this note.
 
 ## Data Tools Design: Validate, Restore, Merge, Fix (agreed 2026-11-03, implemented uncommitted)
 

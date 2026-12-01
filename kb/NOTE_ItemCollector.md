@@ -2,7 +2,7 @@
 
 Captured 2026-11-17 from the user; not yet refined or planned. No implementation.
 Handoff and next steps: [PLAN_ItemCollector.md](PLAN_ItemCollector.md).
-Background on the earlier browser-sync design: [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).
+Browser sync design (separate track): [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).
 Existing userscripts: [NOTE_Userscripts.md](NOTE_Userscripts.md),
 repository `.agent-tmp/userscripts` (https://github.com/vladmkv/userscripts).
 
@@ -35,7 +35,7 @@ and "is this item already in my stream" is the deduplication check itself.
 | R10 | The collector runs autonomously, ideally in a headless browser session; its duty is rerunning queries periodically and updating the database/streams. |
 | R11 | Polling load stays comparable to the user's existing manual use: these pages are reloaded at least daily anyway. User assessment: daily automated reloads do not break terms or add load. Poll frequency is bounded per query. |
 | R12 | The browser highlighter's role changes: the user mainly consumes the output stream. The highlighter becomes secondary; its future use (for example showing what the user has not yet seen) is to be decided. |
-| R13 | No browser consumes collector data. Syncing seen items between the user's browsers is a separate track: [PLAN_UserscriptsManualSync.md](PLAN_UserscriptsManualSync.md). The collector database can therefore live on the home server, for example SQLite. |
+| R13 | No browser consumes collector data. Syncing seen items between the user's browsers is a separate track: [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md). The collector database can therefore live on the home server, for example SQLite. |
 
 ## Deferred (TODO)
 

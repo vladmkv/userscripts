@@ -1,7 +1,7 @@
 # Item Collector: Handoff Plan
 
 Companion: [NOTE_ItemCollector.md](NOTE_ItemCollector.md) (requirements, decisions, proposals, open questions).
-Related tracks: [PLAN_UserscriptsManualSync.md](PLAN_UserscriptsManualSync.md) (browser sync, separate),
+Related tracks: [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md) (browser sync, separate),
 [PLAN_UserscriptsIdentity.md](PLAN_UserscriptsIdentity.md) (marketplace plus ID; needed for the 35,000-ID import).
 Date: 2026-11-17. Status: requirements captured; planning not started; nothing implemented.
 

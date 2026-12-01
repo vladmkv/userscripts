@@ -1,7 +1,7 @@
 # Seen-Item Marketplace Identity Plan
 
 Companion: [NOTE_Userscripts.md](NOTE_Userscripts.md).
-Separate work: [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md).
+Separate work: sync, [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).
 Date: 2026-11-09. Status: draft for discussion; no source changes authorized.
 Repository: `.agent-tmp/userscripts`, relative to the workspace root.
 
@@ -68,7 +68,7 @@ An active legacy fallback would still hide an unrelated item when its raw ID mat
 9. [TODO] **high** Evaluate a flat registry with `<marketplace>/<id>` keys, e.g. `mercari/<id>`. `/` is excluded by `ID_PATTERN`, so prefixed keys cannot clash with legacy raw IDs; `:` is unsafe because ZenMarket IDs contain it. Reuses the write pipeline, pruning, panel count, and merge; restore still needs a format bump because old code rejects `/`. If adopted, simplifies tasks 2-4.
 10. [TODO] **high** Define the new-shop prompt: once per shop name despite 1.5 s scans and several unknown shops per page; behavior for that shop's items before approval and after rejection. The 23 colon IDs in the 2026-11-04 backup indicate unmapped ZenMarket shops occur in real use.
 11. [TODO] **medium** Drop the eBay prefix ambiguity from Decisions and Open Decisions: the 2026-11-04 backup has 0 `ebay_` entries, and eBay support shipped 2026-11-09, so all existing `ebay_` keys come from the eBay code and can be renamed directly.
-12. [TODO] **medium** Mark the sync plan default "Preserve raw IDs and their case; no marketplace-prefix migration" in [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md) as superseded by this plan.
+12. [TODO] **medium** Mark the sync plan default "Preserve raw IDs and their case; no marketplace-prefix migration" in [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md) as superseded by this plan. (2026-12-01: that plan text was replaced; the current sync design uses `<market>/<id>` keys with an empty market, D32 in [NOTE_UserscriptsSync.md](NOTE_UserscriptsSync.md).)
 13. [TODO] **medium** Verify the installed script and real selectors on authorized representative pages; offline VM tests alone do not prove Tampermonkey behavior. Obtain separate approval before installation, commit, or push.
 14. [TODO] **low** Remove stale references to the resolved missing-shop question. Note that `buyeeItemSeen` has no listener in this repository, so preserving it is cheap.
 
