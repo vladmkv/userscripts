@@ -30,6 +30,7 @@
 // @connect      supabase.co
 // @connect      127.0.0.1
 // @connect      localhost
+// @connect      raw.githubusercontent.com
 // ==/UserScript==
 
 (function() {
@@ -77,6 +78,14 @@
     const BLINK_MAX_MS = 1000;
     const ALARM_EMOJIS = ['\u{1F534}', '\u{1F535}'];
     const SCRIPT_VERSION = typeof GM_info !== 'undefined' ? GM_info.script.version : 'unknown version';
+    // The update reminder reads the header of the published file (task 42); the same file as @updateURL.
+    const UPDATE_URL = 'https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js';
+    const UPDATE_CHECK_KEY = 'update_check';
+    const UPDATE_CHECK_AT_KEY = 'update_check_at';
+    const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
+    const UPDATE_CHECK_TICK_MS = 60000;
+    const UPDATE_TIMEOUT_MS = 15000;
+    const UPDATE_HINT = 'Tampermonkey: Check for userscript updates';
     const SYNC_URL_KEY = 'sync_url';
     const SYNC_PUBLISHABLE_KEY_KEY = 'sync_publishable_key';
     const SYNC_SESSION_KEY = 'sync_session';
@@ -731,6 +740,83 @@
         };
     }
 
+    // Numeric dotted compare ("7.10" is above "7.9"): -1, 0 or 1; null when either is not a dotted number.
+    function compareVersions(left, right) {
+        const parse = text => (typeof text === 'string' && /^\d+(?:\.\d+)*$/.test(text) ? text.split('.').map(Number) : null);
+        const a = parse(left);
+        const b = parse(right);
+        if (!a || !b) return null;
+        for (let index = 0; index < Math.max(a.length, b.length); index++) {
+            const difference = (a[index] ?? 0) - (b[index] ?? 0);
+            if (difference !== 0) return Math.sign(difference);
+        }
+        return 0;
+    }
+
+    // Update reminder (task 42): any tab reads the header of the published file when the last check is 6 h old.
+    // update_check_at is written before the request, so other tabs wait; a lost update only causes one more check.
+    // A failure goes only to the log and never touches sync.
+    function createUpdateCheck(gm, trace, url) {
+        function parseHeader(text) {
+            const header = text.split('// ==/UserScript==')[0];
+            const field = name => new RegExp(`^//\\s*@${name}\\s+(\\S+)\\s*$`, 'm').exec(header)?.[1] ?? null;
+            const latest = field('version');
+            const minVersion = field('sync-min-version');
+            if (compareVersions(latest, latest) === null) return null;
+            return { latest, minVersion: compareVersions(minVersion, minVersion) === null ? null : minVersion };
+        }
+
+        function failed(reason) {
+            trace(`update check failed: ${reason}`);
+        }
+
+        function answered(response) {
+            const ok = response.status === 200 || response.status === 206;
+            const found = ok ? parseHeader(String(response.responseText ?? '')) : null;
+            if (!found) {
+                failed(ok ? 'no @version in the file' : `HTTP ${response.status}`);
+                return;
+            }
+            gm.setValue(UPDATE_CHECK_KEY, { at: Date.now(), ...found });
+            trace(`update check: latest ${found.latest}${found.minVersion ? `, sync needs ${found.minVersion}` : ''}`);
+        }
+
+        function run() {
+            try {
+                const age = Date.now() - gm.getValue(UPDATE_CHECK_AT_KEY, 0);
+                if (age >= 0 && age < UPDATE_CHECK_MS) return;
+                gm.setValue(UPDATE_CHECK_AT_KEY, Date.now());
+                trace(`update check: ${url}`);
+                gm.xmlhttpRequest({
+                    method: 'GET',
+                    url,
+                    headers: { Range: 'bytes=0-4095' },
+                    timeout: UPDATE_TIMEOUT_MS,
+                    onload: response => {
+                        try {
+                            answered(response);
+                        } catch (error) {
+                            failed(error?.message || error);
+                        }
+                    },
+                    onerror: () => failed('network error'),
+                    ontimeout: () => failed('timed out')
+                });
+            } catch (error) {
+                failed(error?.message || error);
+            }
+        }
+
+        // From storage, so every tab shows the same line.
+        function updateText() {
+            const latest = gm.getValue(UPDATE_CHECK_KEY, null)?.latest;
+            if (compareVersions(latest, SCRIPT_VERSION) !== 1) return '';
+            return `Update available: ${latest} (this tab runs ${SCRIPT_VERSION}) - ${UPDATE_HINT}`;
+        }
+
+        return { run, updateText };
+    }
+
     class SyncError extends Error {
         constructor(message, retry = true, status = 0, pause = false) {
             super(message);
@@ -773,7 +859,8 @@
             return { url: url.replace(/\/+$/, ''), key };
         }
 
-        // Every HTTP request of the script goes through here, so the metrics see all of them; kind names the counters.
+        // Every sync request goes through here, so the metrics see all of them; kind names the counters. The update
+        // check (createUpdateCheck) is the only other request of the script.
         function supabaseRequest(target, path, body, token, kind) {
             return new Promise((resolve, reject) => {
                 const headers = { 'Content-Type': 'application/json', apikey: target.key };
@@ -1018,11 +1105,22 @@
             return olderTabOpen ? keys.filter(key => !key.startsWith(OUTBOX_PREFIX)) : keys;
         }
 
+        // A published @sync-min-version above this version stops every request; stored by the update check (task 42).
+        function tooOldText() {
+            const minVersion = gm.getValue(UPDATE_CHECK_KEY, null)?.minVersion;
+            if (compareVersions(SCRIPT_VERSION, minVersion) !== -1) return '';
+            return `This script version is too old for sync: update to ${minVersion} or newer (${UPDATE_HINT})`;
+        }
+
         // One round (D67): read the batch keys, send them, pull, write a cache part, then delete exactly the keys
         // read; keys written meanwhile wait for the next round. A paused sync only pulls.
         async function runRound(reason, { pullAlways = false, send = true } = {}) {
             const target = settings();
             if (!target) return;
+            if (tooOldText()) {
+                trace(`round (${reason}) skipped: this script version is too old for sync`);
+                return;
+            }
             if (roundInFlight) {
                 trace(`round (${reason}) waits: a round is in flight`);
                 if (reason !== 'tick') queuedRound = [reason, { pullAlways, send }];
@@ -1067,7 +1165,7 @@
         // A tab that is not the leader writes nothing (I1): pulled rows stay in memory, errors only go to the log.
         async function pullIntoMemory() {
             const target = settings();
-            if (!target) return;
+            if (!target || tooOldText()) return;
             try {
                 const pulled = await pullChanges(target, 'pullLoad');
                 store.applyServerRows(pulled.items, pulled.cursor, pulled.database, false);
@@ -1086,13 +1184,13 @@
             });
         }
 
-        // Every 3 s: the leader sends while batch keys exist; without a server, or paused, it only folds many keys.
+        // Every 3 s: the leader sends while batch keys exist; without a server, paused, or too old, it only folds many keys.
         function syncTick() {
             decideLeader(isLeader => {
                 if (!isLeader || roundInFlight) return;
                 const keys = sendableKeys();
                 if (keys.length === 0) return;
-                if (!settings() || gm.getValue(SYNC_PAUSED_KEY, '')) {
+                if (!settings() || gm.getValue(SYNC_PAUSED_KEY, '') || tooOldText()) {
                     if (keys.length > LOCAL_FOLD_KEYS) store.foldBatches(keys);
                     return;
                 }
@@ -1135,6 +1233,8 @@
 
         // From storage only, so every tab shows the same line (I6).
         function statusLine() {
+            const tooOld = tooOldText();
+            if (tooOld) return { text: tooOld, className: 'pending' };
             const count = store.unsentCount();
             const error = gm.getValue(SYNC_LAST_ERROR_KEY, '');
             if (error) return { text: `${count > 0 ? `Sync: ${count} not sent - ${error}` : `Sync: ${error}`}${retryText()}`, className: 'pending' };
@@ -1158,6 +1258,7 @@
 
         function summaryText(target) {
             if (!target) return { text: 'Sync - not set up', className: '' };
+            if (tooOldText()) return { text: 'Sync - paused', className: 'pending' };
             if (gm.getValue(SYNC_LAST_ERROR_KEY, '')) return { text: `Sync - failed${retryText()}`, className: 'pending' };
             const lastOk = gm.getValue(SYNC_LAST_OK_KEY, 0);
             if (!lastOk) return { text: 'Sync - ready', className: '' };
@@ -1280,6 +1381,12 @@
     metrics.prune();
     const store = createStore(gm, trace, metrics);
     const sync = createSync(store, gm, trace, pageHasFocus, metrics);
+    // Tampermonkey's own update URL first, so the reminder follows a moved @updateURL.
+    const updateInfo = typeof GM_info !== 'undefined' ? GM_info : null;
+    const updateUrl = [updateInfo?.scriptUpdateURL, updateInfo?.script?.updateURL, updateInfo?.script?.downloadURL]
+        .find(url => typeof url === 'string' && /^https?:\/\//.test(url)) || UPDATE_URL;
+    const updates = createUpdateCheck(gm, trace, updateUrl);
+    updates.run();
     store.on('ready', () => {
         trace.setTab(store.tabId());
         metrics.setTab(store.tabId());
@@ -1774,6 +1881,8 @@
         const versionWarning = document.createElement('p');
         versionWarning.className = 'pending';
         versionWarning.hidden = true;
+        const updateNotice = document.createElement('p');
+        updateNotice.hidden = true;
         const sendAllButton = createButton('Send all', 'send-all', () => sync.sendAll());
         sendAllButton.hidden = true;
         const toggle = createButton('Show hidden items', 'toggle-hidden', toggleHiddenItems);
@@ -1853,16 +1962,16 @@
         [metricsCopy, metricsDownload].forEach(button => { button.className = 'small'; });
         metricsMenu.append(metricsSummary, metricsView, metricsCopy, metricsDownload);
         metricsMenu.addEventListener('toggle', renderMetricsView);
-        [total, hidden, pending, storageWarning, countdown, hideWarning, versionWarning, syncStatus, dbWarning, backupReminder, signedIn, syncReceived, syncChecked, setupMessage,
+        [total, hidden, pending, storageWarning, countdown, hideWarning, versionWarning, updateNotice, syncStatus, dbWarning, backupReminder, signedIn, syncReceived, syncChecked, setupMessage,
             storageView, metricsView].forEach(makeCopyable);
-        panel.append(total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, versionWarning, syncStatus, sendAllButton, toggle);
+        panel.append(total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, versionWarning, updateNotice, syncStatus, sendAllButton, toggle);
         const reloadToggle = isEbaySearch() ? createButton('Enable auto refresh', 'toggle-auto-refresh', toggleEbayAutoReload) : null;
         if (reloadToggle) panel.append(reloadToggle);
         panel.append(startAtTopToggle, syncMenu, dataMenu, storageMenu, metricsMenu, move);
         root.append(style, panel);
         document.body.append(host);
         panelElements = {
-            host, total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, versionWarning, syncStatus, sendAllButton, toggle,
+            host, total, hidden, pending, storageWarning, countdown, hideWarning, dbWarning, backupReminder, backupNow, versionWarning, updateNotice, syncStatus, sendAllButton, toggle,
             reloadToggle, startAtTopToggle, move, syncSummary, signedIn, syncReceived, syncChecked, setupInputs, signInButton, signOutButton, setupMessage,
             storageMenu, storageView, storageCopy, verboseToggle, metricsMenu, metricsView, metricsCopy
         };
@@ -2086,6 +2195,9 @@
         const versionText = sync.versionText();
         panelElements.versionWarning.hidden = !versionText;
         panelElements.versionWarning.textContent = versionText;
+        const updateText = updates.updateText();
+        panelElements.updateNotice.hidden = !updateText;
+        panelElements.updateNotice.textContent = updateText;
         panelElements.syncStatus.hidden = !status;
         panelElements.sendAllButton.hidden = !status;
         if (status) {
@@ -2424,6 +2536,7 @@
     });
     setInterval(runStateEngineSafely, 1500);
     setInterval(sync.tick, SYNC_TICK_MS);
+    setInterval(function checkForUpdate() { updates.run(); }, UPDATE_CHECK_TICK_MS);
     setInterval(function writeMetrics() { metrics.write(false); }, METRICS_CHECK_MS);
     store.start(pageHasFocus());
     if (isSearchPage() && (!isEbaySearch() || ebayAutoReload)) scheduleAutoReload(randomBetween(RELOAD_MIN_MS, RELOAD_MAX_MS));

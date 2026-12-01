@@ -571,7 +571,7 @@ Invariants (each with a test that fails when the rule is broken):
 
 | # | Invariant |
 | --- | --- |
-| I1 | Batch keys are created only by a scan or a click in a visible tab, by Restore, or by the leader's fold. A tab that is not the leader writes nothing else. |
+| I1 | Batch keys are created only by a scan or a click in a visible tab, by Restore, or by the leader's fold. A tab that is not the leader writes nothing else (exceptions without item data: its own verbose log and metrics keys, task 41; `update_check_at` and `update_check` when it runs the update check, task 42). |
 | I2 | A batch key is written once and never changed. |
 | I3 | Only the leader sends, pulls, writes the cache and deletes batch keys. |
 | I4 | Every known item is at all times in a batch key or in the cache (send, pull, write cache, then delete). |

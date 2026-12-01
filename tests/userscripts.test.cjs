@@ -1350,6 +1350,152 @@ test('mixed versions: the local fold leaves a 7.42 queue alone while a tab witho
     assert.equal(batchKeys(storage).length, 2, 'the batch keys were folded into one');
 });
 
+// Answers the update check (a GET of the published file) with { status, text }, 'error' or 'timeout'.
+function fakeUpdateSite(answer) {
+    const site = { answer, requests: [] };
+    site.request = details => {
+        site.requests.push(details);
+        const reply = site.answer;
+        Promise.resolve().then(() => {
+            if (reply === 'error') details.onerror?.({ error: 'offline' });
+            else if (reply === 'timeout') details.ontimeout?.({});
+            else details.onload?.({ status: reply.status, responseText: reply.text, responseHeaders: '' });
+        });
+        return { abort() {} };
+    };
+    return site;
+}
+const publishedFile = (version, minVersion) => [
+    '// ==UserScript==', '// @name         Cross-Market Seen Item Highlighter', `// @version      ${version}`,
+    ...(minVersion ? [`// @sync-min-version ${minVersion}`] : []), '// ==/UserScript==', '', '(function() {'
+].join('\r\n');
+const published = (version, minVersion) => ({ status: 206, text: publishedFile(version, minVersion) });
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const HOUR_MS = 60 * 60 * 1000;
+const UPDATE_URL = /@updateURL\s+(\S+)/.exec(highlighter)[1];
+const updateLine = latest => `Update available: ${latest} (this tab runs ${highlighterVersion}) - Tampermonkey: Check for userscript updates`;
+const TOO_OLD = minVersion => `This script version is too old for sync: update to ${minVersion} or newer (Tampermonkey: Check for userscript updates)`;
+const checkForUpdate = tab => pendingIntervals(tab, 'checkForUpdate')[0].callback();
+
+test('update reminder: a newer published version shows a line in every tab; the same version shows none', async () => {
+    const site = fakeUpdateSite(published('999.1'));
+    const storage = migrated();
+    const browser = fakeBrowser();
+    const first = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, update: site });
+    await settle();
+    assert.equal(site.requests.length, 1);
+    const [request] = site.requests;
+    assert.equal(request.method, 'GET');
+    assert.equal(request.url, UPDATE_URL, 'the @updateURL when Tampermonkey gives none');
+    assert.deepEqual({ ...request.headers }, { Range: 'bytes=0-4095' });
+    assert.equal(request.timeout, 15000);
+    assert.deepEqual({ ...storage.update_check, at: 0 }, { at: 0, latest: '999.1', minVersion: null });
+    first.tick();
+    assert.ok(panelText(first.body).includes(updateLine('999.1')));
+    const second = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, update: site, hasFocus: false });
+    await settle();
+    assert.equal(site.requests.length, 1, 'the second tab does not check again');
+    assert.ok(panelText(second.body).includes(updateLine('999.1')), 'the line comes from storage');
+
+    const same = fakeUpdateSite(published(highlighterVersion));
+    const current = scan(neokyoUrl, neokyoItem('m1'), false, false, migrated(), false, { update: same, gmInfo: { scriptUpdateURL: 'https://example.com/own.user.js' } });
+    await settle();
+    current.tick();
+    assert.equal(same.requests[0].url, 'https://example.com/own.user.js', 'Tampermonkey\'s update URL comes first');
+    assert.equal(current.storage.update_check.latest, highlighterVersion);
+    assert.equal(panelText(current.body).some(text => text.startsWith('Update available')), false);
+});
+
+test('update reminder: a failed check (HTTP 404, network error, timeout, no version) shows nothing and leaves sync alone', async t => {
+    const clock = { ms: Date.now() };
+    const server = await newServer(t, { now: () => clock.ms });
+    const site = fakeUpdateSite({ status: 404, text: '404: Not Found' });
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { update: site, now: () => clock.ms });
+    for (const answer of ['error', 'timeout', { status: 200, text: '<html>moved</html>' }, null]) {
+        await settle();
+        tab.tick();
+        assert.equal(storage.update_check, undefined);
+        assert.equal(panelText(tab.body).some(text => text.startsWith('Update available') || text.startsWith('This script')), false);
+        assert.equal(storage.sync_last_error, undefined);
+        assert.equal(storage.sync_paused, undefined);
+        if (!answer) break;
+        site.answer = answer;
+        clock.ms += 6 * HOUR_MS;
+        checkForUpdate(tab);
+    }
+    assert.equal(site.requests.length, 4);
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884'], 'sync works as before');
+    tab.tick();
+    assert.match(syncStatus(tab), /^Sync: all sent/);
+});
+
+test('update reminder: checked at load and then at most every 6 h by any tab; the time is kept in update_check_at', async () => {
+    const clock = { ms: Date.now() };
+    const site = fakeUpdateSite(published('999.1'));
+    const storage = migrated();
+    const browser = fakeBrowser();
+    const first = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, update: site, now: () => clock.ms });
+    await settle();
+    assert.equal(storage.update_check_at, clock.ms);
+    const checkedAt = clock.ms;
+    clock.ms += HOUR_MS;
+    checkForUpdate(first);
+    const second = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser, update: site, now: () => clock.ms, hasFocus: false });
+    clock.ms = checkedAt + 6 * HOUR_MS - 1;
+    checkForUpdate(first);
+    checkForUpdate(second);
+    await settle();
+    assert.equal(site.requests.length, 1, 'not again within 6 h');
+    assert.deepEqual(second.writes.filter(key => key.startsWith('update_')), [], 'only the checking tab writes the time');
+    clock.ms += 1;
+    checkForUpdate(second);
+    checkForUpdate(first);
+    await settle();
+    assert.equal(site.requests.length, 2, 'again after 6 h, once');
+    assert.equal(storage.update_check_at, clock.ms);
+    assert.equal(storage.update_check.at, clock.ms);
+});
+
+test('update reminder: a @sync-min-version above this version pauses sync with a red line; an update check that lowers it resumes', async t => {
+    const clock = { ms: Date.now() };
+    const server = await newServer(t, { now: () => clock.ms });
+    const site = fakeUpdateSite(published('999.1', '999.0'));
+    const storage = syncStorage(server);
+    const tab = await syncScan(server, storage, { update: site, now: () => clock.ms });
+    await settle();
+    tab.tick();
+    assert.equal(storage.update_check.minVersion, '999.0');
+    const line = panelText(tab.body).find(text => text.startsWith('This script'));
+    assert.equal(line, TOO_OLD('999.0'));
+    const node = tab.body.children[0].shadowRoot.children.find(child => child.tag === 'section').children
+        .find(child => child.tag === 'p' && child.textContent === line);
+    assert.equal(node.className, 'pending');
+    assert.ok(panelText(tab.body).includes(updateLine('999.1')));
+    assert.equal(batchKeys(storage).length, 1);
+    await sendNow(tab, server);
+    findByAction(tab.body, 'send-all').listeners.click();
+    tab.gainFocus();
+    await server.idle();
+    const reloaded = scan(neokyoUrl, neokyoItem('m1'), false, false, storage, false, { browser: fakeBrowser(), server, update: site, now: () => clock.ms });
+    await server.idle();
+    assert.deepEqual(server.requests, [], 'nothing is sent or pulled, also at load');
+    assert.equal(batchKeys(storage).length, 1, 'the items wait');
+    assert.equal(storage.sync_paused, undefined, 'the pause is not stored as a sync pause');
+    reloaded.tick();
+    assert.equal(panelText(reloaded.body).find(text => text.startsWith('This script')), TOO_OLD('999.0'));
+
+    site.answer = published('999.1', highlighterVersion);
+    clock.ms += 6 * HOUR_MS;
+    checkForUpdate(tab);
+    await settle();
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884']);
+    tab.tick();
+    assert.match(syncStatus(tab), /^Sync: all sent/);
+});
+
 const setupField = (tab, name) => findByAction(tab.body, `setup-${name}`);
 function fillSetup(tab, server, values = {}) {
     const all = { url: server.url, key: server.key, email: server.email, password: server.password, ...values };
@@ -1384,7 +1530,7 @@ test('setup: signing in stores the settings and session, clears the password, pu
     await sendNow(tab, server);
     assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mBefore', '/other'], 'items recorded before the sign-in are sent too');
     assert.deepEqual(batchKeys(storage), []);
-    assert.equal(before.writes.filter(key => !key.startsWith('batch_')).length, 0);
+    assert.equal(before.writes.filter(key => !key.startsWith('batch_') && key !== 'update_check_at').length, 0);
     tab.tick();
     assert.match(syncSummary(tab).textContent, /^Sync - /);
     assert.equal(findByAction(tab.body, 'sign-out').hidden, false);
@@ -2690,10 +2836,11 @@ test('newly seen items go to one new batch key per scan; other keys are left alo
     const item = 'https://neokyo.com/en/product/mercari/m42470092884';
     const otherTab = { items: { '/fromOtherTab': { s: minuteNow() } } };
     const result = scan(url, item, false, true, migrated({ batch_1_other: structuredClone(otherTab) }));
-    assert.equal(result.writes.length, 1);
-    assert.match(result.writes[0], /^batch_/);
+    const itemWrites = () => result.writes.filter(key => key !== 'update_check_at');
+    assert.equal(itemWrites().length, 1);
+    assert.match(itemWrites()[0], /^batch_/);
     result.tick();
-    assert.equal(result.writes.length, 1, 'a scan without new items writes nothing');
+    assert.equal(itemWrites().length, 1, 'a scan without new items writes nothing');
     assert.deepEqual(result.storage.batch_1_other, otherTab);
 });
 

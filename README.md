@@ -39,6 +39,15 @@ Tampermonkey periodically checks the update URL. Published changes must incremen
 the script's `@version`. Reload site tabs after installing an update. These
 user-owned scripts are not affiliated with the supported websites.
 
+The highlighter (7.46 and later) also reads the first 4 KB of its own update URL at most
+every 6 h and shows "Update available: <version> (this tab runs <version>) - Tampermonkey:
+Check for userscript updates" when a newer `@version` is published. An optional
+`// @sync-min-version x.y` line in the published header pauses sync in older versions with a
+red line until they are updated. A failed check (offline, private repository) shows nothing.
+While tabs of different script versions are open, the panel shows "Reload all tabs: different
+script versions open", and 7.42 queues (`outbox_*`) are not sent or deleted while a tab of
+7.45 or older is open.
+
 ## Seen Item Highlighter
 
 Uses one Tampermonkey store across Buyee, ZenMarket, Neokyo and eBay. Search cards
