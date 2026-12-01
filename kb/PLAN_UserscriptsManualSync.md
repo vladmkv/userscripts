@@ -1703,6 +1703,10 @@ Dated history; later entries may supersede earlier ones. The Decisions table is 
   item pages too), O-i (keep B). Accepted limitation: items seen on one PC shortly before its browser closes,
   or while offline, look new on another PC until sent. Correction: item pages do record seen items (Buyee
   recommendation cards, the ZenMarket item itself). All open questions of "Current design" are decided.
+- 2026-12-01: Real project rebuilt by the user: `drop-all.sql` plus the new `schema.sql` (database id
+  `ce1995b0`), check 12 of 12 passed; populated from `seen-items-backup-2026-11-30T12-38-34-640Z.json`:
+  43,253 items sent in 9 requests, server has every valid item; 1 hide mark in the file was not sent (the
+  user re-clicks it). Seen times from 7.42 are roughly last-seen times (re-encounters refreshed them).
 - 2026-11-29: Contract test (task 26) run by the user on the real Supabase project (Free plan, test user,
   `node --use-system-ca tools\real-project-check\contract.mjs`): "All 10 checks passed." No statement
   timeout. The test user is to be deleted in the dashboard (the user confirms). Handoff next step 1 done.
