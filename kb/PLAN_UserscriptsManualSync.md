@@ -1442,6 +1442,19 @@ token, and network-error cases.
     hidden while sync is set up, shows no error, and a round succeeded within a day (`sync_last_round_at`, written
     by the leader after every successful round; cleared by Reset local data). Test first (1 new test, failed
     before); mutation checks: dropping the error check or the age check each fail it. 251 tests pass.
+41. [TODO] **high** (user, 2026-12-01) Two Sync-group lines and usage metrics, highlighter 7.45.
+    (a) Lines `Received: N items at HH:MM` (last successful round that pulled rows this round did not send,
+    i.e. seen or clicked elsewhere; storage key `sync_last_received` `{ at, count }`, leader only) and
+    `Checked: HH:MM` (`sync_last_round_at`). (b) Metrics for real use, aimed at redundant transfer and long
+    waits: per tab and day in memory, written by that tab to its own key `metrics_<YYYYMMDD>_<tab id>` at most
+    once a minute and when the page is hidden or left (an exception to I1 like the verbose log: no item data,
+    one writer per key); keys older than 30 days are deleted at load. Counters: requests by kind (push_seen,
+    set_mark, pull in a round, pull at load in a non-leader, session refresh) with bytes up and down; pulls with
+    0 rows; echo rows (own sent items pulled back); unchanged entries (sent but not pulled back: the server
+    already had them); `set_mark` answered null; request time sum, max and count over 2 s; failed rounds and
+    retries; unsent age (time from batch key write to its deletion: sum, max); new items, clicks, batch keys
+    written, folds (batch and cache) with cache-fold time; rounds by reason. Panel: a Metrics group with today
+    and the last 7 days summed over tabs, Copy and Download (JSON).
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
