@@ -1,5 +1,5 @@
 -- Seen-item sync schema for Supabase (Postgres). Paste into the Supabase SQL editor once.
--- Design and decisions: kb/PLAN_UserscriptsManualSync.md ("Per-record Sync Design", D41-D47).
+-- Design and decisions: kb/NOTE_UserscriptsSync.md (server section, decisions D41-D69).
 -- Tests: tests/sql.test.mjs runs this file in PGlite with a small Supabase emulation.
 
 create table public.sync_user (

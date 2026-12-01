@@ -4,7 +4,7 @@ import { createFakeSupabase } from './supabase-fake.mjs';
 
 // The exact RPC calls of every released client from 7.43 on, run against the current supabase/schema.sql
 // (PGlite with the Supabase role emulation; arguments by name as PostgREST passes them). A failing case means
-// a breaking server change, which needs the user's approval (kb/PLAN_UserscriptsManualSync.md, "Compatibility
+// a breaking server change, which needs the user's approval (kb/NOTE_UserscriptsSync.md, "Compatibility
 // rules"). A new client release adds its call shapes here.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isInteger = value => Number.isInteger(value);

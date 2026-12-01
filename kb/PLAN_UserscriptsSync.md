@@ -29,6 +29,12 @@ commit per step; no push, cloud change or real-project run without the user's ap
     Also: does a hidden search tab whose whole list fits the window record items at its auto-reload through
     the bottom sweep (I1 has no visibility check)? Check: at most one tab claims to lead except for a moment
     at a switch; every page starts at the top; the hidden-tab question answered with a count.
+    Simplified 2026-12-01: no separate check script; the 7.46 panel is enough (Storage group line
+    `this tab <id>: leader | not leader`, verbose log). Steps given to the user: A F5 on a scrolled search page;
+    B auto-reload of a scrolled page (no burst of `scan: wrote batch_` without scrolling); C browser restart with
+    restored tabs (the case where the script may run too late); D two tabs, roles swap with focus; E two
+    windows, scroll the unfocused one: it records, the leader sends within about 3 s; F another app: the last
+    focused tab stays leader.
 39. [TODO] **medium** Rest of the simulation task: run the model's hard cases against the real client in the
     test harness (`fakeBrowser()`, fake Supabase): focus switches, two leaders during a slow round, lost
     answers, offline periods, browser restart with leftover batch keys; add the missing I7 test (warning line
