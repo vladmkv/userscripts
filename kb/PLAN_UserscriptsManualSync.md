@@ -1505,7 +1505,7 @@ token, and network-error cases.
     counters (`pushSeenCount`, `pullLoadEmpty`, `echoRows`, `unsentAgeMaxMs`...), missing = 0; names with `Max` keep
     the maximum. Also counted: `signIn*` requests, `sentEntries`, `receivedRows`. Report: `node tools/metrics-report/
     report.mjs [--json] <files>` merges by browser and day (same tab in two downloads: larger value per counter).
-42. [TODO] **high** Version safety (user, 2026-12-01: several workstations; no breaking change without approval;
+42. [DONE 2026-12-01, highlighter 7.46] Version safety (user, 2026-12-01: several workstations; no breaking change without approval;
     a check on clients). Findings (from the code, not run against old versions):
     - Across workstations only the server API is shared. Clients up to 7.42 call `set_mark` without `click_time`;
       the new function has no default for it, so PostgREST is expected to answer 404 (no matching function; not
@@ -1538,6 +1538,23 @@ token, and network-error cases.
     silent. If the source goes private, Tampermonkey's own auto-update also needs a public update URL: publish
     only the built `.user.js` somewhere public (a releases repository, GitHub Pages, a public Supabase Storage
     object) and point `@updateURL`/`@downloadURL` and `@connect` there; the reminder follows automatically.
+    Outcome: commits `08efe91` (section "Compatibility rules" and
+    `tests/client-contract.test.mjs`: the 7.45 calls `push_seen`, `set_mark` with `click_time`, repeat, unmark,
+    `pull` since 0 and since the cursor, by name against `schema.sql`; a renamed parameter gives HTTP 404 and fails
+    it), `5e4becb` (tab object `scriptVersion`; every tab looks at `GM_getTabs` at each tick, at focus and at Send
+    all; line "Reload all tabs: different script versions open" (red); while an open tab object has no
+    `scriptVersion`, rounds, ticks and the local fold leave `outbox_*` alone), `c255ef8` (update reminder: at load
+    and every 60 s when `update_check_at` is 6 h old, GET with `Range: bytes=0-4095`, 15 s timeout, URL from
+    `GM_info.scriptUpdateURL` / `script.updateURL` / `script.downloadURL`, else the `@updateURL`; `update_check`
+    `{ at, latest, minVersion }`; line "Update available: <latest> (this tab runs <own>) - Tampermonkey: Check for
+    userscript updates"; a higher `@sync-min-version` makes the sync status line red "This script version is too old
+    for sync: update to <min> or newer (Tampermonkey: Check for userscript updates)", the Sync group title
+    "Sync - paused", and skips every round and load pull; `sync_paused` is not used because a successful pull
+    clears it; `@connect raw.githubusercontent.com`; README paragraph; I1 notes the update keys as an exception).
+    Tests 263 -> 271 green (1 contract, 3 mixed-version, 4 update reminder; 2 adjusted to ignore `update_check_at`
+    in write lists). Mutations 6 of 6 caught: delete `outbox_*` with an old tab open (2 tests fail), a tab without
+    `scriptVersion` as the same version (3), update line for an equal version (2), no 6 h limit (4), a check
+    failure sets the sync error (4), no min-version pause (1). Not pushed: the user pushes 7.46 (no server change).
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
