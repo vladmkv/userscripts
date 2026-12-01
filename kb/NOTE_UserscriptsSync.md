@@ -338,14 +338,14 @@ Each has tests; names are test titles in `tests/userscripts.test.cjs` unless ano
 | # | Invariant | Tested by |
 | --- | --- | --- |
 | I1 | Item data is written only as new batch keys (by a scan, an eye click, Send all, Restore, the leader's fold, the one-time migration) and as cache parts by the leader. A tab that is not the leader writes no other item data. Exceptions without item data: user actions in that tab (settings, sign-in, Back up time, toggles, Reset local data), its own tab object, its own verbose log and metrics keys, `update_check_at` and `update_check`, the Buyee cleanup marker. Note: scans run in hidden tabs too; the code has no visibility check (task 37). | "leader: a tab that is not the leader keeps the rows of its load pull in memory only"; "restore works while other tabs are open and writes nothing but its new batch key"; "metrics: each tab writes only its own key ..." |
-| I2 | A batch key is written once and never changed. | "write-once: scans, clicks and folds each write a new batch key and no batch key is written twice"; "newly seen items go to one new batch key per scan; other keys are left alone"; `tests/batch-model-sim.test.mjs` checks it at every storage write |
-| I3 | Only the leader sends, pulls into storage, writes cache parts and deletes keys. | "leader: the focused tab leads; another tab sends nothing, writes no cache part, and leads once it gets focus"; "leader: with no script tab focused, the open tab focused last leads; when it closes, the next one does"; "round: a round asked for while one is in flight runs right after it, but only while the tab still leads" |
-| I4 | Every known item is at all times in a batch key or a cache part (write first, delete after). Exception: the items of the current scan, and items whose batch write failed, are in that tab's memory only until the next scan. | "round: a batch key written while the round waits for the server is kept ..."; "round: a failure folds the keys it read into one new key ..."; "round: a fold whose write fails keeps every key it read"; "cache fold: above 8 parts the leader writes their union as one part first, then deletes them"; "cache fold: a fold whose write fails deletes no part ..."; batch-model-sim |
+| I2 | A batch key is written once and never changed. | "write-once: scans, clicks and folds each write a new batch key and no batch key is written twice"; "newly seen items go to one new batch key per scan; other keys are left alone"; `tests/batch-model-sim.test.mjs` and `tests/real-client-sim.test.mjs` check it at every storage write |
+| I3 | Only the leader sends, pulls into storage, writes cache parts and deletes keys. | "leader: the focused tab leads; another tab sends nothing, writes no cache part, and leads once it gets focus"; "leader: with no script tab focused, the open tab focused last leads; when it closes, the next one does"; "round: a round asked for while one is in flight runs right after it, but only while the tab still leads"; real-client-sim |
+| I4 | Every known item is at all times in a batch key or a cache part (write first, delete after). Exception: the items of the current scan, and items whose batch write failed, are in that tab's memory only until the next scan. | "round: a batch key written while the round waits for the server is kept ..."; "round: a failure folds the keys it read into one new key ..."; "round: a fold whose write fails keeps every key it read"; "cache fold: above 8 parts the leader writes their union as one part first, then deletes them"; "cache fold: a fold whose write fails deletes no part ..."; batch-model-sim; real-client-sim |
 | I5 | Any tab may read any key. | "store: works without a page; two tabs share items through storage"; "items written by another tab after load count as stored and are not marked again" |
 | I6 | The status line comes from storage only and is the same in every tab. | "status line: from storage only and the same in every tab: ..." |
 | I7 | A tab that runs a round without being the leader writes the line `warning: round (<reason>) in a tab that is not the leader` to its verbose log (a bug self-check, not shown to the user). | "I7: a round in a tab that is not the leader writes a warning line to that tab's verbose log" |
 | I8 | Every server write is repeat-safe and order-independent: `push_seen` keeps the earlier seen time, `set_mark` the later click; a duplicate or late send changes nothing. | `tests/sql.test.mjs`: "push inserts, keeps the earlier (first seen) time ...", "set_mark: the later click wins ...", "a late click from another browser never undoes a newer one, whatever the arrival order"; `tests/real-project-contract.test.mjs`; batch-model-sim mutations `last-seen-time`, `no-click-time` |
-| I9 | Only never-seen items and eye clicks are recorded (D66). | "items already known at page load are not recorded or sent again; new items and clicks still are" |
+| I9 | Only never-seen items and eye clicks are recorded (D66). | "items already known at page load are not recorded or sent again; new items and clicks still are"; real-client-sim |
 
 ## 9. Compatibility rules (task 42, user 2026-12-01)
 
@@ -491,16 +491,17 @@ Tampermonkey's update and the reminder need a public file URL elsewhere (task 43
 
 | Tool | Command | Use |
 | --- | --- | --- |
-| Tests | `npm install` once, then `npm test` (271 tests on 2026-12-01, about 20 s; filter output with `'^\S+ (tests|pass|fail|todo) \d+'`) | never calls Supabase |
+| Tests | `npm install` once, then `npm test` (280 tests on 2026-12-01, about 20 s; filter output with `'^\S+ (tests|pass|fail|todo) \d+'`) | never calls Supabase |
 | Stand-in | `npm run supabase-local` (127.0.0.1:54321, key `local-publishable-key`, `me@example.com` / `local-password`; data in `tools/supabase-local/data`, git-ignored; `/__mock/offline/on`, `/__mock/offline/off`, `/__mock/status`) | try sync in Chrome without a cloud project |
 | Model simulation | `node tools/batch-model-sim/sim.mjs [--seeds 50] [--minutes 30] [--profile normal|stress] [--browsers 2] [--mutation name]`; mutations `delete-before-confirm`, `last-seen-time`, `no-click-time`, `single-cache-key` | the design B model (not the script): 0 violations in 40 seeded runs of 15 min with 2 and 3 browsers, outages and cut requests; each mutation caught (stress profile) |
+| Real-client simulation | `node tests/real-client-sim.mjs [--seeds 5] [--minutes 10] [--first 1] [--mutation name]`; in `npm test` 5 seeds x 7 min (env `REAL_SIM_SEEDS`, `REAL_SIM_MINUTES`); mutations `delete-before-confirm`, `max-seen-merge`, `tick-without-leader`, `re-record-known` (source patches in memory) | the real script in two fake browsers with many tabs against the fake Supabase, the model's hard cases on a virtual clock; checks I1-I4, I7, I9 during the run and the model's final checks; limitations in the file header |
 | Chrome checks | `node tools/chrome-checks/server.mjs` (127.0.0.1:8787, `results.jsonl`) plus `tools/chrome-checks/Sync-Chrome-Checks.user.js` 0.3 | measurements C1-C11 (section 12); remove the script after use |
 
 Test files: `tests/userscripts.test.cjs` (script in vm, fake storage, tabs, fake Supabase), `tests/sql.test.mjs`
 (schema in PGlite, D40), `tests/client-contract.test.mjs`, `tests/real-project-check.test.mjs`,
 `tests/real-project-contract.test.mjs`, `tests/populate-database.test.mjs`,
 `tests/apply-database-changes.test.mjs`, `tests/metrics-report.test.mjs`, `tests/batch-model-sim.test.mjs`,
-`tests/supabase-local.test.mjs`, `tests/database-pool.test.mjs`.
+`tests/real-client-sim.test.mjs`, `tests/supabase-local.test.mjs`, `tests/database-pool.test.mjs`.
 
 ## 11. Known problem and reading list
 
