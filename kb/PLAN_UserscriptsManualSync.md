@@ -1464,6 +1464,29 @@ token, and network-error cases.
     counters (`pushSeenCount`, `pullLoadEmpty`, `echoRows`, `unsentAgeMaxMs`...), missing = 0; names with `Max` keep
     the maximum. Also counted: `signIn*` requests, `sentEntries`, `receivedRows`. Report: `node tools/metrics-report/
     report.mjs [--json] <files>` merges by browser and day (same tab in two downloads: larger value per counter).
+42. [TODO] **high** Version safety (user, 2026-12-01: several workstations; no breaking change without approval;
+    a check on clients). Findings (from the code, not run against old versions):
+    - Across workstations only the server API is shared. Clients up to 7.42 call `set_mark` without `click_time`;
+      the new function has no default for it, so PostgREST is expected to answer 404 (no matching function; not
+      verified). Their marks stay unsent in their outbox (4xx: no retry loop, D55), their seen items still go in;
+      server data is not damaged (`push_seen` keeps the earliest time). After updating to 7.43+, the old outbox is
+      read as batch keys and its marks are sent with their stored click time (`mt` was already ms in 7.42).
+    - Within one browser (tabs not reloaded after an update): a 7.42 tab keeps rewriting its `outbox_<id>` while a
+      7.43+ leader may send and delete it: the newest items of that tab can be lost locally (shown as new again);
+      the 7.42 tab also rewrites `cache`. No server damage.
+    Proposal (to confirm before building):
+    (a) Server compatibility gate: `sync_meta.min_client_version` (text, starts at 7.43) returned by `pull`; a client
+        older than it pauses sync with "Update the script: Tampermonkey, Check for userscript updates". The client
+        also knows the newest `schema_version` it supports and pauses on a newer one.
+    (b) Mixed tabs in one browser: every tab saves its script version in its tab object; a leader that sees an open
+        tab with another version shows "Reload all tabs: different script versions open" and does not delete
+        legacy `outbox_*` keys while an older tab is open.
+    (c) Rules for future changes, written into the plan: server changes additive only (new functions, new
+        parameters with defaults, new fields); a breaking change (removed or changed parameter, changed meaning,
+        changed storage format) needs the user's approval as a D-entry, a `schema_version` or
+        `min_client_version` bump, a compatibility table (old client x new server, new client x old server, mixed
+        tabs), and a test with the request shapes of the last released client; deploy order: server first when
+        additive, then push the client.
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
