@@ -1558,6 +1558,23 @@ test('backup reminder: a backup made from the Locally group counts too', () => {
     assert.ok(storage.last_backup_download_at > 0);
 });
 
+test('backup reminder: hidden while sync works (a round succeeded within a day), shown again when it fails or is old', async t => {
+    const server = await newServer(t);
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server, { outbox_old: outbox({ '/m2': { s: minuteNow() } }) });
+    const tab = await syncScan(server, storage, { now: () => clock.ms });
+    tab.tick();
+    assert.ok(storage.sync_last_round_at > 0, 'the load round is recorded');
+    assert.equal(backupReminder(tab), undefined, 'the server holds a copy');
+    storage.sync_last_error = 'Network error';
+    tab.tick();
+    assert.equal(backupReminder(tab), 'Last backup: never', 'a failing sync is no copy');
+    delete storage.sync_last_error;
+    clock.ms += DAY_MS + 1000;
+    tab.tick();
+    assert.equal(backupReminder(tab), 'Last backup: never', 'no successful round for a day');
+});
+
 // Routes each request to the fake database whose URL it starts with, like the real internet would.
 function fakeNetwork(...servers) {
     return {

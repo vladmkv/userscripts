@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.43
+// @version      7.44
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -81,6 +81,7 @@
     const SYNC_PUBLISHABLE_KEY_KEY = 'sync_publishable_key';
     const SYNC_SESSION_KEY = 'sync_session';
     const SYNC_LAST_OK_KEY = 'sync_last_ok_at';
+    const SYNC_LAST_ROUND_KEY = 'sync_last_round_at';
     const SYNC_LAST_ERROR_KEY = 'sync_last_error';
     const SYNC_TICK_MS = 3000;
     const LOCAL_FOLD_KEYS = 50;
@@ -765,6 +766,7 @@
 
         function recordRoundSuccess(sent) {
             if (sent) gm.setValue(SYNC_LAST_OK_KEY, Date.now());
+            gm.setValue(SYNC_LAST_ROUND_KEY, Date.now());
             [SYNC_LAST_ERROR_KEY, SYNC_RETRY_AT_KEY].forEach(key => { if (gm.getValue(key, null) !== null) gm.deleteValue(key); });
             if (gm.getValue(SYNC_PAUSED_KEY, '')) {
                 gm.deleteValue(SYNC_PAUSED_KEY);
@@ -970,7 +972,7 @@
 
         // After Reset local data: forget errors, the pause and the retry time.
         function resetState() {
-            [SYNC_LAST_ERROR_KEY, SYNC_PAUSED_KEY, SYNC_RETRY_AT_KEY, SYNC_LAST_OK_KEY].forEach(key => gm.deleteValue(key));
+            [SYNC_LAST_ERROR_KEY, SYNC_PAUSED_KEY, SYNC_RETRY_AT_KEY, SYNC_LAST_OK_KEY, SYNC_LAST_ROUND_KEY].forEach(key => gm.deleteValue(key));
             stalledKeys = null;
             lastSyncWarning = '';
             trace('sync state reset');
@@ -986,6 +988,9 @@
 
         return {
             isSetUp: () => Boolean(settings()),
+            // The server holds a copy when sync is set up, works, and had a successful round within a day.
+            serverHasCopy: () => Boolean(settings()) && !gm.getValue(SYNC_LAST_ERROR_KEY, '')
+                && Date.now() - gm.getValue(SYNC_LAST_ROUND_KEY, 0) < BACKUP_REMINDER_MS,
             isLeader: () => leader,
             pullAtLoad,
             pullAfterReset: () => runRound('reset', { pullAlways: true, send: false }),
@@ -1263,7 +1268,7 @@
 
     // Empty when the last download is under a day old or nothing is stored yet.
     function backupReminderText() {
-        if (store.size() === 0) return '';
+        if (store.size() === 0 || sync.serverHasCopy()) return '';
         const lastBackup = GM_getValue(LAST_BACKUP_KEY, 0);
         if (!lastBackup) return 'Last backup: never';
         const days = Math.floor((Date.now() - lastBackup) / BACKUP_REMINDER_MS);

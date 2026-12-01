@@ -1437,6 +1437,11 @@ token, and network-error cases.
     except for a moment at a switch; the page starts at the top after every reload.
 38. [TODO] **future** Server push (user, 2026-11-30): other browsers' new items arrive today only through pulls
     (O-h); Supabase Realtime (websocket) could push them. Heavier; consider after task 29 measurements.
+40. [DONE 2026-12-01, highlighter 7.44] No backup reminder while the server holds a copy (user, during the
+    second-browser test: "Last backup: never" in a browser that had just pulled everything). The reminder is
+    hidden while sync is set up, shows no error, and a round succeeded within a day (`sync_last_round_at`, written
+    by the leader after every successful round; cleared by Reset local data). Test first (1 new test, failed
+    before); mutation checks: dropping the error check or the age check each fail it. 251 tests pass.
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
