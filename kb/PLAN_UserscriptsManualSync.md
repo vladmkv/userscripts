@@ -1442,7 +1442,7 @@ token, and network-error cases.
     hidden while sync is set up, shows no error, and a round succeeded within a day (`sync_last_round_at`, written
     by the leader after every successful round; cleared by Reset local data). Test first (1 new test, failed
     before); mutation checks: dropping the error check or the age check each fail it. 251 tests pass.
-41. [TODO] **high** (user, 2026-12-01) Two Sync-group lines and usage metrics, highlighter 7.45.
+41. [DONE 2026-12-01, highlighter 7.45] (user, 2026-12-01) Two Sync-group lines and usage metrics, highlighter 7.45.
     (a) Lines `Received: N items at HH:MM` (last successful round that pulled rows this round did not send,
     i.e. seen or clicked elsewhere; storage key `sync_last_received` `{ at, count }`, leader only) and
     `Checked: HH:MM` (`sync_last_round_at`). (b) Metrics for real use, aimed at redundant transfer and long
@@ -1455,6 +1455,15 @@ token, and network-error cases.
     retries; unsent age (time from batch key write to its deletion: sum, max); new items, clicks, batch keys
     written, folds (batch and cache) with cache-fold time; rounds by reason. Panel: a Metrics group with today
     and the last 7 days summed over tabs, Copy and Download (JSON).
+    Outcome: commits `1591d73` (script, 8 new tests, 2 adjusted: Reset clears `sync_last_received`, group titles),
+    `99f7203` (report tool, 4 tests), `032519d` (max counters); tests 251 -> 263 green. Mutations 20 of 20 caught
+    after one test fix (sum of max fields was missed at first): echo as unchanged, another tab's key, no 60 s limit,
+    no pruning, received with own rows, no write on hidden / pagehide, overwrite instead of add, and 11 more.
+    Download format `cross-market-highlighter-metrics` v1: `{ scriptVersion, exportedAt, browser, timezoneOffsetMinutes,
+    fields: { name: meaning }, days: { 'YYYY-MM-DD': { total, tabs: { <tab id>: counters } } } }`, flat camelCase
+    counters (`pushSeenCount`, `pullLoadEmpty`, `echoRows`, `unsentAgeMaxMs`...), missing = 0; names with `Max` keep
+    the maximum. Also counted: `signIn*` requests, `sentEntries`, `receivedRows`. Report: `node tools/metrics-report/
+    report.mjs [--json] <files>` merges by browser and day (same tab in two downloads: larger value per counter).
 39. [TODO] **high** Simulation of design B before building it (user, 2026-11-30): a seeded, repeatable run of
     many tabs over the local stand-in (fake Supabase in PGlite, `tests/supabase-fake.mjs`) with focus switches,
     tiled unfocused tabs, closes, crashes, browser restarts, slow, lost and failing responses and offline
