@@ -1,7 +1,7 @@
 # Seen-Item Sync: Design, Decisions and Operations
 
 Companion: [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md) (open tasks).
-Date: 2026-12-01, script 7.46 (`Cross-Market-Seen-Item-Highlighter.user.js`).
+Date: 2026-12-01, script 7.47 (`Cross-Market-Seen-Item-Highlighter.user.js`).
 This note describes the current system only. Earlier designs, superseded decisions, the Devlog and the
 simulation history are in git (history of `kb/PLAN_UserscriptsManualSync.md`, removed 2026-12-01, and of
 this file). Truth sources, in this order: the script, `supabase/schema.sql`, `tools/`, `tests/`. When this
@@ -168,7 +168,8 @@ switch while a round waits for the server); this is harmless by I8 (D67, D68).
 | `beforeunload` | every tab | prompt only in the leader, only while sync is set up, the last round failed and batch keys exist; never for the script's own reload (`promptBeforeLeaving`, D69) |
 
 A tab runs one round at a time. A round asked for by focus, Send all, online, sign-in or reset while one
-is in flight runs right after it; ticks just wait.
+is in flight runs right after it if the tab still leads, and is dropped otherwise (the leader's own rounds send
+the keys; 7.47, found by the real-client simulation, task 39); ticks just wait.
 
 ### 5.3 Round (`runRound`)
 
@@ -338,11 +339,11 @@ Each has tests; names are test titles in `tests/userscripts.test.cjs` unless ano
 | --- | --- | --- |
 | I1 | Item data is written only as new batch keys (by a scan, an eye click, Send all, Restore, the leader's fold, the one-time migration) and as cache parts by the leader. A tab that is not the leader writes no other item data. Exceptions without item data: user actions in that tab (settings, sign-in, Back up time, toggles, Reset local data), its own tab object, its own verbose log and metrics keys, `update_check_at` and `update_check`, the Buyee cleanup marker. Note: scans run in hidden tabs too; the code has no visibility check (task 37). | "leader: a tab that is not the leader keeps the rows of its load pull in memory only"; "restore works while other tabs are open and writes nothing but its new batch key"; "metrics: each tab writes only its own key ..." |
 | I2 | A batch key is written once and never changed. | "write-once: scans, clicks and folds each write a new batch key and no batch key is written twice"; "newly seen items go to one new batch key per scan; other keys are left alone"; `tests/batch-model-sim.test.mjs` checks it at every storage write |
-| I3 | Only the leader sends, pulls into storage, writes cache parts and deletes keys. | "leader: the focused tab leads; another tab sends nothing, writes no cache part, and leads once it gets focus"; "leader: with no script tab focused, the open tab focused last leads; when it closes, the next one does" |
+| I3 | Only the leader sends, pulls into storage, writes cache parts and deletes keys. | "leader: the focused tab leads; another tab sends nothing, writes no cache part, and leads once it gets focus"; "leader: with no script tab focused, the open tab focused last leads; when it closes, the next one does"; "round: a round asked for while one is in flight runs right after it, but only while the tab still leads" |
 | I4 | Every known item is at all times in a batch key or a cache part (write first, delete after). Exception: the items of the current scan, and items whose batch write failed, are in that tab's memory only until the next scan. | "round: a batch key written while the round waits for the server is kept ..."; "round: a failure folds the keys it read into one new key ..."; "round: a fold whose write fails keeps every key it read"; "cache fold: above 8 parts the leader writes their union as one part first, then deletes them"; "cache fold: a fold whose write fails deletes no part ..."; batch-model-sim |
 | I5 | Any tab may read any key. | "store: works without a page; two tabs share items through storage"; "items written by another tab after load count as stored and are not marked again" |
 | I6 | The status line comes from storage only and is the same in every tab. | "status line: from storage only and the same in every tab: ..." |
-| I7 | A tab that runs a round without being the leader writes the line `warning: round (<reason>) in a tab that is not the leader` to its verbose log (a bug self-check, not shown to the user). | no test yet (task 39) |
+| I7 | A tab that runs a round without being the leader writes the line `warning: round (<reason>) in a tab that is not the leader` to its verbose log (a bug self-check, not shown to the user). | "I7: a round in a tab that is not the leader writes a warning line to that tab's verbose log" |
 | I8 | Every server write is repeat-safe and order-independent: `push_seen` keeps the earlier seen time, `set_mark` the later click; a duplicate or late send changes nothing. | `tests/sql.test.mjs`: "push inserts, keeps the earlier (first seen) time ...", "set_mark: the later click wins ...", "a late click from another browser never undoes a newer one, whatever the arrival order"; `tests/real-project-contract.test.mjs`; batch-model-sim mutations `last-seen-time`, `no-click-time` |
 | I9 | Only never-seen items and eye clicks are recorded (D66). | "items already known at page load are not recorded or sent again; new items and clicks still are" |
 

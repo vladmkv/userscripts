@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.46
+// @version      7.47
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -835,7 +835,8 @@
     // tab list and settings functions; hasFocus tells whether this page is the focused tab.
     function createSync(store, gm, trace = () => {}, hasFocus = () => false, metrics = NO_METRICS) {
         let roundInFlight = false;
-        // A round asked for by the user or the browser while another runs; it runs right after (ticks just wait).
+        // A round asked for by the user or the browser while another runs; it runs right after if this tab still leads
+        // (ticks just wait).
         let queuedRound = null;
         let leader = false;
         // Batch keys left by a round that failed without a retry (sign-in, other 4xx): ticks wait for a new key.
@@ -1158,7 +1159,10 @@
             if (queuedRound) {
                 const [nextReason, options] = queuedRound;
                 queuedRound = null;
-                runRound(nextReason, options);
+                decideLeader(isLeader => {
+                    if (isLeader) runRound(nextReason, options);
+                    else trace(`round (${nextReason}) dropped: this tab no longer leads`);
+                });
             }
         }
 

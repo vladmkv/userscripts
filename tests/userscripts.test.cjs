@@ -1282,6 +1282,48 @@ test('send all: while the server is unreachable nothing is lost, the keys fold i
     assert.match(syncStatus(tab), /^Sync: 2 not sent - Network error/);
 });
 
+const traceTexts = (storage, tab) => (storage[`debug_log_${tab.tab().seenTabId}`] || []).map(([, text]) => text);
+
+test('round: a round asked for while one is in flight runs right after it, but only while the tab still leads', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const clock = { ms: Date.now() };
+    const storage = syncStorage(server, { debug_verbose: true });
+    const first = await syncScan(server, storage, { browser, now: () => clock.ms });
+    const sendAllRounds = () => traceTexts(storage, first).filter(text => text.startsWith('round (send all): '));
+    syncTicks(first)[0].callback();
+    findByAction(first.body, 'send-all').listeners.click();
+    await server.idle();
+    assert.equal(sendAllRounds().length, 1, 'the queued Send all ran after the tick round');
+
+    first.link.href = neokyoItem('mNext');
+    first.tick();
+    syncTicks(first)[0].callback();
+    findByAction(first.body, 'send-all').listeners.click();
+    first.loseFocus();
+    clock.ms += 1000;
+    const second = scan(neokyoUrl, neokyoItem('mSecond'), false, false, storage, false, { browser, server, hasFocus: false, now: () => clock.ms });
+    second.gainFocus();
+    await server.idle();
+    assert.equal(sendAllRounds().length, 1, 'the tab that lost leadership dropped its queued round');
+    assert.ok(traceTexts(storage, first).includes('round (send all) dropped: this tab no longer leads'));
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/mNext']);
+    assert.deepEqual(batchKeys(storage), []);
+});
+
+test('I7: a round in a tab that is not the leader writes a warning line to that tab\'s verbose log', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server, { debug_verbose: true });
+    const leader = await syncScan(server, storage, { browser });
+    const other = await syncScan(server, storage, { browser, hasFocus: false });
+    findByAction(other.body, 'send-all').listeners.click();
+    await server.idle();
+    assert.deepEqual(traceTexts(storage, other).filter(text => text.startsWith('warning:')), ['warning: round (send all) in a tab that is not the leader']);
+    await sendNow(leader, server);
+    assert.deepEqual(traceTexts(storage, leader).filter(text => text.startsWith('warning:')), []);
+});
+
 const RELOAD_TABS = 'Reload all tabs: different script versions open';
 const showsReloadLine = tab => {
     tab.tick();
