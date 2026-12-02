@@ -143,9 +143,35 @@ removes it once per migrated origin (`cleanupLegacyLocalStorage`).
   `Storage write failed - back up and free space`; there is no read-back after `GM_setValue` (D68).
 - Pages start at the top (`history.scrollRestoration = 'manual'` at script start, toggle `Start pages at
   top`, default on), so nothing the browser scrolled past by itself is recorded (D68).
-- Cards: items known at page load are hidden; items recorded this visit get a red dashed frame and stay
-  visible until reload; rows this tab pulls hide their cards from the next scan unless the tab met them
-  this visit; items other tabs add later change no card until reload (D13).
+- Cards follow the card rules in section 5.1.1.
+
+#### 5.1.1 Card rules (D13, made explicit 2026-12-02)
+
+C0: no card vanishes or changes size during a visit, except by the user's own eye click. Reason: a card
+that vanishes on or above the screen moves the cards below it up, so unread cards can leave the top and
+count as scrolled past; a shorter page can reach the bottom and the bottom sweep records every visible
+card. Exception: K4 (known risk, task 50). A change to any rule below needs the user's approval and a
+changed test.
+
+Search pages (`processStateEngine`):
+
+| # | Card's item | Shown as | With Show hidden items on | Test |
+|---|---|---|---|---|
+| K1 | known at page load (`seenAtPageLoad`) | hidden | red dashed; brown if eye-marked | `items are kept however long ago they were seen, marked or not`; `show hidden items shows marked cards in brown and the eye unmarks them` |
+| K2 | scrolled past on this page (`seenThisVisit`) | red dashed, visible until reload, then K1 | red dashed | `eBay search marks scrolled items, frames them, and hides them after reload` |
+| K3 | eye-clicked on this page (`markedThisVisit`) | hidden at once (user action, allowed by C0) | brown | `clicking the eye hides the card at once and stores a hide mark` |
+| K4 | pulled from the server by this tab after load, not met on this page (`serverItems`) | hidden from the next scan (exception to C0) | red dashed | `pull at load: the leader writes the server items as a cache part ... and hides the card without a reload`; `leader: a tab that is not the leader keeps the rows of its load pull in memory only` |
+| K5 | written to storage by other tabs after load | unchanged until reload, then K1 | unchanged | `late shared-storage updates do not hide or frame cards in this visit` |
+| K6 | unknown, not scrolled past | plain; counted by the tab-title alarm | plain | `unseen items cycle a two-color alarm emoji in the tab title until all are seen` |
+
+Item pages, recommendation cards (`processBuyeeItemRecommendations`):
+
+| # | Card's item | Shown as | Test |
+|---|---|---|---|
+| R1 | known, including items other tabs wrote after load | red dashed, never hidden | `Buyee detail recommendations frame IDs saved by another tab after page load without writing in that visit` |
+
+Example (2026-12-02): a Buyee search loaded at 10:50:42; another tab recorded one of its items at
+10:51:46; the card stayed plain (K5) until the next auto reload hid it (K1).
 
 ### 5.2 Leader rule and triggers
 
@@ -595,7 +621,7 @@ Dates are 2026, month-day; numbers are the original ones.
 | D1 | 11-17 | Scope: the highlighter's seen items and hide marks for manual browsing, separate from the item collector. | Ship sync without waiting for the collector. |
 | D4 | 11-18 | No separate migration step: at first load the pre-sync registry is copied once into a batch key with seen time = now (`migrateLegacyRegistry`, marker `seen_storage_migrated_at`); any invalid stored time, including the legacy value `"hide"`, counts as now (`normalizeEntry`). | One rule covers legacy and corrupt values. |
 | D6 | 11-18 | Seen times are whole minutes since the Unix epoch (8 digits); click times are milliseconds. | Exact in JSON, JavaScript and Postgres. |
-| D13 | 11-18 | A page's cards do not change for items other tabs or browsers add after it loaded; they apply at the next load. Rows this tab pulls itself hide their cards from the next scan. | No repaint; live updates are task 32. |
+| D13 | 11-18 | A page's cards do not change for items other tabs or browsers add after it loaded; they apply at the next load. Rows this tab pulls itself hide their cards from the next scan. | No repaint; live updates are task 32. Card rules with their tests: section 5.1.1. |
 | D17 | 11-18 | Clock tolerance 10 minutes: a server `Date` header further away pauses sending until a pull is within tolerance; the server refuses times more than 10 minutes ahead. | Times are compared across PCs. |
 | D19 | 11-18, 12-01 | Backup reminder: red line and Back up now once the last download is a day old (`never` when items exist); hidden while the server holds a copy (task 40). | User wants a reminder, no popup; no nagging while sync works. |
 | D20 | 11-18 | Sign-in: the password is used once; only the session is stored; ask again when it cannot be refreshed. | The password is never stored. |

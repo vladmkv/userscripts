@@ -93,6 +93,12 @@ commit per step; no push, cloud change or real-project run without the user's ap
     `shop:item` 23 and `shop_item` 24 (ZenMarket shops); 0 IDs differ only by case. Only overlap by shape:
     `z` + 9 digits (Flea Market) against old 9-digit Yahoo auctions with letter z. Check: tests for
     detection, backfill and old clients; contract test with and without `market`.
+50. [TODO] **medium** K4 against C0 (NOTE section 5.1.1): rows this tab pulls after load hide their cards
+    mid-visit, unlike K5. Chrome check: Buyee search, scroll to the middle, let another browser record an
+    item whose card is on screen, then one above the screen, then make the page short enough to reach the
+    bottom; note whether the page shifts (scroll anchoring) and whether unread cards get recorded (verbose
+    log `scan: wrote batch_`). Then decide with the user whether K4 follows K5. Check: findings table in
+    NOTE, decision as a D-entry, the K4 tests changed only if the rule changes.
 49. [TODO] **low** Self-check for a missing tab object (known gap in NOTE section 5.5; user chose to skip for
     now, 2026-12-02): on each existing look at the tab list (no new timer), a tab checks that its own
     `seenTabId` is listed; missing on two looks in a row (the list lags about 1 s, C3) gives a log warning
@@ -104,6 +110,8 @@ commit per step; no push, cloud change or real-project run without the user's ap
 32. [TODO] **low** Cards react to items from other tabs, only when a tab gets focus (never in the
     background): re-read the view and hide cards whose items became known since load. Live updates need a
     fixed-name signal key (batch keys get new names; NOTE section 12). Check: a two-tab test.
+    2026-12-02: hiding on focus breaks C0 (NOTE section 5.1.1); any reaction must keep card size and
+    position. The user kept K5 as is (a card another tab recorded stays plain until reload).
 43. [TODO] **low** Server-based version source for when the script leaves public GitHub: every client sends
     its version with `pull` (new optional parameter), the server keeps the highest version per user (new
     column, additive) and returns it; the client shows the higher of this and the GitHub check. Must ship
