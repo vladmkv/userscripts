@@ -63,13 +63,18 @@ commit per step; no push, cloud change or real-project run without the user's ap
     contract-test user (the contract test signs in with it, `SYNC_TEST_EMAIL`/`SYNC_TEST_PASSWORD`; it never
     creates one), but give it a new password, since the old one was in a chat attachment on 2026-11-29.
     Check: the setting reads off; the contract test passes with the new password and the old one is refused.
-47. [TODO] **medium** False "reload all tabs" warning: `noteTabVersions` counts a tab whose record is still
+47. [DONE] **medium** False "reload all tabs" warning: `noteTabVersions` counts a tab whose record is still
     empty (script not started yet, e.g. tabs restored after a browser restart or a new tab loading) as an
     older version; the log shows 92 lines `an older tab without version`. Inferred cause, to confirm in a
     test: Tampermonkey lists such tabs with an empty object. Fix: count a tab as older only if it has a
     `seenTabId` but no `scriptVersion` (pre-7.46 tabs saved `seenTabId`). Also add the `tab lost focus`
     log line (check F). Check: a test with an empty tab record shows no warning; a pre-7.46 record still
     does.
+    Outcome 2026-12-02 (7.48): cause confirmed by measurement, not only inferred: C3 data shows empty tab
+    objects (`undefined@undefined` in 18 of 64 lists). An empty tab object is now skipped; a non-empty one
+    without `scriptVersion` (7.42 `seenOutboxId`, 7.43-7.45 `seenTabId`) still counts as older, so the
+    outbox guard keeps working. `tab lost focus` log line added (window blur). Tests: empty object shows no
+    line and does not hold back a 7.42 queue; blur is logged.
 48. [TODO] **medium** Collision detector instead of qualified keys (proposal 2026-12-01, not decided):
     keep keys `/<id>`; record the marketplace of each observation from the listing URL; optional server
     column `market` (null for old rows and old clients; additive, NOTE section 9). A different market for

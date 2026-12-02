@@ -335,7 +335,10 @@ function scan(pageUrl, itemUrl, seen, offscreen = false, existingStorage, atBott
         focus.value = true;
         (windowListeners.focus || []).forEach(listener => listener());
     };
-    const loseFocus = () => { focus.value = false; };
+    const loseFocus = () => {
+        focus.value = false;
+        (windowListeners.blur || []).forEach(listener => listener());
+    };
     return {
         card, cardSelectors, wrapper, link, storage, legacyLocalStorage, id, tick, document: context.document, body, writes, errors, events, blobs, restore,
         timers, intervals, windowListeners, documentListeners, reloads: () => reloads, tab: gm.tab, fromOtherTab: gm.fromOtherTab,
@@ -1284,6 +1287,17 @@ test('send all: while the server is unreachable nothing is lost, the keys fold i
 
 const traceTexts = (storage, tab) => (storage[`debug_log_${tab.tab().seenTabId}`] || []).map(([, text]) => text);
 
+test('verbose log: a tab logs losing and getting focus', async t => {
+    const server = await newServer(t);
+    const storage = syncStorage(server, { debug_verbose: true });
+    const tab = await syncScan(server, storage, { browser: fakeBrowser() });
+    tab.loseFocus();
+    tab.gainFocus();
+    await server.idle();
+    const texts = traceTexts(storage, tab);
+    assert.ok(texts.indexOf('tab lost focus') >= 0 && texts.indexOf('tab lost focus') < texts.lastIndexOf('tab got focus'));
+});
+
 test('round: a round asked for while one is in flight runs right after it, but only while the tab still leads', async t => {
     const server = await newServer(t);
     const browser = fakeBrowser();
@@ -1353,6 +1367,22 @@ test('mixed versions: each tab saves its script version; another version or none
     tickAll();
     assert.equal(showsReloadLine(first), false, 'the line goes once the tab closes');
     assert.equal(showsReloadLine(second), false);
+    const starting = fakeGm(storage, [], { browser });
+    tickAll();
+    assert.equal(showsReloadLine(first), false, 'an empty tab object is a tab whose script has not started yet');
+    assert.ok(!traceTexts(storage, first).some(text => text.includes('an older tab')));
+    starting.close();
+});
+
+test('mixed versions: an empty tab object does not hold back a 7.42 queue', async t => {
+    const server = await newServer(t);
+    const browser = fakeBrowser();
+    const storage = syncStorage(server, { outbox_x: outbox({ '/old1': { s: minuteNow() } }) });
+    fakeGm(storage, [], { browser });
+    const tab = await syncScan(server, storage, { browser });
+    await sendNow(tab, server);
+    assert.deepEqual(await serverKeys(server), ['/m42470092884', '/old1']);
+    assert.equal(storage.outbox_x, undefined);
 });
 
 test('mixed versions: while a tab without scriptVersion is open its 7.42 queue is neither sent nor deleted, batch keys still go; after it closes the queue goes', async t => {

@@ -1,7 +1,7 @@
 # Seen-Item Sync: Design, Decisions and Operations
 
 Companion: [PLAN_UserscriptsSync.md](PLAN_UserscriptsSync.md) (open tasks).
-Date: 2026-12-01, script 7.47 (`Cross-Market-Seen-Item-Highlighter.user.js`).
+Date: 2026-12-02, script 7.48 (`Cross-Market-Seen-Item-Highlighter.user.js`).
 This note describes the current system only. Earlier designs, superseded decisions, the Devlog and the
 simulation history are in git (history of `kb/PLAN_UserscriptsManualSync.md`, removed 2026-12-01, and of
 this file). Truth sources, in this order: the script, `supabase/schema.sql`, `tools/`, `tests/`. When this
@@ -233,7 +233,10 @@ Retry times are random so tabs and browsers do not retry together. The retry tim
   successful pull would clear it).
 - Mixed tabs: every tab saves `scriptVersion` in its tab object; a tab that sees an open tab with another
   version, or none, shows `Reload all tabs: different script versions open`. While an open tab has no
-  `scriptVersion` (7.45 or older), rounds, ticks and folds leave `outbox_*` keys alone.
+  `scriptVersion` (7.45 or older), rounds, ticks and folds leave `outbox_*` keys alone. An empty tab object is
+  skipped: Tampermonkey lists a tab before its script's first save (Chrome check C3, `undefined@undefined`
+  in 18 of 64 lists), so restored tabs looked like older ones for a few seconds after a browser start
+  (7.48).
 
 ## 6. Panel lines (search pages, `ensurePanel`, `updatePanel`)
 

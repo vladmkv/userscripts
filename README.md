@@ -9,7 +9,7 @@ implemented behavior below is separate from the remaining-work list.
 
 | Script | Local version | Status |
 | --- | --- | --- |
-| Cross-Market Seen Item Highlighter | 7.47 | Seen tracking, hide-forever button, sync across browsers through Supabase, recommendation framing/marking, reload countdown and search-title alarm |
+| Cross-Market Seen Item Highlighter | 7.48 | Seen tracking, hide-forever button, sync across browsers through Supabase, recommendation framing/marking, reload countdown and search-title alarm |
 | Neokyo Yahoo Category Selector | 1.3 | Cascading categories, optional lock, persistent cache and rate-limit cooldown |
 | Cross-Platform Item Links | 1.12 | Platform links plus Buyee price/deadline monitoring, countdowns and closing-title alerts |
 | Google AI Mode - Lightweight History | 0.2.0 | Experimental CSS workaround and opt-in answer hiding; performance improvement not yet measured |
@@ -46,7 +46,8 @@ Check for userscript updates" when a newer `@version` is published. An optional
 red line until they are updated. A failed check (offline, private repository) shows nothing.
 While tabs of different script versions are open, the panel shows "Reload all tabs: different
 script versions open", and 7.42 queues (`outbox_*`) are not sent or deleted while a tab of
-7.45 or older is open.
+7.45 or older is open. Tabs that are still loading (for example right after a browser start)
+do not count.
 
 ## Seen Item Highlighter
 
@@ -443,7 +444,7 @@ folder `kb/` holds the design notes and plans; the raw saved page is excluded fr
 and is optional local background, not a prerequisite available to a fresh clone. This
 README must remain self-contained for the current scripts and outstanding work.
 
-Seen-item sync is implemented (highlighter 7.43-7.47). Its design, decisions,
+Seen-item sync is implemented (highlighter 7.43-7.48). Its design, decisions,
 compatibility rules and operations are in `kb/NOTE_UserscriptsSync.md`, its open tasks
 in `kb/PLAN_UserscriptsSync.md`. Server changes must stay compatible with released
 clients (rules in that note); do not provision or change cloud resources or run tools

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Market Seen Item Highlighter
 // @namespace    http://tampermonkey.net
-// @version      7.47
+// @version      7.48
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Market-Seen-Item-Highlighter.user.js
 // @description  Tracks seen item IDs across Buyee, ZenMarket, Neokyo, and eBay search feeds.
@@ -845,7 +845,8 @@
         let lastStatusText = '';
         let databaseBytes = 0;
         // From the open tabs' objects (task 42). A tab object without scriptVersion belongs to 7.45 or older, which may
-        // still rewrite its 7.42 queue; until the first look at the tabs one is assumed to be open.
+        // still rewrite its 7.42 queue; an empty one is a tab whose script has not started yet (Tampermonkey lists it
+        // before its first save) and is skipped. Until the first look at the tabs an older tab is assumed to be open.
         let olderTabOpen = true;
         let mixedVersions = false;
         const changeListeners = [];
@@ -988,7 +989,8 @@
         function noteTabVersions(tabs) {
             const ownId = store.tabId();
             if (!ownId) return;
-            const others = Object.values(tabs || {}).filter(tab => isPlainObject(tab) && tab.seenTabId !== ownId);
+            const others = Object.values(tabs || {})
+                .filter(tab => isPlainObject(tab) && Object.keys(tab).length > 0 && tab.seenTabId !== ownId);
             const older = others.some(tab => !tab.scriptVersion);
             const mixed = older || others.some(tab => tab.scriptVersion !== SCRIPT_VERSION);
             if (older !== olderTabOpen || mixed !== mixedVersions) trace(`open tabs: ${mixed ? 'different script versions' : 'one script version'}${older ? ', an older tab without version' : ''}`);
@@ -2533,6 +2535,7 @@
     window.addEventListener('beforeunload', promptBeforeLeaving);
     window.addEventListener('online', () => sync.online());
     window.addEventListener('focus', () => sync.focused());
+    window.addEventListener('blur', () => trace('tab lost focus'));
     window.addEventListener('pagehide', () => metrics.write(true));
     document.addEventListener('visibilitychange', () => {
         trace(`tab ${document.visibilityState}`);
