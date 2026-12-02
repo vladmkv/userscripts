@@ -3467,6 +3467,77 @@ test('platform links reject unrelated shops, invalid URLs and deceptive hosts', 
     assert.equal(itemLinksApi.identifyItem('https://neokyo.com/en/product/yahoo/m42470092884').marketplace, 'yahoo');
 });
 
+const marketplaceExamples = [
+    ['https://auctions.yahoo.co.jp/jp/auction/j1248718238', 'yahoo', 'j1248718238', 'https://buyee.jp/item/jdirectitems/auction/j1248718238'],
+    ['https://page.auctions.yahoo.co.jp/jp/auction/x1248934501?nocache=1', 'yahoo', 'x1248934501', 'https://buyee.jp/item/jdirectitems/auction/x1248934501'],
+    ['https://jp.mercari.com/item/m42470092884', 'mercari', 'm42470092884', 'https://buyee.jp/mercari/item/m42470092884'],
+    ['https://jp.mercari.com/shops/product/2JYT9KEfHQbS7hkiqhqnLD', 'mercari', '2JYT9KEfHQbS7hkiqhqnLD', 'https://buyee.jp/mercari/item/2JYT9KEfHQbS7hkiqhqnLD'],
+    ['https://item.mercari.com/jp/m42470092884/', 'mercari', 'm42470092884', 'https://buyee.jp/mercari/item/m42470092884'],
+    ['https://paypayfleamarket.yahoo.co.jp/item/z708672664', 'flea', 'z708672664', 'https://buyee.jp/paypayfleamarket/item/z708672664'],
+    ['https://www.google.com/url?q=https://auctions.yahoo.co.jp/jp/auction/j1248718238&sa=U', 'yahoo', 'j1248718238', 'https://buyee.jp/item/jdirectitems/auction/j1248718238']
+];
+
+for (const [href, marketplace, id, buyee] of marketplaceExamples) {
+    test(`marketplace links map to the Buyee item: ${href}`, () => {
+        const item = itemLinksApi.identifyItem(href);
+        assert.equal(item.marketplace, marketplace);
+        assert.equal(item.id, id);
+        assert.equal(item.source, true);
+        assert.equal(itemLinksApi.destinationLinks(item).find(link => link.site === 'Buyee').href, buyee);
+    });
+}
+
+test('marketplace links reject other pages and deceptive hosts; proxy links are not sources', () => {
+    for (const href of [
+        'https://auctions.yahoo.co.jp/category/list/2084005391/',
+        'https://auctions.yahoo.co.jp/jp/auction/',
+        'https://auctions.yahoo.co.jp.example.com/jp/auction/j1248718238',
+        'https://jp.mercari.com/search?keyword=walkman',
+        'https://jp.mercari.com/user/profile/123456',
+        'https://paypayfleamarket.yahoo.co.jp/search/walkman',
+        'https://www.google.com/url?q=https://example.com/jp/auction/j1',
+        'https://www.google.com/search?q=walkman'
+    ]) assert.equal(itemLinksApi.identifyItem(href), null, href);
+    assert.equal(itemLinksApi.identifyItem('https://buyee.jp/mercari/item/m42470092884').source, false);
+});
+
+test('Google results get one Buyee link per marketplace item, after the title link, also for later results', () => {
+    const intervals = [];
+    const anchor = (href, title) => ({
+        href, inserted: [],
+        querySelector: selector => (selector === 'h3' && title ? {} : null),
+        after(node) { this.inserted.push(node); }
+    });
+    const thumbnail = anchor('https://auctions.yahoo.co.jp/jp/auction/j1248718238', false);
+    const title = anchor('https://auctions.yahoo.co.jp/jp/auction/j1248718238', true);
+    const wrapped = anchor('https://www.google.com/url?q=https%3A%2F%2Fjp.mercari.com%2Fitem%2Fm42470092884&sa=U', true);
+    const proxy = anchor('https://buyee.jp/mercari/item/m1', true);
+    const other = anchor('https://example.com/', true);
+    const anchors = [thumbnail, title, wrapped, proxy, other];
+    const body = fakeElement('body');
+    vm.runInNewContext(itemLinksSource, {
+        URL,
+        location: new URL('https://www.google.com/search?q=sony+walkman'),
+        GM_getValue: (key, fallback) => fallback,
+        GM_setValue() {},
+        setInterval: (callback, ms) => intervals.push({ callback, ms }),
+        document: { body, createElement: fakeElement, getElementById: () => null, querySelectorAll: () => anchors }
+    });
+    assert.equal(body.children.length, 0, 'no panel on Google');
+    assert.equal(thumbnail.inserted.length, 0, 'the title link of the same item gets the button');
+    assert.equal(title.inserted.length, 1);
+    assert.equal(title.inserted[0].href, 'https://buyee.jp/item/jdirectitems/auction/j1248718238');
+    assert.equal(title.inserted[0].attributes['data-action'], 'open-on-buyee');
+    assert.equal(wrapped.inserted[0].href, 'https://buyee.jp/mercari/item/m42470092884');
+    assert.equal(proxy.inserted.length + other.inserted.length, 0);
+    const later = anchor('https://paypayfleamarket.yahoo.co.jp/item/z708672664', true);
+    anchors.push(later);
+    assert.equal(intervals.length, 1);
+    intervals[0].callback();
+    assert.equal(later.inserted[0].href, 'https://buyee.jp/paypayfleamarket/item/z708672664');
+    assert.equal(title.inserted.length + wrapped.inserted.length, 2, 'no second button on a later scan');
+});
+
 test('platform panel metadata includes update URLs and does not request network grants', () => {
     new vm.Script(itemLinksSource);
     const grants = [...itemLinksSource.matchAll(/^\/\/ @grant\s+(\S+)/gm)].map(match => match[1]);

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Cross-Platform Item Links
 // @namespace    http://tampermonkey.net
-// @version      1.13
-// @description  Open the same auction, Mercari or Flea Market item on another proxy platform.
+// @version      1.14
+// @description  Open the same auction, Mercari or Flea Market item on another proxy platform; Buyee links next to Google results for Yahoo! Auctions, Mercari and PayPay Flea Market items.
 // @icon         https://buyee.jp/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Platform-Item-Links.user.js
 // @downloadURL  https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Platform-Item-Links.user.js
@@ -14,6 +14,7 @@
 // @match        https://neokyo.com/en/product/yahoo/*
 // @match        https://neokyo.com/en/product/mercari/*
 // @match        https://neokyo.com/en/product/yahooFleaMarket/*
+// @match        https://www.google.com/search*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // ==/UserScript==
@@ -24,6 +25,7 @@
     const PANEL_ID = 'cross-platform-item-links';
     const PANEL_SIDE_KEY = 'item_links_panel_side';
     const MARKETS = { yahoo: 'JDirectItems Auction', mercari: 'Mercari', flea: 'JDirectItems Flea Market' };
+    const PROXY_SITES = ['Buyee', 'ZenMarket', 'Neokyo'];
     const FAVICONS = {
         Buyee: 'https://buyee.jp/favicon.ico',
         ZenMarket: 'https://zenmarket.jp/favicon.ico',
@@ -84,9 +86,25 @@
             site = 'Neokyo';
             marketplace = { yahoo: 'yahoo', mercari: 'mercari', yahoofleamarket: 'flea' }[match[1].toLowerCase()];
             id = match[2];
+        } else if (/^(?:page\d*\.)?auctions\.yahoo\.co\.jp$/.test(url.hostname)) {
+            id = url.pathname.match(/^\/jp\/auction\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
+            site = 'Yahoo! Auctions';
+            marketplace = 'yahoo';
+        } else if (url.hostname === 'jp.mercari.com' || url.hostname === 'item.mercari.com') {
+            const pattern = url.hostname === 'jp.mercari.com' ? /^\/(?:item|shops\/product)\/([a-zA-Z0-9_-]+)\/?$/ : /^\/jp\/([a-zA-Z0-9_-]+)\/?$/;
+            id = url.pathname.match(pattern)?.[1];
+            site = 'Mercari';
+            marketplace = 'mercari';
+        } else if (url.hostname === 'paypayfleamarket.yahoo.co.jp') {
+            id = url.pathname.match(/^\/item\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
+            site = 'PayPay Flea Market';
+            marketplace = 'flea';
+        } else if (url.hostname === 'www.google.com' && url.pathname === '/url') {
+            const target = url.searchParams.get('q') || url.searchParams.get('url');
+            return target ? identifyItem(target) : null;
         } else return null;
         if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) return null;
-        return { site, marketplace, id };
+        return { site, marketplace, id, source: !PROXY_SITES.includes(site) };
     }
 
     function destinationLinks(item) {
@@ -342,7 +360,43 @@
         updateClosingCountdown();
     }
 
+    // Google results that point to a Japanese marketplace (not reachable from here) get a Buyee link after the
+    // result's title link; results loaded later are picked up by the interval.
+    function addGoogleButtons(done) {
+        const anchors = [...document.querySelectorAll('a[href]')]
+            .sort((first, second) => Boolean(second.querySelector('h3')) - Boolean(first.querySelector('h3')));
+        for (const anchor of anchors) {
+            const item = identifyItem(anchor.href);
+            const key = item && `${item.marketplace}/${item.id}`;
+            if (!item?.source || done.has(key)) continue;
+            done.add(key);
+            const button = document.createElement('a');
+            button.href = destinationLinks(item).find(link => link.site === 'Buyee').href;
+            button.setAttribute('data-action', 'open-on-buyee');
+            button.title = `Open ${item.site} item ${item.id} on Buyee`;
+            button.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin:4px 0;padding:2px 8px;'
+                + 'border:1px solid #777;border-radius:3px;background:#f5f5f5;color:#202020;font:13px/1.4 Verdana,sans-serif;text-decoration:none;';
+            appendSiteLabel(button, 'Buyee');
+            anchor.after(button);
+        }
+    }
+
+    function isGoogleSearch(href) {
+        try {
+            const url = new URL(href);
+            return url.hostname === 'www.google.com' && url.pathname === '/search';
+        } catch {
+            return false;
+        }
+    }
+
     function renderPanel(href = location.href) {
+        if (isGoogleSearch(href)) {
+            const done = new Set();
+            addGoogleButtons(done);
+            setInterval(() => addGoogleButtons(done), 1500);
+            return;
+        }
         const item = identifyItem(href);
         if (!item || document.getElementById(PANEL_ID)) return;
         const host = document.createElement('div');
