@@ -171,6 +171,15 @@ A tab runs one round at a time. A round asked for by focus, Send all, online, si
 is in flight runs right after it if the tab still leads, and is dropped otherwise (the leader's own rounds send
 the keys; 7.47, found by the real-client simulation, task 39); ticks just wait.
 
+Every pull is a delta, never a full download: the client sends the cache cursor (`pullChanges`,
+`pull since <cursor>` in the log) and the server returns only rows with `changed > since`, plus the cursor,
+the database id and the size. An empty pull is a header of about 180 bytes down and 13 bytes up (measured
+2026-12-02: 765 load pulls, 138.3 KB down, 9.7 KB up). A full pull (about 1.5 MB for 43,000 items) happens
+only with an empty cache: first sign-in or Reset local data. What remains per pull is the round trip
+(about 1 s on average, in the background, nothing on the page waits for it). Load pulls are most of all
+requests (71 %) and mostly empty (92 % of pulls), because 29 tabs auto-reload every 5-10 min; kept as is
+(D70).
+
 ### 5.3 Round (`runRound`)
 
 1. Stop if not set up, or if this version is too old for sync (5.5).
@@ -625,3 +634,4 @@ Dates are 2026, month-day; numbers are the original ones.
 | D67 | 11-29, 11-30 | Unsent items and many tabs: write-once batch keys plus one leader (sections 3-5, invariants I1-I9). Rejected: per-tab queues with adoption, one key per item, one shared queue key, no local queue. | No orphans, no timing guards, no lost update on any storage key, less code. |
 | D68 | 11-30 | Leader = focused script tab, else the open tab focused last; duplicate and late sends accepted, every server write repeat-safe (I8); `set_mark` carries the click time and the later click wins; `s` is the first-seen time and the server keeps the earlier; no send on blur or close; status line from storage only; only the leader writes cache parts, every tab reads keys it has not read yet at each scan (`store.refresh`; corrected 12-02, the entry said "at load and on focus"); fold on a failed round; Backup = merged view; Restore = merge as one batch key (replace needs task 35); pages start at the top (toggle, on by default); no read-back after `GM_setValue`: catch the error, red line; UI-dependent parts get a Chrome check first (task 37). | Removes the orphan, prompt, re-encounter and cache-race problems of 7.42. |
 | D69 | 12-01 | Fixed 3 s tick, a round only when batch keys exist; write-once cache parts; one batch key per scan; only the leader prompts at leave, only while the last round failed; poll on focus now, push later (task 38); every script page pulls at its load (memory only unless leader); no focus check inside a round. | The task 39 model simulation: 0 violations; the focus check neither needed nor clearly cheaper. |
+| D70 | 12-02 | Keep a load pull on every page, as a delta from the cache cursor (section 5.2). Rejected: skip the load pull when another tab pulled within the last 60 s (needs a shared timestamp written by tabs that do not lead, against I1). Only server push (task 38) would remove the polls. | Free plan has no request quota; about 5 MB a month at the measured rate (0.1 % of the egress quota); review with a week of metrics from both browsers (task 45). |
