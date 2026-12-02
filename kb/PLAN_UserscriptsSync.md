@@ -87,6 +87,11 @@ commit per step; no push, cloud change or real-project run without the user's ap
     `shop:item` 23 and `shop_item` 24 (ZenMarket shops); 0 IDs differ only by case. Only overlap by shape:
     `z` + 9 digits (Flea Market) against old 9-digit Yahoo auctions with letter z. Check: tests for
     detection, backfill and old clients; contract test with and without `market`.
+49. [TODO] **low** Self-check for a missing tab object (known gap in NOTE section 5.5; user chose to skip for
+    now, 2026-12-02): on each existing look at the tab list (no new timer), a tab checks that its own
+    `seenTabId` is listed; missing on two looks in a row (the list lags about 1 s, C3) gives a log warning
+    `this tab is not in the tab list`, a metric and a red panel line `This tab is not registered: reload
+    it`. Check: tests for missing twice (line shows) and missing once (no line).
 35. [TODO] **low** Server delete operation: a separate RPC that deletes the caller's items (all or a list),
     for a Restore that replaces and for a later forget feature; D57 stays (nothing automatic). Needs a
     compatibility table (NOTE section 9). Check: SQL tests (own rows only, D65; unsigned callers refused).

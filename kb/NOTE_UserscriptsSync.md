@@ -237,6 +237,12 @@ Retry times are random so tabs and browsers do not retry together. The retry tim
   skipped: Tampermonkey lists a tab before its script's first save (Chrome check C3, `undefined@undefined`
   in 18 of 64 lists), so restored tabs looked like older ones for a few seconds after a browser start
   (7.48).
+- Known gap (user 2026-12-02): an empty tab object is not a guarantee that the tab's script has not
+  started. If Tampermonkey drops a running tab's save, its object stays `{}`, and other tabs ignore it for
+  good, both in this check and in the leader rule (which has skipped objects without `seenTabId` since
+  7.43). Effects: if that tab runs another version, no red line; while it has focus, another tab may also
+  lead (harmless, D68). No data is lost. Not detected today; the planned self-check is task 49. Our own
+  code saving the object is covered by the test "each tab saves its script version".
 
 ## 6. Panel lines (search pages, `ensurePanel`, `updatePanel`)
 
