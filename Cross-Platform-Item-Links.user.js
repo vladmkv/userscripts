@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cross-Platform Item Links
 // @namespace    http://tampermonkey.net
-// @version      1.14
+// @version      1.15
 // @description  Open the same auction, Mercari or Flea Market item on another proxy platform; Buyee links next to Google results for Yahoo! Auctions, Mercari and PayPay Flea Market items.
 // @icon         https://buyee.jp/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/vladmkv/userscripts/main/Cross-Platform-Item-Links.user.js
@@ -360,8 +360,8 @@
         updateClosingCountdown();
     }
 
-    // Google results that point to a Japanese marketplace (not reachable from here) get a Buyee link after the
-    // result's title link; results loaded later are picked up by the interval.
+    // Google results that point to a Japanese marketplace (not reachable from here) get a Buyee link at the end of
+    // the result's title, where Google's own layout leaves room; results loaded later are picked up by the interval.
     function addGoogleButtons(done) {
         const anchors = [...document.querySelectorAll('a[href]')]
             .sort((first, second) => Boolean(second.querySelector('h3')) - Boolean(first.querySelector('h3')));
@@ -374,10 +374,13 @@
             button.href = destinationLinks(item).find(link => link.site === 'Buyee').href;
             button.setAttribute('data-action', 'open-on-buyee');
             button.title = `Open ${item.site} item ${item.id} on Buyee`;
-            button.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin:4px 0;padding:2px 8px;'
-                + 'border:1px solid #777;border-radius:3px;background:#f5f5f5;color:#202020;font:13px/1.4 Verdana,sans-serif;text-decoration:none;';
+            button.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin-left:8px;padding:1px 6px;vertical-align:middle;'
+                + 'border:1px solid #777;border-radius:3px;background:#f5f5f5;color:#202020;font:12px/1.4 Verdana,sans-serif;text-decoration:none;';
+            button.addEventListener('click', event => event.stopPropagation());
             appendSiteLabel(button, 'Buyee');
-            anchor.after(button);
+            const title = anchor.querySelector('h3');
+            if (title) title.append(button);
+            else anchor.after(button);
         }
     }
 

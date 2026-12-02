@@ -11,7 +11,7 @@ implemented behavior below is separate from the remaining-work list.
 | --- | --- | --- |
 | Cross-Market Seen Item Highlighter | 7.48 | Seen tracking, hide-forever button, sync across browsers through Supabase, recommendation framing/marking, reload countdown and search-title alarm |
 | Neokyo Yahoo Category Selector | 1.3 | Cascading categories, optional lock, persistent cache and rate-limit cooldown |
-| Cross-Platform Item Links | 1.14 | Platform links plus Buyee price/deadline monitoring, countdowns and closing-title alerts; Buyee links next to Google results for Japanese marketplace items |
+| Cross-Platform Item Links | 1.15 | Platform links plus Buyee price/deadline monitoring, countdowns and closing-title alerts; Buyee links next to Google results for Japanese marketplace items |
 | Google AI Mode - Lightweight History | 0.2.0 | Experimental CSS workaround and opt-in answer hiding; performance improvement not yet measured |
 
 The user observed successful live auction price/deadline checks, but also reported
@@ -204,7 +204,9 @@ Market uses the user-specified ZenMarket route assumption
 live-verified. ZenMarket Shopping (`shop=yshopping`) is not treated as Flea Market.
 
 On Google search results (`www.google.com/search`), a result that links to the
-original marketplace gets a small "Buyee" link after its title: Yahoo! Auctions
+original marketplace gets a small "Buyee" link at the end of its title (inside the
+title link, so Google's layout does not move it; its click goes only to Buyee).
+Recognised links: Yahoo! Auctions
 (`auctions.yahoo.co.jp/jp/auction/<id>`, also `page.auctions...`), Mercari
 (`jp.mercari.com/item/<id>`, `jp.mercari.com/shops/product/<id>`, old
 `item.mercari.com/jp/<id>/`) and PayPay Flea Market

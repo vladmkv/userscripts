@@ -3501,19 +3501,24 @@ test('marketplace links reject other pages and deceptive hosts; proxy links are 
     assert.equal(itemLinksApi.identifyItem('https://buyee.jp/mercari/item/m42470092884').source, false);
 });
 
-test('Google results get one Buyee link per marketplace item, after the title link, also for later results', () => {
+test('Google results get one Buyee link per marketplace item, inside the result title, also for later results', () => {
     const intervals = [];
-    const anchor = (href, title) => ({
-        href, inserted: [],
-        querySelector: selector => (selector === 'h3' && title ? {} : null),
-        after(node) { this.inserted.push(node); }
-    });
+    const anchor = (href, title) => {
+        const heading = title ? fakeElement('h3') : null;
+        return {
+            href, heading, inserted: [],
+            querySelector: selector => (selector === 'h3' ? heading : null),
+            after(node) { this.inserted.push(node); }
+        };
+    };
+    const buttonOf = item => item.heading?.children[0] ?? item.inserted[0];
     const thumbnail = anchor('https://auctions.yahoo.co.jp/jp/auction/j1248718238', false);
     const title = anchor('https://auctions.yahoo.co.jp/jp/auction/j1248718238', true);
     const wrapped = anchor('https://www.google.com/url?q=https%3A%2F%2Fjp.mercari.com%2Fitem%2Fm42470092884&sa=U', true);
+    const untitled = anchor('https://jp.mercari.com/item/m11111111111', false);
     const proxy = anchor('https://buyee.jp/mercari/item/m1', true);
     const other = anchor('https://example.com/', true);
-    const anchors = [thumbnail, title, wrapped, proxy, other];
+    const anchors = [thumbnail, title, wrapped, untitled, proxy, other];
     const body = fakeElement('body');
     vm.runInNewContext(itemLinksSource, {
         URL,
@@ -3525,17 +3530,23 @@ test('Google results get one Buyee link per marketplace item, after the title li
     });
     assert.equal(body.children.length, 0, 'no panel on Google');
     assert.equal(thumbnail.inserted.length, 0, 'the title link of the same item gets the button');
-    assert.equal(title.inserted.length, 1);
-    assert.equal(title.inserted[0].href, 'https://buyee.jp/item/jdirectitems/auction/j1248718238');
-    assert.equal(title.inserted[0].attributes['data-action'], 'open-on-buyee');
-    assert.equal(wrapped.inserted[0].href, 'https://buyee.jp/mercari/item/m42470092884');
-    assert.equal(proxy.inserted.length + other.inserted.length, 0);
+    assert.equal(title.inserted.length, 0, 'not after the link, where Google lays out its own blocks');
+    assert.equal(title.heading.children.length, 1, 'inside the title, after its text');
+    const button = buttonOf(title);
+    assert.equal(button.href, 'https://buyee.jp/item/jdirectitems/auction/j1248718238');
+    assert.equal(button.attributes['data-action'], 'open-on-buyee');
+    let stopped = 0;
+    button.listeners.click({ stopPropagation: () => stopped++ });
+    assert.equal(stopped, 1, 'the click does not reach the result link');
+    assert.equal(buttonOf(wrapped).href, 'https://buyee.jp/mercari/item/m42470092884');
+    assert.equal(buttonOf(untitled).href, 'https://buyee.jp/mercari/item/m11111111111', 'a link without a title gets it after the link');
+    assert.equal(proxy.heading.children.length + other.heading.children.length, 0);
     const later = anchor('https://paypayfleamarket.yahoo.co.jp/item/z708672664', true);
     anchors.push(later);
     assert.equal(intervals.length, 1);
     intervals[0].callback();
-    assert.equal(later.inserted[0].href, 'https://buyee.jp/paypayfleamarket/item/z708672664');
-    assert.equal(title.inserted.length + wrapped.inserted.length, 2, 'no second button on a later scan');
+    assert.equal(buttonOf(later).href, 'https://buyee.jp/paypayfleamarket/item/z708672664');
+    assert.equal(title.heading.children.length + wrapped.heading.children.length, 2, 'no second button on a later scan');
 });
 
 test('platform panel metadata includes update URLs and does not request network grants', () => {
