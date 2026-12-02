@@ -59,6 +59,12 @@ commit per step; no push, cloud change or real-project run without the user's ap
     egress, echo rows and unchanged entries (redundant transfer), unsent age max, failed rounds, cache-fold
     time. Check: a dated findings table in NOTE section 12 and a decision on the 3 s tick and the pull
     cadence (keep or change).
+    Preliminary 2026-12-02 (one Chrome, 7.47, about 1.5 days since 7.45): 1,084 requests, 0 failed; load pulls
+    765 (71 %), focus rounds 169 of 258; 944 of 1,023 pulls empty (92 %); 211 rows pulled, 148 of them
+    echo, 2 received from another browser; about 230 KB down and 17 KB up in total (0.1 % of the egress
+    quota per month at this rate); requests avg 1.16 s, 106 over 2 s, max 6.4 s; unsent age avg 2 s, max
+    7 s; cache fold max 343 ms. Redundant in request count, not in bytes. Next: JSON from both browsers
+    after a week for the per-kind slow counts.
 46. [TODO] **medium** Dashboard housekeeping: confirm "Allow new users to sign up" is off. Keep the
     contract-test user (the contract test signs in with it, `SYNC_TEST_EMAIL`/`SYNC_TEST_PASSWORD`; it never
     creates one), but give it a new password, since the old one was in a chat attachment on 2026-11-29.
