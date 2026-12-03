@@ -362,6 +362,13 @@ All functions use `set search_path = ''`. Execute rights: the four sync function
 - Secrets: URL, key, email and password are in no file of the repo. The tools read `SYNC_URL`, `SYNC_KEY`,
   `SYNC_EMAIL`, `SYNC_PASSWORD` (and `SYNC_TEST_EMAIL`, `SYNC_TEST_PASSWORD`, `SUPABASE_ACCESS_TOKEN`)
   from the environment or ask, and store and print nothing.
+- Push guard (2026-12-03): the local pre-push hook `.git/hooks/pre-push` runs `tools/secret-check/scan.mjs
+  --pre-push` and stops the push on a Supabase publishable or secret key (prefix plus 20 characters), an
+  access token (`sbp_`), a JWT, or a personal string (project id, email, test-password piece) from the
+  local list `.git/info/secret-strings`, plus any `SYNC_*` value set in that terminal. Added lines and
+  commit messages count, removed lines do not. Hook and list live in `.git`, so a new clone needs both
+  again (hook body: `exec node "$(git rev-parse --show-toplevel)/tools/secret-check/scan.mjs" --pre-push`).
+  `--all` scanned every ref on 2026-12-03: clean.
 
 ### 7.4 Limits (Free plan as recorded; dates are when recorded)
 
@@ -540,12 +547,14 @@ Tampermonkey's update and the reminder need a public file URL elsewhere (task 43
 | Model simulation | `node tools/batch-model-sim/sim.mjs [--seeds 50] [--minutes 30] [--profile normal|stress] [--browsers 2] [--mutation name]`; mutations `delete-before-confirm`, `last-seen-time`, `no-click-time`, `single-cache-key` | the design B model (not the script): 0 violations in 40 seeded runs of 15 min with 2 and 3 browsers, outages and cut requests; each mutation caught (stress profile) |
 | Real-client simulation | `node tests/real-client-sim.mjs [--seeds 5] [--minutes 10] [--first 1] [--mutation name]`; in `npm test` 5 seeds x 7 min (env `REAL_SIM_SEEDS`, `REAL_SIM_MINUTES`); mutations `delete-before-confirm`, `max-seen-merge`, `tick-without-leader`, `re-record-known`, `queued-round-anywhere` (source patches in memory) | the real script in two fake browsers with many tabs against the fake Supabase, the model's hard cases on a virtual clock; checks I1-I4, I7, I9 during the run and the model's final checks; limitations in the file header |
 | Chrome checks | `node tools/chrome-checks/server.mjs` (127.0.0.1:8787, `results.jsonl`) plus `tools/chrome-checks/Sync-Chrome-Checks.user.js` 0.3 | measurements C1-C11 (section 12); remove the script after use |
+| Secret check | `node tools/secret-check/scan.mjs --pre-push` (the hook), `--all`, or `--range <revisions>` | stops a push that adds a key, token, JWT or personal string (section 7.3) |
 
 Test files: `tests/userscripts.test.cjs` (script in vm, fake storage, tabs, fake Supabase), `tests/sql.test.mjs`
 (schema in PGlite, D40), `tests/client-contract.test.mjs`, `tests/real-project-check.test.mjs`,
 `tests/real-project-contract.test.mjs`, `tests/populate-database.test.mjs`,
 `tests/apply-database-changes.test.mjs`, `tests/metrics-report.test.mjs`, `tests/batch-model-sim.test.mjs`,
-`tests/real-client-sim.test.mjs`, `tests/supabase-local.test.mjs`, `tests/database-pool.test.mjs`.
+`tests/real-client-sim.test.mjs`, `tests/supabase-local.test.mjs`, `tests/database-pool.test.mjs`,
+`tests/secret-check.test.mjs`.
 
 ## 11. Known problem and reading list
 

@@ -206,8 +206,9 @@ Key files: `Cross-Market-Seen-Item-Highlighter.user.js`, `Cross-Platform-Item-Li
 
 Constraints and pitfalls:
 - Secrets (URL, key, emails, passwords, access token) are never in files or chat; the user sets them as
-  environment variables and runs the real-project tools himself. Before every push grep the new commits for
-  the project id, `sb_publishable_`, `sb_secret_` and the user's email. Node behind the company proxy needs
+  environment variables and runs the real-project tools himself. Pushes pass the local pre-push secret
+  check (NOTE section 7.3; hook and `.git/info/secret-strings` are local, recreate them in a new clone);
+  never bypass it with `--no-verify` without the user's OK. Node behind the company proxy needs
   `--use-system-ca`.
 - A push updates every browser at once (Tampermonkey auto-update); ask first. Server changes follow NOTE
   section 9 (additive first; breaking only with a D-entry and the user's approval).

@@ -465,7 +465,8 @@ feature, not part of the current auction-monitoring fixes.
 Keep each script independent, reuse the existing harness, and avoid unrelated
 cleanup or a new framework. Do not open marketplace pages or issue live probes
 without the user's authorization. Preserve installed script identity and valuable
-GM data; keep secrets and personal exports out of Git. Run the full relevant suite
+GM data; keep secrets and personal exports out of Git (the local pre-push hook
+runs `tools/secret-check/scan.mjs`, see the sync note section 7.3). Run the full relevant suite
 and report simulated versus live validation separately. Bump the touched script's
 version for release, obtain separate commit/push approval, then verify the version
 actually served by GitHub and installed in Tampermonkey before investigating an
