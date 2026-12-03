@@ -161,45 +161,69 @@ commit per step; no push, cloud change or real-project run without the user's ap
 | 40 | 12-01 | 7.44 (`1e719fb`) | No backup reminder while the server holds a copy. |
 | 41 | 12-01 | 7.45 (`1591d73`, `99f7203`, `032519d`) | Received and Checked lines, usage metrics, report tool. |
 | 42 | 12-01 | 7.46 (`08efe91`, `5e4becb`, `c255ef8`) | Compatibility rules, client contract test, mixed-version warning, update reminder, `@sync-min-version`. |
+| 22 | 12-01 | - | Every browser moved to the real project (main Chrome and the second browser). |
+| 47 | 12-02 | 7.48 (`634af06`) | No "Reload all tabs" flash after a browser start: empty tab objects skipped; `tab lost focus` log line. |
 
 Dropped: 0, 6, 8, 15 (snapshot era and the database-switch design, D64); 12a (purge, D57); 19, 20, 30
 (replaced by the leader design, D67).
 
-## Handoff (2026-12-01)
+## Handoff (2026-12-03)
 
 Goal: the highlighter's seen items and hide marks are the same in every browser of the user (several PCs,
 many tabs), through one Supabase project (Free plan); local first; nothing deleted automatically.
 
 Where things stand:
-- 7.46 is published (GitHub `main`, Tampermonkey updates the browsers). Local `main` is ahead by plan and
-  documentation commits and by 7.47 (`e2768ab`, queued round re-checks the leader, task 39); a push publishes
-  7.47 to every browser, so push only with the user's approval.
-- Real project: rebuilt 2026-12-01 with `supabase/drop-all.sql` plus `supabase/schema.sql`, database id
-  `ce1995b0...`; real-project check 12/12; populated from the 2026-11-30 backup: 43,253 items in 9 requests;
-  1 hide mark in the file was not sent (the user re-clicks it).
-- Browsers: being moved to the real project (task 22); at least one has pulled everything.
-- Tests: `npm test` 281 tests, all pass, about 20-25 s; they never call Supabase.
-- Not done: keep-alive (task 44), dashboard housekeeping (task 46), Chrome check C12 (task 37), metrics
-  review (task 45).
+- Published on GitHub `main` (Tampermonkey updates the browsers): highlighter 7.48, item links 1.15. Local
+  `main` equals `origin/main` (last `a2d6aa6`); nothing uncommitted in the repo.
+- Real project: database id `ce1995b0...`, about 43,560 items; every browser moved (task 22 done).
+- Verified in real use (Buyee, 29 tabs, 12-01 log): Chrome checks A-F pass (task 37); 0 failed rounds;
+  metrics 12-01/12-02 (one Chrome): 0 failed requests, unsent age max 7 s, about 5 MB a month (task 45
+  preliminary). Not verified: ZenMarket, Neokyo, eBay in real use (task 37 G1-G3); 7.48 in a browser start.
+- Tests: `npm test` 292 tests, all pass, about 25 s; they never call Supabase.
+- Decided 12-02: load pull kept, pulls are deltas from the cursor (D70); empty tab object is a known gap,
+  self-check deferred (NOTE 5.5, task 49); item keys stay unqualified until a collision is shown (task 48
+  proposes a detector with an optional `market` column, not decided).
+- Item links 1.14-1.15 (outside this plan): a Buyee button at the end of Google result titles for Yahoo!
+  Auctions, Mercari and PayPay Flea Market links (README section Cross-Platform Item Links). Checked on a
+  live Google page with an injected copy; not yet seen by the user with the installed 1.15.
+- Other chat (12-02): card rules K1-K6, C0, R1 in NOTE 5.1.1, task 50.
 
-Next steps, each with its check: task 22 per browser; task 44; task 46; task 37; after about a week of use,
-task 45. Checks are in the task texts above.
+Open questions: task 48 (build the collision detector?); task 46 (rotate the test user's password).
+
+Next steps, each with its check:
+1. User: update both scripts in Tampermonkey, restart the browser once. Check: no "Reload all tabs" line;
+   Google results for Japanese marketplaces show a Buyee button after the title.
+2. Task 44 keep-alive. Check: `heartbeat.at` changes on two following days.
+3. Task 46: sign-ups off, new test-user password. Check: setting reads off; contract test passes.
+4. Task 37 G1-G3 on ZenMarket, Neokyo, eBay. Check: items seen on Buyee show as seen there.
+5. About 2026-12-08, task 45: Metrics, Download in both browsers;
+   `node tools/metrics-report/report.mjs <files>`. Check: findings table in NOTE section 12, tick and pull
+   cadence decision.
+
+Key files: `Cross-Market-Seen-Item-Highlighter.user.js`, `Cross-Platform-Item-Links.user.js`,
+`supabase/schema.sql`, `kb/NOTE_UserscriptsSync.md` (design, decisions D1-D70), this plan,
+`tests/userscripts.test.cjs`, `tests/real-client-sim.mjs`, `tools/metrics-report/`.
 
 Constraints and pitfalls:
 - Secrets (URL, key, emails, passwords, access token) are never in files or chat; the user sets them as
-  environment variables per terminal and runs the real-project tools himself, sending back only the PASS,
-  FAIL and OK lines. Behind the company proxy Node needs `--use-system-ca`.
+  environment variables and runs the real-project tools himself. Before every push grep the new commits for
+  the project id, `sb_publishable_`, `sb_secret_` and the user's email. Node behind the company proxy needs
+  `--use-system-ca`.
 - A push updates every browser at once (Tampermonkey auto-update); ask first. Server changes follow NOTE
-  section 9 (additive first; breaking only with a D-entry).
+  section 9 (additive first; breaking only with a D-entry and the user's approval).
+- Another chat may commit to this repo and NOTE at the same time; check `git log` before editing and never
+  rewrite its commits.
 - JS and test files are CRLF, `supabase/schema.sql` is LF, `kb/` is CRLF; ASCII only.
 - `npm test` prints an info symbol; filter with `'^\S+ (tests|pass|fail|todo) \d+'`.
 - In tests, `await syncScan(...)` waits for the load pull, plain `scan(...)` does not; tab ids are random,
-  so sort expected key lists; run mutation checks one after another, never in one parallel batch.
+  so sort expected key lists; verbose-log assertions need `debug_verbose: true`, which adds log writes;
+  run mutation checks one after another.
+- Google: with cookies rejected, result links are opaque `/goto?url=` links without the item id; the
+  user's Chrome gets plain links.
 
 First message for a new chat: "Continue the seen-item sync: read .agent-tmp/userscripts/kb/NOTE_UserscriptsSync.md
-and the Handoff in kb/PLAN_UserscriptsSync.md. Start with task 22 for my next browser (explain what I do, confirm
-with me first), then task 44. Test first for any code, local commits only, no push."
-
+and the Handoff in kb/PLAN_UserscriptsSync.md. Start with next step 1 (ask me what I saw), then task 44.
+Test first for any code, local commits only, push only after I say so."
 ## Lessons
 
 - Measure in Chrome before designing: C5 (no request from `pagehide` arrives), C6 (hidden timers run once a
